@@ -39,6 +39,11 @@ Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.0. 10+ Muse accou
 2. `npm install`
 3. `npm start` — first run, log in once per tile. Logins persist in the partition.
 4. Build installer: `npm run build:win` → `dist/Muse-Multi-Setup-1.0.0.exe` (NSIS, x64, unsigned — SmartScreen on first run is normal: More info → Run anyway).
+
+## v1.0 build note (2026-12-09, Linux build VM)
+- The v1.0.0 release was built on a Linux VM: `dist/Muse-Multi-Setup-1.0.0.zip` (105 MB, portable — unzip and run `Muse Multi.exe`). It was verified: zip contains `Muse Multi.exe` + `resources/app.asar` with all app files; the app launches under Xvfb and the companion server answers on port 4780 with token auth.
+- The NSIS `.exe` installer could NOT be produced on this VM: electron-builder needs Wine for NSIS/rcedit, and Wine is killed by this VM's seccomp filter ("Bad system call") even after installing wine64 + wine32. On any real Windows PC (or CI), `npm run build:win` produces the NSIS installer natively — the committed `package.json` already targets NSIS.
+- Note for future agents: `asar extract-file <asar> package.json` EXTRACTS into the current directory and overwrites the source package.json (the asar's copy is electron-builder's stripped runtime metadata). Never run it with cwd inside the project; extract to /tmp instead.
 5. Mac (only when user asks): `npm run build:mac` — needs a Mac or CI; same Firebase backend, same profile.
 
 ## Update flow (v1.0)
