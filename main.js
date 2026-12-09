@@ -1,0 +1,640 @@
+// Muse Multi v1.0 — Windows Electron app (final).
+// One isolated WebContentsView per Muse account, each with its own session
+// partition persist:muse-<id>. Logins live in the partition (Electron
+// userData), NOT in the app folder, so updating the app never logs anyone out.
+// Partition rule (NEVER break it): an existing account keeps its
+// persist:muse-<id> forever. Renaming a partition logs that account out.
+'use strict';
+const { app, BrowserWindow, WebContentsView, ipcMain, session, Notification, dialog } = require('electron');
+const path = require('path');
+const fs = require('fs');
+const crypto = require('crypto');
+
+const MUSE_URL = 'https://muse.ai';
+const SIDEBAR_W = 260;
+const TOPBAR_H = 52;
+const TILE_HEADER_H = 38;
+const COMPANION_PORT = 4780;
+
+const PALETTE = ['#7c5cff', '#0ea5e9', '#22c55e', '#f59e0b', '#ef4444', '#ec4899', '#14b8a6', '#f97316', '#a855f7', '#64748b'];
+const DELAYS = [3, 4, 5]; // seconds — user-chosen auto-allow delay
+
+// ---------------------------------------------------------------- accounts
+function accountsFilePath() { return path.join(__dirname, 'accounts.json'); }
+function defaultAccounts(n) {
+  return Array.from({ length: n }, (_, i) => ({
+    id: i + 1, name: `Muse ${i + 1}`, partition: `persist:muse-${i + 1}`,
+    color: PALETTE[i % PALETTE.length], group: i < 5 ? 'Main' : 'Backup', needsAllow: false,
+  }));
+}
+function loadAccounts() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(accountsFilePath(), 'utf8'));
+    const list = Array.isArray(raw) ? raw : raw.accounts;
+    if (!Array.isArray(list) || list.length === 0) return defaultAccounts(10);
+    return list
+      .filter(a => a && Number.isInteger(a.id) && a.id > 0)
+      .map(a => ({
+        id: a.id, name: a.name || `Muse ${a.id}`,
+        partition: a.partition || `persist:muse-${a.id}`,
+        color: a.color || PALETTE[(a.id - 1) % PALETTE.length],
+        group: a.group || 'Main', needsAllow: false,
+      }))
+      .sort((x, y) => x.id - y.id);
+  } catch { return defaultAccounts(10); }
+}
+const ACCOUNTS = loadAccounts();
+function saveAccounts() {
+  try {
+    fs.writeFileSync(accountsFilePath(), JSON.stringify({
+      accounts: ACCOUNTS.map(a => ({ color: a.color, group: a.group, id: a.id, name: a.name, partition: a.partition })),
+      note: 'Names, groups and colors only. No passwords, no cookies, no tokens in this repo. New accounts get the next id and partition persist:muse-<id>.',
+    }, null, 2));
+  } catch (e) { console.error('saveAccounts failed', e); }
+}
+function nextAccountId() { return ACCOUNTS.reduce((m, a) => Math.max(m, a.id), 0) + 1; }
+
+// ------------------------------------------------------------------- state
+// Everything user-facing lives in Electron userData (muse-multi-state.json),
+// separate from the app folder — installing a newer version over the old one
+// keeps accounts, settings, Always Allow flags and templates intact.
+let win = null;
+let views = new Map(); // id -> WebContentsView
+let popout = null; // second-monitor pop-out window
+let layout = 4;
+let focusedId = 1;
+let priorityOrder = ACCOUNTS.map(a => a.id);
+let priorityMode = 'hybrid'; // manual | auto | hybrid
+let autoFront = true;
+let soundOn = true;
+let sleepInactive = false;
+let alwaysAllow = new Set();
+let delays = {}; // id -> 3|4|5 (default 5)
+let starred = new Set();
+let pinnedSets = { A: null, B: null, C: null }; // set name -> [ids]
+let templates = [
+  'Thanks for sharing, very helpful!',
+  'Great point — following this thread.',
+  'Could you share a bit more detail on this?',
+];
+let language = 'en'; // en | bn | mixed
+let theme = 'dark'; // dark | light
+let pinHash = null; // sha256 of the app PIN, null = no PIN set
+let locked = false;
+let activity = {}; // id -> { comments, allows, lastActive }
+let history = []; // { at, type, id, text } — last 200
+let scheduled = []; // { id, accountId, text, at, done }
+let queue = []; // Allow queue: { id, at, snoozedUntil }
+let autoAllowLog = []; // { id, at, delay, clicked } — last 50
+let pendingCountdowns = new Map(); // id -> { timer, endsAt, delay }
+let companionToken = crypto.randomBytes(12).toString('hex');
+let companionServer = null;
+let autoUpdater = null;
+
+function statePath() { return path.join(app.getPath('userData'), 'muse-multi-state.json'); }
+function defaultDelay(id) { return delays[id] || 5; }
+function logEvent(type, id, text) {
+  history.unshift({ at: new Date().toISOString(), id: id || null, text: text || '', type });
+  if (history.length > 200) history = history.slice(0, 200);
+}
+function loadState() {
+  try {
+    const s = JSON.parse(fs.readFileSync(statePath(), 'utf8'));
+    const known = new Set(ACCOUNTS.map(a => a.id));
+    if (Array.isArray(s.priorityOrder)) {
+      priorityOrder = s.priorityOrder.filter(id => known.has(id));
+      for (const a of ACCOUNTS) if (!priorityOrder.includes(a.id)) priorityOrder.push(a.id);
+    }
+    if (s.layout) layout = s.layout;
+    if (typeof s.autoFront === 'boolean') autoFront = s.autoFront;
+    if (typeof s.soundOn === 'boolean') soundOn = s.soundOn;
+    if (typeof s.sleepInactive === 'boolean') sleepInactive = s.sleepInactive;
+    if (s.priorityMode) priorityMode = s.priorityMode;
+    if (Array.isArray(s.alwaysAllow)) alwaysAllow = new Set(s.alwaysAllow.filter(id => known.has(id)));
+    if (s.delays && typeof s.delays === 'object') delays = s.delays;
+    if (Array.isArray(s.starred)) starred = new Set(s.starred.filter(id => known.has(id)));
+    if (s.pinnedSets && typeof s.pinnedSets === 'object') pinnedSets = { A: null, B: null, C: null, ...s.pinnedSets };
+    if (Array.isArray(s.templates) && s.templates.length) templates = s.templates;
+    if (s.language) language = s.language;
+    if (s.theme) theme = s.theme;
+    if (s.pinHash) pinHash = s.pinHash;
+    if (s.activity && typeof s.activity === 'object') activity = s.activity;
+    if (Array.isArray(s.history)) history = s.history.slice(0, 200);
+    if (Array.isArray(s.scheduled)) scheduled = s.scheduled;
+  } catch { /* first run — defaults stand */ }
+}
+function saveState() {
+  try {
+    fs.writeFileSync(statePath(), JSON.stringify({
+      activity, alwaysAllow: [...alwaysAllow], autoFront, delays, history,
+      language, layout, pinHash, pinnedSets, priorityMode, priorityOrder,
+      scheduled, sleepInactive, soundOn, starred, templates, theme,
+    }, null, 2));
+  } catch (e) { console.error('saveState failed', e); }
+}
+function touchActivity(id, kind) {
+  const a = activity[id] || (activity[id] = { allows: 0, comments: 0, lastActive: null });
+  if (kind === 'comment') a.comments += 1;
+  if (kind === 'allow') a.allows += 1;
+  a.lastActive = new Date().toISOString();
+}
+
+// ------------------------------------------------------------- view/layout
+function visibleIds() {
+  if (layout === 1) return [focusedId];
+  return priorityOrder.slice(0, layout);
+}
+function gridDims(n) {
+  if (n === 1) return { cols: 1, rows: 1 };
+  if (n <= 4) return { cols: 2, rows: 2 };
+  if (n <= 6) return { cols: 3, rows: 2 };
+  return { cols: 3, rows: 3 };
+}
+function statePayload() {
+  return {
+    accounts: ACCOUNTS.map(a => ({ color: a.color, group: a.group, id: a.id, name: a.name, partition: a.partition })),
+    activity, alwaysAllow: [...alwaysAllow], autoAllowLog: autoAllowLog.slice(-20), autoFront,
+    delays, focusedId, history: history.slice(0, 30), language, layout, locked,
+    needsAllow: ACCOUNTS.filter(a => a.needsAllow).map(a => a.id),
+    pinnedSets, priorityMode, priorityOrder, queue: queue.map(q => ({ at: q.at, id: q.id, snoozedUntil: q.snoozedUntil })),
+    scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
+    version: app.getVersion(),
+  };
+}
+function pushState() { if (win) win.webContents.send('state', statePayload()); }
+
+function layoutViews() {
+  if (!win) return;
+  const [w, h] = win.getContentSize();
+  const ids = visibleIds();
+  const { cols, rows } = gridDims(ids.length);
+  const areaW = w - SIDEBAR_W;
+  const areaH = h - TOPBAR_H;
+  const cw = Math.floor(areaW / cols);
+  const ch = Math.floor(areaH / rows);
+  for (const acc of ACCOUNTS) {
+    const v = views.get(acc.id);
+    if (!v) continue;
+    const idx = ids.indexOf(acc.id);
+    if (idx === -1) {
+      v.setBounds({ x: 0, y: 0, width: 0, height: 0 });
+      try { v.webContents.setBackgroundThrottling(true); } catch {}
+      continue;
+    }
+    const col = idx % cols;
+    const row = Math.floor(idx / cols);
+    v.setBounds({
+      height: ch - TILE_HEADER_H,
+      width: cw,
+      x: SIDEBAR_W + col * cw,
+      y: TOPBAR_H + row * ch + TILE_HEADER_H,
+    });
+    try { v.webContents.setBackgroundThrottling(false); } catch {}
+  }
+  pushState();
+}
+
+function createView(acc) {
+  const ses = session.fromPartition(acc.partition);
+  ses.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36');
+  const view = new WebContentsView({
+    webPreferences: { contextIsolation: true, partition: acc.partition, preload: path.join(__dirname, 'preload-allow.js') },
+  });
+  view.webContents.loadURL(MUSE_URL);
+  view.webContents.on('did-finish-load', () => flushOfflineQueue(acc.id));
+  win.contentView.addChildView(view);
+  views.set(acc.id, view);
+  return view;
+}
+function removeView(id) {
+  const view = views.get(id);
+  if (!view) return;
+  try { win.contentView.removeChildView(view); view.webContents.destroy(); } catch {}
+  views.delete(id);
+}
+
+function createWindow() {
+  loadState();
+  if (!ACCOUNTS.some(a => a.id === focusedId)) focusedId = priorityOrder[0];
+  win = new BrowserWindow({
+    height: 900, width: 1600,
+    webPreferences: { contextIsolation: true, nodeIntegration: false, preload: path.join(__dirname, 'preload-ui.js') },
+  });
+  win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  for (const acc of ACCOUNTS) createView(acc);
+  win.on('resize', layoutViews);
+  win.webContents.on('did-finish-load', layoutViews);
+  setTimeout(layoutViews, 600);
+  setTimeout(layoutViews, 1500);
+  win.on('close', () => { saveState(); });
+  startScheduler();
+  startCompanion();
+  setupAutoUpdater();
+}
+
+// ------------------------------------------------------------------ accounts
+function addAccount(name) {
+  if (ACCOUNTS.length >= 40) return null;
+  const id = nextAccountId();
+  const acc = {
+    color: PALETTE[(id - 1) % PALETTE.length], group: 'Main', id,
+    name: (name && String(name).trim()) || `Muse ${id}`,
+    needsAllow: false, partition: `persist:muse-${id}`,
+  };
+  ACCOUNTS.push(acc);
+  priorityOrder.push(id);
+  saveAccounts(); saveState();
+  if (win) createView(acc);
+  layoutViews();
+  logEvent('account-added', id, `${acc.name} added`);
+  return acc;
+}
+function removeAccount(id) {
+  if (ACCOUNTS.length <= 1) return false;
+  const idx = ACCOUNTS.findIndex(a => a.id === id);
+  if (idx === -1) return false;
+  const acc = ACCOUNTS[idx];
+  removeView(id);
+  ACCOUNTS.splice(idx, 1);
+  priorityOrder = priorityOrder.filter(x => x !== id);
+  alwaysAllow.delete(id);
+  starred.delete(id);
+  delete delays[id];
+  if (focusedId === id) focusedId = priorityOrder[0];
+  saveAccounts(); saveState();
+  layoutViews();
+  logEvent('account-removed', id, `${acc.name} removed (its login partition stays on disk until cleared manually)`);
+  return true;
+}
+function renameAccount(id, name, color, group) {
+  const acc = ACCOUNTS.find(a => a.id === id);
+  if (!acc) return false;
+  if (name) acc.name = String(name).trim().slice(0, 40);
+  if (color) acc.color = color;
+  if (group) acc.group = String(group).trim().slice(0, 24);
+  saveAccounts();
+  layoutViews();
+  return true;
+}
+
+// ------------------------------------------------------------ Allow engine
+// Priority scoring (rule-based, Hybrid mode): Allow +100, Star +50,
+// new reply +30, long idle +10. Manual Pin/Star always wins in Manual mode.
+function scoreAccount(id) {
+  let s = 0;
+  if (starred.has(id)) s += 50;
+  const a = activity[id];
+  if (a) {
+    if (a.lastActive) {
+      const idleMin = (Date.now() - new Date(a.lastActive).getTime()) / 60000;
+      if (idleMin > 60) s += 10;
+    }
+    s += Math.min(a.comments || 0, 5);
+  }
+  return s;
+}
+function applyAutoPriority() {
+  if (priorityMode === 'manual') return;
+  const allowIds = ACCOUNTS.filter(a => a.needsAllow).map(a => a.id);
+  const rest = priorityOrder.filter(id => !allowIds.includes(id));
+  if (priorityMode === 'auto') {
+    rest.sort((x, y) => scoreAccount(y) - scoreAccount(x));
+  } else { // hybrid: Allow first (+100), then keep manual order for the rest
+    rest.sort((x, y) => scoreAccount(y) - scoreAccount(x) * 0); // keep order, Allow first
+  }
+  priorityOrder = [...allowIds, ...rest];
+}
+
+function notify(title, body) {
+  try {
+    if (Notification.isSupported()) new Notification({ body, title }).show();
+  } catch {}
+}
+
+async function tryAutoAllow(id) {
+  const view = views.get(id);
+  if (!view) return false;
+  try {
+    return await view.webContents.executeJavaScript(`(() => {
+      const btns = [...document.querySelectorAll('button, [role="button"]')];
+      const b = btns.find(el => {
+        if (el.offsetParent === null) return false;
+        const t = (el.innerText || '').trim().toLowerCase();
+        return t === 'allow' || t.startsWith('allow ') || t === 'approve' || t.startsWith('approve ') || t.includes('allow access');
+      });
+      if (!b) return false;
+      b.click();
+      return true;
+    })()`);
+  } catch { return false; }
+}
+
+function startCountdown(id, delaySec) {
+  cancelCountdown(id, true);
+  const endsAt = Date.now() + delaySec * 1000;
+  const timer = setInterval(() => {
+    const left = Math.ceil((endsAt - Date.now()) / 1000);
+    if (win) win.webContents.send('auto-allow-tick', { delay: delaySec, id, left: Math.max(left, 0) });
+    if (left <= 0) {
+      clearInterval(timer);
+      pendingCountdowns.delete(id);
+      finishAutoAllow(id, delaySec);
+    }
+  }, 250);
+  pendingCountdowns.set(id, { delay: delaySec, endsAt, timer });
+  if (win) win.webContents.send('auto-allow-tick', { delay: delaySec, id, left: delaySec });
+}
+function cancelCountdown(id, silent) {
+  const c = pendingCountdowns.get(id);
+  if (!c) return false;
+  clearInterval(c.timer);
+  pendingCountdowns.delete(id);
+  if (!silent && win) win.webContents.send('auto-allow-cancelled', { id });
+  return true;
+}
+async function finishAutoAllow(id, delaySec) {
+  const clicked = await tryAutoAllow(id);
+  autoAllowLog.push({ at: new Date().toISOString(), clicked, delay: delaySec, id });
+  if (autoAllowLog.length > 50) autoAllowLog = autoAllowLog.slice(-50);
+  const acc = ACCOUNTS.find(a => a.id === id);
+  if (acc) acc.needsAllow = false;
+  touchActivity(id, 'allow');
+  logEvent('auto-allowed', id, `${acc ? acc.name : 'Muse ' + id} auto-allowed after ${delaySec}s${clicked ? '' : ' (button not found — manual needed)'}`);
+  queue = queue.filter(q => q.id !== id);
+  saveState();
+  if (win) win.webContents.send('auto-allowed', { at: autoAllowLog[autoAllowLog.length - 1].at, clicked, delay: delaySec, id });
+  layoutViews();
+  if (!clicked) { // Muse changed its UI — fall back to manual Allow flow
+    if (acc) acc.needsAllow = true;
+    queue.push({ at: new Date().toISOString(), id, snoozedUntil: null });
+    notify('Allow needs you', `${acc ? acc.name : 'Muse ' + id} asked for Allow, but the button was not found.`);
+    layoutViews();
+  }
+}
+
+async function handleAllow(id, simulated) {
+  const acc = ACCOUNTS.find(a => a.id === id);
+  if (!acc) return;
+  if (acc.needsAllow && !simulated && !pendingCountdowns.has(id)) return; // already flagged
+  touchActivity(id, 'allow');
+  if (alwaysAllow.has(id)) {
+    // Always Allow ON: auto-click after the per-account delay, every time.
+    // No prompt, no bring-to-front. Cancel is possible during the countdown.
+    startCountdown(id, defaultDelay(id));
+    return;
+  }
+  acc.needsAllow = true;
+  if (!queue.some(q => q.id === id)) queue.push({ at: new Date().toISOString(), id, snoozedUntil: null });
+  applyAutoPriority();
+  saveState();
+  if (autoFront) { focusedId = id; layout = 1; }
+  layoutViews();
+  if (win) win.webContents.send('allow-needed', { id, simulated });
+  notify(`${acc.name} needs Allow`, `${acc.name} is asking for Allow.`);
+  if (win && !win.isFocused()) win.flashFrame(true);
+  if (win) win.show();
+  logEvent('allow-needed', id, `${acc.name} asked for Allow`);
+}
+
+function clearAllow(id) {
+  const acc = ACCOUNTS.find(a => a.id === id);
+  if (acc) acc.needsAllow = false;
+  queue = queue.filter(q => q.id !== id);
+  cancelCountdown(id, true);
+  layoutViews();
+}
+
+// ------------------------------------------------- bulk / scheduler / queue
+// Bulk comment: queue the text per account. The composer is filled inside the
+// account's own Muse view (executeJavaScript) and focused — the user presses
+// Enter/Send in that view, so nothing is ever sent without the user seeing it.
+async function fillComposer(id, text) {
+  const view = views.get(id);
+  if (!view) return false;
+  try {
+    return await view.webContents.executeJavaScript(`(() => {
+      const els = [...document.querySelectorAll('textarea, [contenteditable="true"]')];
+      const el = els.find(e => e.offsetParent !== null);
+      if (!el) return false;
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+      if (setter && el.tagName === 'TEXTAREA') { setter.call(el, ${JSON.stringify(text)}); el.dispatchEvent(new Event('input', { bubbles: true })); }
+      else { el.textContent = ${JSON.stringify(text)}; el.dispatchEvent(new Event('input', { bubbles: true })); }
+      el.focus();
+      return true;
+    })()`);
+  } catch { return false; }
+}
+function flushOfflineQueue(id) {
+  const view = views.get(id);
+  if (!view) return;
+  const pending = scheduled.filter(s => !s.done && s.accountId === id && new Date(s.at).getTime() <= Date.now());
+  for (const s of pending) {
+    fillComposer(id, s.text);
+    s.done = true;
+    logEvent('scheduled-sent', id, `Scheduled comment queued into ${ACCOUNTS.find(a => a.id === id)?.name || id}`);
+  }
+  if (pending.length) saveState();
+}
+function startScheduler() {
+  setInterval(() => {
+    const now = Date.now();
+    let changed = false;
+    for (const s of scheduled) {
+      if (!s.done && new Date(s.at).getTime() <= now) {
+        const ok = views.get(s.accountId)?.webContents && !views.get(s.accountId).webContents.isLoading();
+        if (ok) { fillComposer(s.accountId, s.text); s.done = true; changed = true; logEvent('scheduled-sent', s.accountId, 'Scheduled comment filled'); }
+      }
+    }
+    if (changed) { saveState(); pushState(); }
+  }, 30000);
+}
+
+// ------------------------------------------------------------- auto-update
+// electron-updater, GitHub Releases as the source. It only works once the
+// GitHub repo exists and a release is published (see README "GitHub setup").
+// Until then every check fails quietly and the app keeps working offline.
+function setupAutoUpdater() {
+  try {
+    const { autoUpdater } = require('electron-updater');
+    autoUpdater.autoDownload = false;
+    autoUpdater.autoInstallOnAppQuit = true;
+    autoUpdater.on('update-available', (info) => {
+      if (win) win.webContents.send('update-available', { version: info.version });
+      notify('Update available', `Muse Multi ${info.version} is available. Click Update in the top bar.`);
+    });
+    autoUpdater.on('update-downloaded', () => {
+      if (win) win.webContents.send('update-downloaded', {});
+    });
+    autoUpdater.on('error', () => { /* no repo yet / offline — silent */ });
+    autoUpdater.checkForUpdates().catch(() => {});
+    autoUpdater.on('update-not-available', () => {});
+    global.__autoUpdater = autoUpdater;
+  } catch (e) {
+    console.error('auto-updater unavailable:', e.message);
+  }
+}
+function checkForUpdates() {
+  const au = global.__autoUpdater;
+  if (!au) { if (win) win.webContents.send('update-status', { status: 'unavailable' }); return; }
+  au.checkForUpdates().then(r => {
+    if (!r || !r.updateInfo) { if (win) win.webContents.send('update-status', { status: 'up-to-date' }); return; }
+    if (win) win.webContents.send('update-status', { status: 'available', version: r.updateInfo.version });
+  }).catch(() => { if (win) win.webContents.send('update-status', { status: 'unavailable' }); });
+}
+function downloadUpdate() {
+  const au = global.__autoUpdater;
+  if (!au) return;
+  au.downloadUpdate().catch(() => {});
+}
+function quitAndInstall() {
+  const au = global.__autoUpdater;
+  if (au) au.quitAndInstall(false, true);
+}
+
+// ------------------------------------------------- companion (local server)
+// Chrome + Mobile Live Companion, local network edition.
+// The app serves a small web page on http://<this-PC>:4780 with a token
+// (shown in the app). Any browser on the same Wi-Fi / Tailscale network can
+// open it, sign in with that token, see the live account grid and press
+// Allow / toggle Always Allow — the work itself always runs on this PC.
+// For access from outside the home network, put the PC on Tailscale or a
+// Cloudflare Tunnel and use that URL instead. No Firebase is needed for this.
+function startCompanion() {
+  try {
+    const mod = require('./companion');
+    companionServer = mod.start(COMPANION_PORT, companionToken, {
+      getState: () => statePayload(),
+      allow: (id) => { const v = views.get(id); if (v) { handleAllow(id, true); } return !!v; },
+      alwaysAllow: (id, value) => {
+        if (value) alwaysAllow.add(id); else alwaysAllow.delete(id);
+        saveState(); layoutViews();
+        return true;
+      },
+      alwaysAllowAll: (value) => {
+        if (value) ACCOUNTS.forEach(a => alwaysAllow.add(a.id));
+        else alwaysAllow.clear();
+        saveState(); layoutViews();
+        return true;
+      },
+      comment: async (id, text) => fillComposer(id, text),
+    });
+    console.log(`Companion server on http://localhost:${COMPANION_PORT} (token ${companionToken})`);
+  } catch (e) { console.error('companion server failed to start:', e.message); }
+}
+
+// ----------------------------------------------------------------------- IPC
+ipcMain.on('set-layout', (_e, n) => { layout = n; saveState(); layoutViews(); });
+ipcMain.on('focus-account', (_e, id) => {
+  focusedId = id;
+  if (layout !== 1 && !visibleIds().includes(id)) layout = 1;
+  layoutViews();
+  clearAllow(id);
+  if (win) win.webContents.send('allow-cleared', id);
+});
+ipcMain.on('set-priority', (_e, order) => { priorityOrder = order; saveState(); layoutViews(); });
+ipcMain.on('set-priority-mode', (_e, mode) => { priorityMode = mode; applyAutoPriority(); saveState(); layoutViews(); });
+ipcMain.on('toggle-auto-front', (_e, v) => { autoFront = v; saveState(); layoutViews(); });
+ipcMain.on('toggle-sound', (_e, v) => { soundOn = v; saveState(); layoutViews(); });
+ipcMain.on('toggle-sleep', (_e, v) => { sleepInactive = v; saveState(); layoutViews(); });
+ipcMain.on('toggle-always-allow', (_e, { id, value }) => {
+  if (value) alwaysAllow.add(id); else { alwaysAllow.delete(id); cancelCountdown(id, true); }
+  saveState(); layoutViews();
+  if (win) win.webContents.send('always-allow-changed', { id, value });
+});
+ipcMain.on('set-always-allow-delay', (_e, { delay, id }) => {
+  if (DELAYS.includes(delay)) { delays[id] = delay; saveState(); layoutViews(); }
+});
+ipcMain.on('toggle-always-allow-all', (_e, value) => {
+  if (value) ACCOUNTS.forEach(a => alwaysAllow.add(a.id));
+  else { alwaysAllow.clear(); for (const id of [...pendingCountdowns.keys()]) cancelCountdown(id, true); }
+  saveState(); layoutViews();
+  logEvent('always-allow-all', null, value ? 'Always Allow turned ON for all accounts' : 'Always Allow turned OFF for all accounts');
+});
+ipcMain.on('cancel-auto-allow', (_e, id) => {
+  if (cancelCountdown(id)) {
+    const acc = ACCOUNTS.find(a => a.id === id);
+    if (acc) { acc.needsAllow = true; queue.push({ at: new Date().toISOString(), id, snoozedUntil: null }); }
+    layoutViews();
+  }
+});
+ipcMain.on('snooze-allow', (_e, { id, minutes }) => {
+  const q = queue.find(x => x.id === id);
+  if (q) q.snoozedUntil = new Date(Date.now() + (minutes || 10) * 60000).toISOString();
+  const acc = ACCOUNTS.find(a => a.id === id);
+  if (acc) acc.needsAllow = false;
+  layoutViews();
+  setTimeout(() => { if (acc) { acc.needsAllow = true; layoutViews(); } }, (minutes || 10) * 60000);
+});
+ipcMain.on('simulate-allow', (_e, id) => { handleAllow(id, true); });
+ipcMain.on('reload-account', (_e, id) => { views.get(id)?.webContents.reload(); });
+ipcMain.on('add-account', (_e, name) => { const acc = addAccount(name); if (win && acc) win.webContents.send('account-added', { id: acc.id, name: acc.name }); });
+ipcMain.on('remove-account', (_e, id) => { const ok = removeAccount(id); if (win) win.webContents.send('account-removed', { id, ok }); });
+ipcMain.on('rename-account', (_e, d) => { renameAccount(d.id, d.name, d.color, d.group); });
+ipcMain.on('star-account', (_e, { id, value }) => { if (value) starred.add(id); else starred.delete(id); saveState(); layoutViews(); });
+ipcMain.on('save-set', (_e, { name, ids }) => { pinnedSets[name] = ids; saveState(); layoutViews(); });
+ipcMain.on('load-set', (_e, name) => {
+  const ids = pinnedSets[name];
+  if (Array.isArray(ids) && ids.length) { priorityOrder = [...ids, ...priorityOrder.filter(x => !ids.includes(x))]; saveState(); layoutViews(); }
+});
+ipcMain.on('reset-priority', () => { priorityOrder = ACCOUNTS.map(a => a.id); saveState(); layoutViews(); });
+ipcMain.on('reset-layout', () => { layout = 4; focusedId = priorityOrder[0]; saveState(); layoutViews(); });
+ipcMain.on('reset-all', () => {
+  priorityOrder = ACCOUNTS.map(a => a.id); layout = 4; alwaysAllow.clear();
+  saveState(); layoutViews();
+});
+ipcMain.on('add-template', (_e, text) => { if (text && text.trim()) { templates.push(text.trim().slice(0, 500)); saveState(); layoutViews(); } });
+ipcMain.on('remove-template', (_e, idx) => { templates.splice(idx, 1); saveState(); layoutViews(); });
+ipcMain.on('bulk-comment', async (_e, { ids, text }) => {
+  let ok = 0;
+  for (const id of ids) { if (await fillComposer(id, text)) { ok++; touchActivity(id, 'comment'); } }
+  logEvent('bulk-comment', null, `Bulk comment queued into ${ok}/${ids.length} accounts`);
+  saveState(); pushState();
+});
+ipcMain.on('copy-comment', async (_e, { fromId, toId, text }) => {
+  await fillComposer(toId, text);
+  logEvent('copy-comment', toId, `Comment copied from Muse ${fromId} to Muse ${toId}`);
+});
+ipcMain.on('schedule-comment', (_e, { accountId, at, text }) => {
+  scheduled.push({ accountId, at, done: false, id: Date.now(), text });
+  saveState(); layoutViews();
+  logEvent('scheduled', accountId, `Comment scheduled for ${new Date(at).toLocaleString()}`);
+});
+ipcMain.on('set-language', (_e, lang) => { language = lang; saveState(); layoutViews(); });
+ipcMain.on('set-theme', (_e, t) => { theme = t; saveState(); layoutViews(); });
+ipcMain.on('set-pin', (_e, pin) => {
+  pinHash = pin ? crypto.createHash('sha256').update(String(pin)).digest('hex') : null;
+  saveState(); layoutViews();
+});
+ipcMain.on('unlock', (_e, pin) => {
+  const ok = pinHash && crypto.createHash('sha256').update(String(pin)).digest('hex') === pinHash;
+  locked = !ok;
+  if (win) win.webContents.send('unlock-result', { ok });
+  layoutViews();
+});
+ipcMain.on('lock-now', () => { if (pinHash) { locked = true; layoutViews(); } });
+ipcMain.on('popout-account', (_e, id) => {
+  const acc = ACCOUNTS.find(a => a.id === id);
+  if (!acc) return;
+  if (popout && !popout.isDestroyed()) popout.close();
+  popout = new BrowserWindow({
+    height: 800, width: 1000, title: `${acc.name} — second monitor`,
+    webPreferences: { contextIsolation: true, partition: acc.partition, preload: path.join(__dirname, 'preload-allow.js') },
+  });
+  popout.loadURL(MUSE_URL);
+  popout.on('closed', () => { popout = null; });
+});
+ipcMain.on('check-for-updates', () => checkForUpdates());
+ipcMain.on('download-update', () => downloadUpdate());
+ipcMain.on('quit-and-install', () => quitAndInstall());
+ipcMain.on('get-companion-info', () => {
+  if (win) win.webContents.send('companion-info', { port: COMPANION_PORT, token: companionToken, url: `http://localhost:${COMPANION_PORT}` });
+});
+ipcMain.on('allow-detected', (e) => {
+  for (const [id, view] of views) {
+    if (view.webContents === e.sender) { handleAllow(id, false); break; }
+  }
+});
+
+app.whenReady().then(createWindow);
+app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
+app.on('before-quit', () => { saveState(); try { companionServer && companionServer.close(); } catch {} });

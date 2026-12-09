@@ -1,0 +1,6 @@
+node_modules/
+dist/
+*.log
+muse-multi-state.json
+.DS_Store
+Thumbs.db

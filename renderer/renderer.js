@@ -1,0 +1,308 @@
+// Muse Multi v1.0 renderer — English-first, EN / বাংলা / Mixed switcher.
+// All state comes from main.js via the 'state' event; this file only renders.
+'use strict';
+const I18N = {
+  en: {
+    accounts: 'Accounts', priorityMode: 'Priority mode', sets: 'Sets', autoFront: 'Bring to front when Allow arrives',
+    sound: 'Sound', sleep: 'Sleep inactive tiles (save RAM)', search: 'Search accounts…',
+    syncNote: 'Profile sync: not configured yet. Add firebase-config.json (see README) to sync your account list, priority and Always Allow settings to another PC. Muse logins never sync — each Muse needs a one-time login per new PC.',
+    bringFront: 'Bring to front', snooze: 'Snooze 10 min', next: 'Next account →',
+  },
+  bn: {
+    accounts: 'অ্যাকাউন্ট', priorityMode: 'Priority মোড', sets: 'সেট', autoFront: 'Allow এলে অটো সামনে আনবে',
+    sound: 'সাউন্ড', sleep: 'অচল টাইল ঘুম পাড়ান (RAM বাঁচান)', search: 'অ্যাকাউন্ট খুঁজুন…',
+    syncNote: 'প্রোফাইল সিঙ্ক: এখনো চালু হয়নি। firebase-config.json যোগ করলে (README দেখুন) আপনার অ্যাকাউন্ট লিস্ট, priority আর Always Allow সেটিংস অন্য PC-তে চলে আসবে। Muse-এর লগইন কখনো সিঙ্ক হবে না — প্রতিটা Muse-এ নতুন PC-তে প্রথমবার একবার করে লগইন করতে হবে।',
+    bringFront: 'সামনে আনুন', snooze: '১০ মিনিট পরে মনে করান', next: 'পরের অ্যাকাউন্ট →',
+  },
+  mixed: {
+    accounts: 'Accounts', priorityMode: 'Priority মোড', sets: 'Sets', autoFront: 'Allow এলে auto সামনে আনবে',
+    sound: 'Sound', sleep: 'Inactive tile sleep (RAM বাঁচবে)', search: 'Search accounts…',
+    syncNote: 'Profile sync: এখনো চালু হয়নি। firebase-config.json যোগ করলে আপনার account list, priority আর Always Allow settings অন্য PC-তে auto চলে আসবে। Muse-এর login কখনো sync হবে না — প্রতিটা Muse-এ নতুন PC-তে প্রথমবার একবার করে login করতে হবে।',
+    bringFront: 'সামনে আনুন', snooze: 'Snooze 10 min', next: 'Next account →',
+  },
+};
+const t = (key) => (I18N[state.language] || I18N.en)[key] || I18N.en[key] || key;
+
+const PALETTE = ['#7c5cff', '#0ea5e9', '#22c55e', '#f59e0b', '#ef4444', '#ec4899', '#14b8a6', '#f97316', '#a855f7', '#64748b'];
+const colorFor = (id) => PALETTE[(id - 1) % PALETTE.length];
+
+let state = {
+  accounts: [], activity: {}, alwaysAllow: [], autoAllowLog: [], autoFront: true, delays: {},
+  focusedId: 1, history: [], language: 'en', layout: 4, locked: false, needsAllow: [],
+  pinnedSets: { A: null, B: null, C: null }, priorityMode: 'hybrid', priorityOrder: [],
+  queue: [], scheduled: [], sleepInactive: false, soundOn: true, starred: [], templates: [], theme: 'dark',
+};
+let countdowns = new Map(); // id -> seconds left
+let searchTerm = '';
+let panelsVisible = true;
+let selectedBulk = new Set();
+let currentSetToSave = 'A';
+
+const $ = (id) => document.getElementById(id);
+const listEl = $('accountList'), gridEl = $('grid'), statusEl = $('status'),
+  banner = $('alertBanner'), alertText = $('alertText');
+
+function nameFor(id) { const a = state.accounts.find(x => x.id === id); return a ? a.name : `Muse ${id}`; }
+function colorForId(id) { const a = state.accounts.find(x => x.id === id); return a ? a.color : colorFor(id); }
+function visibleIds() { return state.layout === 1 ? [state.focusedId] : state.priorityOrder.slice(0, state.layout); }
+function colsFor(n) { return n === 1 ? 'cols-1' : n <= 4 ? 'cols-2' : 'cols-3'; }
+function aaCount() { return state.alwaysAllow.length; }
+function aaState() { return aaCount() === 0 ? 'off' : aaCount() === state.accounts.length ? 'on' : 'partial'; }
+
+function applyI18n() {
+  document.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = t(el.dataset.i18n); });
+  $('searchBox').placeholder = t('search');
+  $('syncNote').textContent = t('syncNote');
+  $('goToAllow').textContent = t('bringFront');
+  $('snoozeBtn').textContent = t('snooze');
+  $('nextBtn').textContent = t('next');
+  document.querySelectorAll('.lang-switch button').forEach(b => b.classList.toggle('active', b.dataset.lang === state.language));
+  document.body.dataset.theme = state.theme;
+  $('themeBtn').textContent = state.theme === 'dark' ? '☀ Light' : '☾ Dark';
+}
+
+function renderSidebar() {
+  const term = searchTerm.trim().toLowerCase();
+  listEl.innerHTML = '';
+  const order = state.priorityOrder.filter(id => !term || nameFor(id).toLowerCase().includes(term));
+  $('accCount').textContent = state.accounts.length;
+  order.forEach((id, idx) => {
+    const a = state.accounts.find(x => x.id === id);
+    if (!a) return;
+    const d = document.createElement('div');
+    const need = state.needsAllow.includes(id);
+    const aa = state.alwaysAllow.includes(id);
+    const compact = state.accounts.length > 10;
+    d.className = 'acc' + (id === state.focusedId ? ' active' : '') + (need ? ' needs-allow' : '') + (compact ? ' compact' : '');
+    d.draggable = true;
+    d.innerHTML = `<span class="dot" style="background:${a.color}"></span>
+      <span class="nm">${a.name}${state.starred.includes(id) ? ' ★' : ''}</span>
+      <span class="st">${need ? 'Allow!' : aa ? 'Always Allow ON' : 'Priority ' + (idx + 1)}</span>
+      <label class="aa-wrap" title="Always Allow — auto-click Allow after delay"><input type="checkbox" class="aa-check" ${aa ? 'checked' : ''} /><span class="aa-label">${compact ? '' : 'Always Allow'}</span></label>
+      <select class="delay-sel" title="Auto-allow delay (seconds)">${[3, 4, 5].map(s => `<option value="${s}" ${ (state.delays[id] || 5) === s ? 'selected' : ''}>${s}s</option>`).join('')}</select>
+      <button class="mini" title="Star">★</button>`;
+    d.onclick = (e) => { if (e.target.closest('.aa-wrap,.delay-sel,.mini')) return; state.focusedId = id; window.museMulti.focusAccount(id); };
+    d.querySelector('.aa-check').onchange = (e) => { window.museMulti.toggleAlwaysAllow(id, e.target.checked); };
+    d.querySelector('.delay-sel').onchange = (e) => { window.museMulti.setAlwaysAllowDelay(id, Number(e.target.value)); };
+    d.querySelector('.mini').onclick = (e) => { e.stopPropagation(); window.museMulti.starAccount(id, !state.starred.includes(id)); };
+    d.ondragstart = (e) => e.dataTransfer.setData('text/plain', String(id));
+    d.ondragover = (e) => e.preventDefault();
+    d.ondrop = (e) => {
+      e.preventDefault();
+      const dragged = Number(e.dataTransfer.getData('text/plain'));
+      const from = state.priorityOrder.indexOf(dragged), to = state.priorityOrder.indexOf(id);
+      if (from < 0 || to < 0) return;
+      state.priorityOrder.splice(to, 0, state.priorityOrder.splice(from, 1)[0]);
+      window.museMulti.setPriority(state.priorityOrder);
+    };
+    d.ondblclick = () => {
+      const name = window.prompt('Rename account:', a.name);
+      if (name !== null) window.museMulti.renameAccount({ color: a.color, group: a.group, id, name: name.trim() || a.name });
+    };
+    listEl.appendChild(d);
+  });
+}
+
+function renderGrid() {
+  const vis = visibleIds();
+  gridEl.className = colsFor(vis.length);
+  gridEl.innerHTML = '';
+  vis.forEach(id => {
+    const need = state.needsAllow.includes(id);
+    const aa = state.alwaysAllow.includes(id);
+    const cd = countdowns.get(id);
+    const tEl = document.createElement('div');
+    tEl.className = 'tile' + (need ? ' needs-allow' : '');
+    tEl.innerHTML = `<div class="tile-head"><span class="dot" style="background:${colorForId(id)}"></span><b>${nameFor(id)}</b>
+      <span>${need ? (cd !== undefined ? `Auto-allow in ${cd}s… ` : 'Allow needed — approve it') : 'muse.ai — separate login'}</span>
+      ${cd !== undefined ? '<button data-act="cancel">Cancel auto-allow</button>' : ''}
+      <label class="aa-wrap tile-aa" title="Always Allow"><input type="checkbox" class="aa-check" ${aa ? 'checked' : ''} /><span class="aa-label">Always Allow</span></label>
+      <button data-act="reload">↻</button><button data-act="max">${state.layout === 1 ? 'Back to grid' : 'Fullscreen'}</button></div>
+      <div class="tile-body">Muse is loading… (real muse.ai runs in this tile)</div>`;
+    tEl.querySelector('[data-act="reload"]').onclick = () => window.museMulti.reloadAccount(id);
+    tEl.querySelector('[data-act="max"]').onclick = () => {
+      if (state.layout === 1) { window.museMulti.setLayout(4); }
+      else { state.focusedId = id; window.museMulti.focusAccount(id); }
+    };
+    const cancelBtn = tEl.querySelector('[data-act="cancel"]');
+    if (cancelBtn) cancelBtn.onclick = () => window.museMulti.cancelAutoAllow(id);
+    tEl.querySelector('.aa-check').onchange = (e) => window.museMulti.toggleAlwaysAllow(id, e.target.checked);
+    gridEl.appendChild(tEl);
+  });
+}
+
+function renderTop() {
+  const btn = $('aaAllBtn');
+  const st = aaState();
+  btn.className = 'aa-all ' + st;
+  btn.textContent = `Always Allow All · ${st === 'on' ? 'ON' : st === 'partial' ? 'PARTIAL' : 'OFF'} · ${aaCount()}/${state.accounts.length}`;
+  document.querySelectorAll('#layouts button').forEach(b => b.classList.toggle('active', Number(b.dataset.layout) === state.layout));
+  const vis = visibleIds();
+  statusEl.textContent = state.layout === 1
+    ? `${nameFor(state.focusedId)} fullscreen — Esc for grid`
+    : `${vis.length} shown · ${state.accounts.length - vis.length} in background · Always Allow ON: ${aaCount()}` +
+      (state.needsAllow.length ? ` · ⚠ ${state.needsAllow.length} need Allow` : ' · No Allow waiting');
+  $('priorityMode').value = state.priorityMode;
+  $('autoFront').checked = state.autoFront;
+  $('soundOn').checked = state.soundOn;
+  $('sleepOn').checked = state.sleepInactive;
+  $('lockOverlay').classList.toggle('hidden', !state.locked);
+}
+
+function renderPanels() {
+  // Auto-allow log
+  $('autoLog').innerHTML = state.autoAllowLog.length
+    ? state.autoAllowLog.slice().reverse().map(x => `<div>${nameFor(x.id)} — auto-allowed after ${x.delay}s · ${new Date(x.at).toLocaleTimeString()}${x.clicked ? '' : ' (button not found)'}</div>`).join('')
+    : 'No auto-allows yet.';
+  // Allow queue
+  $('allowQueue').innerHTML = state.queue.length
+    ? state.queue.map(q => `<div>${nameFor(q.id)} — waiting since ${new Date(q.at).toLocaleTimeString()}${q.snoozedUntil ? ' · snoozed until ' + new Date(q.snoozedUntil).toLocaleTimeString() : ''}</div>`).join('')
+    : 'No account is waiting for Allow.';
+  // Templates
+  $('templateList').innerHTML = state.templates.map((tp, i) =>
+    `<div class="tpl"><span>${tp}</span><button data-i="${i}">Use</button><button data-r="${i}">✕</button></div>`).join('');
+  $('templateList').querySelectorAll('[data-i]').forEach(b => b.onclick = () => {
+    const text = state.templates[Number(b.dataset.i)];
+    const ids = [...selectedBulk.size ? selectedBulk : visibleIds()];
+    window.museMulti.bulkComment(ids, text);
+  });
+  $('templateList').querySelectorAll('[data-r]').forEach(b => b.onclick = () => window.museMulti.removeTemplate(Number(b.dataset.r)));
+  // Scheduler
+  $('schedList').innerHTML = state.scheduled.map(s =>
+    `<div>${nameFor(s.accountId)} · ${new Date(s.at).toLocaleString()} · ${s.text} ${s.done ? '✓ done' : '⏳ waiting'}</div>`).join('') || 'Nothing scheduled.';
+  // Activity + daily summary
+  const today = new Date().toDateString();
+  let cToday = 0, aToday = 0;
+  $('activityBox').innerHTML = state.accounts.map(a => {
+    const act = state.activity[a.id] || { allows: 0, comments: 0, lastActive: null };
+    return `<div>${a.name} — ${act.comments} comments · ${act.allows} allows · last active ${act.lastActive ? new Date(act.lastActive).toLocaleTimeString() : '—'}</div>`;
+  }).join('');
+  state.history.forEach(h => { if (new Date(h.at).toDateString() === today) { if (h.type === 'auto-allowed' || h.type === 'allow-needed') aToday++; } });
+  cToday = Object.values(state.activity).reduce((s, a) => s + (a.comments || 0), 0);
+  $('dailyBox').textContent = `Today: ${cToday} comments queued · ${aToday} Allow events · ${state.alwaysAllow.length} accounts on Always Allow.`;
+  $('historyBox').innerHTML = state.history.slice(0, 15).map(h =>
+    `<div>${new Date(h.at).toLocaleTimeString()} — ${h.type}${h.id ? ' · ' + nameFor(h.id) : ''} ${h.text || ''}</div>`).join('') || 'No activity yet.';
+}
+
+function render() { applyI18n(); renderSidebar(); renderGrid(); renderTop(); renderPanels(); }
+
+// ------------------------------------------------------------------ events
+document.querySelectorAll('#layouts button').forEach(b => b.onclick = () => window.museMulti.setLayout(Number(b.dataset.layout)));
+$('aaAllBtn').onclick = () => window.museMulti.toggleAlwaysAllowAll(aaState() !== 'on');
+$('searchBox').oninput = (e) => { searchTerm = e.target.value; renderSidebar(); };
+$('priorityMode').onchange = (e) => window.museMulti.setPriorityMode(e.target.value);
+document.querySelectorAll('[data-set]').forEach(b => b.onclick = () => { currentSetToSave = b.dataset.set; window.museMulti.loadSet(b.dataset.set); });
+$('saveSetBtn').onclick = () => window.museMulti.saveSet(currentSetToSave, [...state.priorityOrder]);
+$('resetPriorityBtn').onclick = () => window.museMulti.resetPriority();
+$('resetLayoutBtn').onclick = () => window.museMulti.resetLayout();
+$('resetAllBtn').onclick = () => { if (window.confirm('Reset priority, layout and Always Allow to defaults?')) window.museMulti.resetAll(); };
+$('autoFront').onchange = (e) => window.museMulti.toggleAutoFront(e.target.checked);
+$('soundOn').onchange = (e) => window.museMulti.toggleSound(e.target.checked);
+$('sleepOn').onchange = (e) => window.museMulti.toggleSleep(e.target.checked);
+$('simulateBtn').onclick = () => window.museMulti.simulateAllow(visibleIds()[0] || 1);
+$('addAccBtn').onclick = () => {
+  const name = window.prompt('New account name:', `Muse ${state.accounts.length + 1}`);
+  if (name !== null) window.museMulti.addAccount(name.trim() || undefined);
+};
+$('removeAccBtn').onclick = () => {
+  if (window.confirm(`Remove ${nameFor(state.focusedId)}? Its login will be lost from this app.`)) window.museMulti.removeAccount(state.focusedId);
+};
+$('goToAllow').onclick = () => {
+  const id = state.needsAllow[0]; if (!id) return;
+  state.focusedId = id; window.museMulti.focusAccount(id);
+  banner.classList.add('hidden');
+};
+$('snoozeBtn').onclick = () => {
+  const id = state.needsAllow[0]; if (!id) return;
+  window.museMulti.snoozeAllow(id, 10); banner.classList.add('hidden');
+};
+$('addTemplateBtn').onclick = () => { const v = $('newTemplate').value.trim(); if (v) { window.museMulti.addTemplate(v); $('newTemplate').value = ''; } };
+$('bulkSendBtn').onclick = () => {
+  const text = $('bulkText').value.trim(); if (!text) return;
+  const ids = [...selectedBulk.size ? selectedBulk : visibleIds()];
+  window.museMulti.bulkComment(ids, text); $('bulkText').value = '';
+};
+$('schedAddBtn').onclick = () => {
+  const text = $('schedText').value.trim(), at = $('schedTime').value;
+  if (!text || !at) return;
+  window.museMulti.scheduleComment(state.focusedId, new Date(at).toISOString(), text);
+  $('schedText').value = '';
+};
+$('nextBtn').onclick = () => {
+  const i = state.priorityOrder.indexOf(state.focusedId);
+  const next = state.priorityOrder[(i + 1) % state.priorityOrder.length];
+  state.focusedId = next; window.museMulti.focusAccount(next);
+};
+document.querySelectorAll('.lang-switch button').forEach(b => b.onclick = () => window.museMulti.setLanguage(b.dataset.lang));
+$('themeBtn').onclick = () => window.museMulti.setTheme(state.theme === 'dark' ? 'light' : 'dark');
+$('panelToggle').onclick = () => { panelsVisible = !panelsVisible; $('panels').style.display = panelsVisible ? '' : 'none'; };
+$('pinSaveBtn').onclick = () => { window.museMulti.setPin($('pinSet').value); $('pinSet').value = ''; alert('PIN saved. Use "Lock now" to test it.'); };
+$('lockBtn').onclick = () => window.museMulti.lockNow();
+$('unlockBtn').onclick = () => window.museMulti.unlock($('pinInput').value);
+$('pinInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') window.museMulti.unlock($('pinInput').value); });
+$('popoutBtn').onclick = () => window.museMulti.popoutAccount(state.focusedId);
+$('checkUpdateBtn').onclick = () => { $('updateStatus').textContent = 'Checking…'; window.museMulti.checkForUpdates(); };
+$('updateBtn').onclick = () => { window.museMulti.downloadUpdate(); $('updateBtn').textContent = 'Downloading update…'; };
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && state.layout === 1) window.museMulti.setLayout(4);
+  if (e.ctrlKey && e.key >= '1' && e.key <= '9') {
+    const id = Number(e.key);
+    if (state.accounts.some(a => a.id === id)) { state.focusedId = id; window.museMulti.focusAccount(id); }
+  }
+});
+
+// ------------------------------------------------------------ events (main)
+window.museMulti.onState((d) => {
+  const langChanged = d.language !== state.language;
+  state = { ...state, ...d };
+  state.alwaysAllow = d.alwaysAllow || state.alwaysAllow;
+  if (langChanged) applyI18n();
+  render();
+});
+window.museMulti.onAllow((d) => {
+  if (!state.needsAllow.includes(d.id)) state.needsAllow.push(d.id);
+  alertText.textContent = `${nameFor(d.id)} is asking for Allow!`;
+  banner.classList.remove('hidden');
+  if (state.soundOn) $('beep').play().catch(() => {});
+  render();
+});
+window.museMulti.onAllowCleared((id) => {
+  state.needsAllow = state.needsAllow.filter(x => x !== id);
+  if (!state.needsAllow.length) banner.classList.add('hidden');
+  render();
+});
+window.museMulti.onAutoAllowed((d) => {
+  state.autoAllowLog.push(d);
+  countdowns.delete(d.id);
+  state.needsAllow = state.needsAllow.filter(x => x !== d.id);
+  render();
+});
+window.museMulti.onAutoAllowTick((d) => { countdowns.set(d.id, d.left); renderGrid(); renderTop(); });
+window.museMulti.onAutoAllowCancelled((d) => { countdowns.delete(d.id); render(); });
+window.museMulti.onAlwaysAllowChanged((d) => {
+  if (d.value && !state.alwaysAllow.includes(d.id)) state.alwaysAllow.push(d.id);
+  if (!d.value) state.alwaysAllow = state.alwaysAllow.filter(x => x !== d.id);
+  render();
+});
+window.museMulti.onUpdateAvailable((d) => {
+  $('updateBtn').classList.remove('hidden');
+  $('updateBtn').textContent = `Update available — v${d.version} · Click to update`;
+});
+window.museMulti.onUpdateDownloaded(() => {
+  $('updateBtn').textContent = 'Update downloaded — Restart to install';
+  $('updateBtn').onclick = () => window.museMulti.quitAndInstall();
+});
+window.museMulti.onUpdateStatus((d) => {
+  $('updateStatus').textContent = d.status === 'up-to-date' ? 'You are up to date.' : d.status === 'available' ? `Version ${d.version} available.` : 'Update check unavailable — GitHub repo not set up yet (see README).';
+  if (d.status === 'available') $('updateBtn').classList.remove('hidden');
+});
+window.museMulti.onCompanionInfo((d) => {
+  $('companionBox').innerHTML = `Open on any phone/laptop on this network: <b>${d.url}</b><br>Token (paste it there): <code>${d.token}</code><br><span class="hint">Work runs on this PC — the companion only shows and controls it. From outside home, use Tailscale or a Cloudflare Tunnel to this port (${d.port}). Firebase cloud sync is separate and optional.</span>`;
+});
+window.museMulti.onUnlockResult((d) => {
+  if (!d.ok) $('pinErr').textContent = 'Wrong PIN.';
+  else { $('pinInput').value = ''; $('pinErr').textContent = ''; }
+});
+
+window.museMulti.getCompanionInfo();
+render();

@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Muse Multi — v1.0</title>
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body data-theme="dark">
+<div id="lockOverlay" class="hidden">
+  <div class="lock-box">
+    <h2 id="lockTitle">Muse Multi is locked</h2>
+    <p>Enter your PIN to unlock.</p>
+    <input id="pinInput" type="password" inputmode="numeric" maxlength="8" placeholder="PIN" />
+    <button id="unlockBtn">Unlock</button>
+    <p id="pinErr" class="err"></p>
+  </div>
+</div>
+
+<aside id="sidebar">
+  <div class="brand">Muse <span>Multi</span><small>v1.0 · Windows</small></div>
+  <div class="search-row"><input id="searchBox" type="search" placeholder="Search accounts…" /></div>
+  <div class="side-label"><span data-i18n="accounts">Accounts</span> · <span id="accCount">10</span></div>
+  <div id="accountList"></div>
+  <div class="side-foot">
+    <div class="row"><label data-i18n="priorityMode">Priority mode</label>
+      <select id="priorityMode"><option value="manual">Manual</option><option value="auto">Auto</option><option value="hybrid" selected>Hybrid</option></select>
+    </div>
+    <div class="row"><span data-i18n="sets">Sets</span>
+      <button data-set="A">A</button><button data-set="B">B</button><button data-set="C">C</button>
+      <button id="saveSetBtn" title="Save current order as a set">Save</button>
+    </div>
+    <div class="row">
+      <button id="resetPriorityBtn">Reset priority</button>
+      <button id="resetLayoutBtn">Reset layout</button>
+      <button id="resetAllBtn">Full reset</button>
+    </div>
+    <label><input type="checkbox" id="autoFront" checked /> <span data-i18n="autoFront">Bring to front when Allow arrives</span></label>
+    <label><input type="checkbox" id="soundOn" checked /> <span data-i18n="sound">Sound</span></label>
+    <label><input type="checkbox" id="sleepOn" /> <span data-i18n="sleep">Sleep inactive tiles (save RAM)</span></label>
+    <button id="simulateBtn">Simulate Allow</button>
+    <button id="addAccBtn">+ Add account</button>
+    <button id="removeAccBtn">− Remove current account</button>
+    <p class="hint" id="syncNote"></p>
+  </div>
+</aside>
+
+<main id="main">
+  <header id="topbar">
+    <div class="layouts" id="layouts">
+      <button data-layout="1">1</button>
+      <button data-layout="4" class="active">4</button>
+      <button data-layout="6">6</button>
+      <button data-layout="9">9</button>
+    </div>
+    <button id="aaAllBtn" class="aa-all off" title="One click: Always Allow for ALL accounts">Always Allow All · OFF · 0/10</button>
+    <div id="status">—</div>
+    <button id="updateBtn" class="hidden" title="A new version is available">Update available</button>
+    <div class="lang-switch">
+      <button data-lang="en" class="active">EN</button><button data-lang="bn">বাংলা</button><button data-lang="mixed">Mixed</button>
+    </div>
+    <button id="themeBtn" title="Dark / Light">☀ Light</button>
+    <button id="panelToggle">☰ Panels</button>
+  </header>
+  <div id="alertBanner" class="hidden">⚠ <span id="alertText"></span>
+    <button id="goToAllow">Bring to front</button>
+    <button id="snoozeBtn">Snooze 10 min</button>
+  </div>
+  <section id="grid"></section>
+  <p id="note">Each tile runs the real muse.ai in its own login (separate session partition). This UI is only the shell — the page inside is the real Muse.</p>
+
+  <section id="panels">
+    <div class="panel" id="panel-allow">
+      <h3>Auto-Allow log</h3>
+      <div id="autoLog">No auto-allows yet.</div>
+      <h3>Allow queue</h3>
+      <div id="allowQueue">No account is waiting for Allow.</div>
+    </div>
+    <div class="panel" id="panel-templates">
+      <h3>Comment templates</h3>
+      <div id="templateList"></div>
+      <div class="row"><input id="newTemplate" placeholder="New template…" /><button id="addTemplateBtn">Add</button></div>
+      <h3>Bulk comment</h3>
+      <textarea id="bulkText" rows="2" placeholder="One comment for several accounts…"></textarea>
+      <div class="row"><button id="bulkSendBtn">Fill into selected accounts</button><span class="hint">Select accounts in the sidebar (click) — the text is filled into each account's composer, never sent without you seeing it.</span></div>
+      <h3>Comment scheduler</h3>
+      <div class="row"><input id="schedText" placeholder="Comment…" /><input id="schedTime" type="datetime-local" /><button id="schedAddBtn">Schedule</button></div>
+      <div id="schedList"></div>
+    </div>
+    <div class="panel" id="panel-activity">
+      <h3>Activity dashboard</h3>
+      <div id="activityBox"></div>
+      <h3>Daily summary</h3>
+      <div id="dailyBox"></div>
+      <h3>History</h3>
+      <div id="historyBox"></div>
+    </div>
+    <div class="panel" id="panel-more">
+      <h3>Companion (Chrome + Mobile)</h3>
+      <div id="companionBox">Loading…</div>
+      <h3>Settings</h3>
+      <div class="row"><input id="pinSet" type="password" maxlength="8" placeholder="Set app PIN (optional)" /><button id="pinSaveBtn">Set PIN</button><button id="lockBtn">Lock now</button></div>
+      <div class="row"><button id="checkUpdateBtn">Check for updates</button><span id="updateStatus"></span></div>
+      <div class="row"><button id="popoutBtn">Pop out current account (2nd monitor)</button></div>
+      <div class="row"><button id="nextBtn">Next account →</button><span class="hint">Shortcuts: Ctrl+1…9 switch · Esc back to grid</span></div>
+      <h3>Keyboard shortcuts</h3>
+      <p class="hint">Ctrl+1…9 switch account · Esc grid · Ctrl+Enter send (inside Muse)</p>
+    </div>
+  </section>
+</main>
+<audio id="beep" src="data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA="></audio>
+<script src="renderer.js"></script>
+</body>
+</html>

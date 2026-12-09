@@ -1,0 +1,87 @@
+# Muse Multi — v1.0 (Windows, final)
+
+10+ Muse accounts in one Windows window. Split grid 1 / 4 / 6 / 9, priority, Allow brings to front, per-account Always Allow with 3/4/5-second delay, Always Allow All button, cloud profile sync (optional), Chrome + Mobile Live Companions, auto-update.
+
+## How it works
+
+- Each account is a separate Electron `WebContentsView` with its own session partition (`persist:muse-1` … `persist:muse-40`). Cookies/logins are fully separate. Log in once per tile and it stays logged in.
+- `muse.ai` is loaded directly in the view, NOT in an iframe (Muse blocks iframe embedding).
+- Allow is detected by `preload-allow.js` — when an Allow / Approve button appears on a Muse page, the app flashes that tile and brings it to the front (unless Always Allow handles it). This is heuristic DOM watching; Muse has no official API. If Muse changes its button text, update `looksLikeAllow()` in `preload-allow.js` and `tryAutoAllow()` in `main.js`.
+
+## Always Allow (the main feature)
+
+- Per-account toggle, default OFF. Turn it ON once for an account and every time that account asks Allow, the app waits the chosen delay (3, 4 or 5 seconds, default 5s) and clicks Allow automatically. A countdown shows in the tile and you can Cancel that one auto-allow.
+- Big **Always Allow All** button in the top toolbar: one click turns Always Allow ON for ALL accounts (green, ON · 10/10), click again to turn all OFF (grey, OFF · 0/10). If only some are ON it shows PARTIAL (amber).
+- Every auto-allow is logged with time and delay (Auto-Allow log panel). If the button is not found (Muse changed its UI), it falls back to the manual Allow flow and notifies you.
+- Safety: auto-allow approves whatever Muse asked for on that account. Only turn it on for accounts you fully trust. It is never ON by default.
+
+## Install (Windows)
+
+1. Download `Muse-Multi-Setup-1.0.0.exe` from the GitHub Releases page (or use the installer file given to you).
+2. Run it. If Windows SmartScreen appears (unsigned build): **More info → Run anyway** — normal for a self-built app. A code-signing certificate (~$200–400/year) would remove this warning; it is optional.
+3. First run: log in once per tile in Muse. After that the logins persist.
+
+Or run from source (needs Node.js 20 LTS):
+```powershell
+cd muse-multi-account-windows
+npm install
+npm start
+```
+
+## Updating — your data is safe
+
+- Your data (Muse logins in the partitions, account list, settings, Always Allow flags, templates) lives in Electron **userData** (`%APPDATA%\Muse Multi`), separate from the app folder. Installing a newer version over the old one does NOT log you out and does NOT erase settings.
+- **Auto-update:** the app checks GitHub Releases on startup. When a new version is out, an **"Update available"** button appears in the top bar — click it and it downloads, then restarts into the new version. Settings → "Check for updates" checks on demand.
+- **Manual update:** download the new installer and run it over the old install. Same result.
+- The ONLY ways to lose data: a full uninstall with "delete user data" ticked, or deleting `%APPDATA%\Muse Multi` by hand. Never change `persist:muse-<id>` partition names in an update — that would log that account out.
+
+## GitHub setup (for auto-update + source of truth)
+
+The user asked how to give the GitHub link. Steps (do this once, on github.com, signed in as the user):
+1. Create a **private** repo named **`muse-multi-account`** (New → Private → name `muse-multi-account`).
+2. In this folder: `git init` (if needed), `git add .`, `git commit -m "Muse Multi v1.0"`, `git remote add origin https://github.com/<YOUR-USERNAME>/muse-multi-account.git`, `git push -u origin main`.
+3. In `package.json`, change `"publish": { "owner": "YOUR_GITHUB_USERNAME", ... }` to your real GitHub username, then rebuild. Without this, auto-update cannot find releases — the app still works fully, it just cannot check for updates.
+4. To release an update: bump `version` in `package.json`, run `npm run build:win`, then upload the `dist/Muse-Multi-Setup-<version>.exe` (and the `latest.yml` in `dist/`) to a new GitHub Release. The app's auto-updater reads that release.
+5. Give the repo link to any agent that should update the app later — that repo is the single source of truth. Never keep two live copies.
+
+## Profile sync (optional — Firebase)
+
+- The app works fully offline/local without Firebase.
+- To sync the account list, priority, Always Allow flags and templates to another PC: create a Firebase project (free tier is enough), copy `firebase-config.example.json` to `firebase-config.json` and fill in your keys. NEVER commit `firebase-config.json` — it is in `.gitignore`. See `sync.js` for the wiring points (`uploadProfile` / `downloadProfile`).
+- What NEVER syncs: Muse passwords, cookies, login sessions. Each Muse account needs a one-time login per new PC.
+
+## Chrome + Mobile Live Companions (local network, no Firebase needed)
+
+- The app serves a companion page on your PC at `http://localhost:4780` (port shown in the app, with a token). Any browser on the same Wi-Fi / Tailscale network can open it with that token, see the live account grid, press Allow, and toggle Always Allow. The work always runs on this PC — the companion only shows and controls it.
+- From outside the home network, use Tailscale or a Cloudflare Tunnel pointing at port 4780.
+- The phone companion is the same page (mobile-friendly) — sign in with the same token and you get the full grid, updates and Always Allow controls, not just an Allow notification.
+
+## Use
+
+- Top bar: 1 / 4 / 6 / 9 grid buttons, Always Allow All, Update available, language EN / বাংলা / Mixed, Dark / Light, Panels.
+- Left list: click an account to open it, drag to reorder priority, double-click to rename, ★ to star. Per-account Always Allow switch + 3/4/5s delay selector on every row (when you have more than 10 accounts it shrinks to a colour-only switch: green = ON, grey = OFF).
+- Click a tile for fullscreen, Esc for grid. Ctrl+1…9 to switch accounts.
+- Panels (bottom): Auto-Allow log + Allow queue (with Snooze), comment templates, bulk comment, comment scheduler, activity dashboard, daily summary, history, companion info, Settings (app PIN lock, Check for updates, pop-out to second monitor).
+- Sets A/B/C: save the current account order as a set, click a set letter to load it. Priority / Layout / Full Reset buttons in the sidebar.
+
+## Limits (honest)
+
+- Allow detection is heuristic — if Muse changes its button text, update the lists in `preload-allow.js` / `main.js`.
+- 10 WebViews at once use real RAM; 16GB recommended. "Sleep inactive tiles" in the sidebar throttles background views.
+- Very fast activity across many accounts from one device can occasionally trigger Muse verification.
+- Unsigned installer shows SmartScreen on first run (see Install).
+- Auto-update needs the GitHub repo + a published release (see GitHub setup). Without it, the app works but cannot auto-update.
+- Firebase sync and remote companions need the setup steps above; without them the app is local-only, which is the default.
+
+## Files
+
+- `main.js` — window, views, grid layout, Allow engine, Always Allow + delay, queue, scheduler, companion server, auto-updater
+- `preload-allow.js` — inside each Muse view, watches for Allow/Approve buttons
+- `preload-ui.js` — safe IPC bridge for the UI window
+- `renderer/` — sidebar, topbar, tiles, panels, i18n (EN default, বাংলা, Mixed), dark/light
+- `companion.js` — local HTTP companion server (port 4780, token-gated)
+- `sync.js` — cloud profile sync shape (Firebase stub — no keys, no network until configured)
+- `accounts.json` — account names/colors/groups/partitions only (NO passwords, NO cookies)
+- `firebase-config.example.json` — example Firebase config (copy to `firebase-config.json`, never commit)
+- `package.json` — Electron 32, electron-builder, electron-updater, `npm start` / `npm run build:win`
+- `run.bat` — Windows double-click runner
