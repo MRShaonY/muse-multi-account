@@ -311,22 +311,81 @@ function notify(title, body) {
   } catch {}
 }
 
+// Click the Allow / Approve button inside one account's Muse page.
+// Broad matcher (keep in sync with looksLikeAllow() in preload-allow.js):
+// any visible button / role="button" / link / input-button whose own text,
+// aria-label or title contains "allow" or "approve" (label < 60 chars).
+// Returns true only if a matching element was found and clicked.
 async function tryAutoAllow(id) {
   const view = views.get(id);
   if (!view) return false;
   try {
     return await view.webContents.executeJavaScript(`(() => {
-      const btns = [...document.querySelectorAll('button, [role="button"]')];
-      const b = btns.find(el => {
-        if (el.offsetParent === null) return false;
+      const els = [...document.querySelectorAll('button, [role="button"], a, input[type="button"], input[type="submit"]')];
+      const b = els.find(el => {
+        if (el.offsetParent === null) return false; // hidden
+        const vals = [el.innerText, el.getAttribute('aria-label'), el.getAttribute('title')];
+        for (const v of vals) {
+          const s = (v || '').trim().toLowerCase();
+          if (s.length > 0 && s.length < 60 && (s.includes('allow') || s.includes('approve'))) return true;
+        }
         const t = (el.innerText || '').trim().toLowerCase();
-        return t === 'allow' || t.startsWith('allow ') || t === 'approve' || t.startsWith('approve ') || t.includes('allow access');
+        return t.includes('needs your approval') || t.includes('waiting for approval') ||
+          (t.includes('confirm') && t.length < 30);
       });
       if (!b) return false;
       b.click();
       return true;
     })()`);
   } catch { return false; }
+}
+
+// Manual Approve: the user pressed the app's own Approve button (tile
+// header, Allow queue, banner, or a companion). Clicks the Allow button
+// inside that account's Muse page and reports the result visibly —
+// clicked=true clears the request, clicked=false keeps it waiting and
+// shows a clear "button not found" banner so the user can click Allow
+// inside the Muse page itself.
+async function manualApprove(id) {
+  const clicked = await tryAutoAllow(id);
+  const acc = ACCOUNTS.find(a => a.id === id);
+  autoAllowLog.push({ at: new Date().toISOString(), clicked, delay: 0, id, manual: true });
+  if (autoAllowLog.length > 50) autoAllowLog = autoAllowLog.slice(-50);
+  if (clicked) {
+    if (acc) acc.needsAllow = false;
+    queue = queue.filter(q => q.id !== id);
+    cancelCountdown(id, true);
+    touchActivity(id, 'allow');
+    logEvent('manual-approved', id, `${acc ? acc.name : 'Muse ' + id} approved manually (button clicked)`);
+    saveState();
+    if (win) win.webContents.send('manual-approve-result', { clicked: true, id });
+    layoutViews();
+  } else {
+    if (acc) {
+      acc.needsAllow = true;
+      if (!queue.some(q => q.id === id)) queue.push({ at: new Date().toISOString(), id, snoozedUntil: null });
+    }
+    logEvent('manual-approve-failed', id, `${acc ? acc.name : 'Muse ' + id} — Approve pressed but no Allow button was found in the Muse page`);
+    saveState();
+    if (win) win.webContents.send('manual-approve-result', { clicked: false, id });
+    if (win) win.webContents.send('auto-allow-failed', { id });
+    notify('Allow needs you', `${acc ? acc.name : 'Muse ' + id} asked for Allow, but the button was not found. Click Allow inside the Muse page.`);
+    layoutViews();
+  }
+  return clicked;
+}
+
+// If Always Allow is turned ON for an account that already has a pending
+// Allow request (it arrived while Always Allow was OFF), the request would
+// otherwise sit forever — handleAllow() already returned for it. Start its
+// countdown now, with that account's 3/4/5s delay.
+function maybeStartPendingCountdown(id) {
+  const acc = ACCOUNTS.find(a => a.id === id);
+  if (!acc || !acc.needsAllow) return false;
+  if (!alwaysAllow.has(id)) return false;
+  if (pendingCountdowns.has(id)) return false;
+  startCountdown(id, defaultDelay(id));
+  return true;
 }
 
 function startCountdown(id, delaySec) {
@@ -367,7 +426,10 @@ async function finishAutoAllow(id, delaySec) {
   if (!clicked) { // Muse changed its UI — fall back to manual Allow flow
     if (acc) acc.needsAllow = true;
     queue.push({ at: new Date().toISOString(), id, snoozedUntil: null });
-    notify('Allow needs you', `${acc ? acc.name : 'Muse ' + id} asked for Allow, but the button was not found.`);
+    // Make the failure visible in the app, not just in the log: show the
+    // banner with the Approve button so the user can approve manually.
+    if (win) win.webContents.send('auto-allow-failed', { id });
+    notify('Allow needs you', `${acc ? acc.name : 'Muse ' + id} asked for Allow, but the button was not found. Click Allow inside the Muse page.`);
     layoutViews();
   }
 }
@@ -504,14 +566,18 @@ function startCompanion() {
     const mod = require('./companion');
     companionServer = mod.start(COMPANION_PORT, companionToken, {
       getState: () => statePayload(),
-      allow: (id) => { const v = views.get(id); if (v) { handleAllow(id, true); } return !!v; },
+      allow: async (id) => { const v = views.get(id); if (!v) return false; return manualApprove(id); },
       alwaysAllow: (id, value) => {
-        if (value) alwaysAllow.add(id); else alwaysAllow.delete(id);
+        if (value) { alwaysAllow.add(id); maybeStartPendingCountdown(id); }
+        else alwaysAllow.delete(id);
         saveState(); layoutViews();
         return true;
       },
       alwaysAllowAll: (value) => {
-        if (value) ACCOUNTS.forEach(a => alwaysAllow.add(a.id));
+        if (value) {
+          ACCOUNTS.forEach(a => alwaysAllow.add(a.id));
+          ACCOUNTS.forEach(a => maybeStartPendingCountdown(a.id));
+        }
         else alwaysAllow.clear();
         saveState(); layoutViews();
         return true;
@@ -537,7 +603,8 @@ ipcMain.on('toggle-auto-front', (_e, v) => { autoFront = v; saveState(); layoutV
 ipcMain.on('toggle-sound', (_e, v) => { soundOn = v; saveState(); layoutViews(); });
 ipcMain.on('toggle-sleep', (_e, v) => { sleepInactive = v; saveState(); layoutViews(); });
 ipcMain.on('toggle-always-allow', (_e, { id, value }) => {
-  if (value) alwaysAllow.add(id); else { alwaysAllow.delete(id); cancelCountdown(id, true); }
+  if (value) { alwaysAllow.add(id); maybeStartPendingCountdown(id); }
+  else { alwaysAllow.delete(id); cancelCountdown(id, true); }
   saveState(); layoutViews();
   if (win) win.webContents.send('always-allow-changed', { id, value });
 });
@@ -545,11 +612,15 @@ ipcMain.on('set-always-allow-delay', (_e, { delay, id }) => {
   if (DELAYS.includes(delay)) { delays[id] = delay; saveState(); layoutViews(); }
 });
 ipcMain.on('toggle-always-allow-all', (_e, value) => {
-  if (value) ACCOUNTS.forEach(a => alwaysAllow.add(a.id));
+  if (value) {
+    ACCOUNTS.forEach(a => alwaysAllow.add(a.id));
+    ACCOUNTS.forEach(a => maybeStartPendingCountdown(a.id));
+  }
   else { alwaysAllow.clear(); for (const id of [...pendingCountdowns.keys()]) cancelCountdown(id, true); }
   saveState(); layoutViews();
   logEvent('always-allow-all', null, value ? 'Always Allow turned ON for all accounts' : 'Always Allow turned OFF for all accounts');
 });
+ipcMain.on('manual-approve', (_e, id) => { manualApprove(id); });
 ipcMain.on('cancel-auto-allow', (_e, id) => {
   if (cancelCountdown(id)) {
     const acc = ACCOUNTS.find(a => a.id === id);

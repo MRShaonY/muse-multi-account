@@ -56,6 +56,8 @@ body[data-theme="light"] input, body[data-theme="light"] select, body[data-theme
 .tile-head .dot { width: 9px; height: 9px; border-radius: 50%; }
 .tile-head b { font-size: 13px; } .tile-head span { font-size: 12px; color: #9ca3af; flex: 1; min-width: 120px; }
 .tile-head button { background: #262b38; color: #e5e7eb; border: 1px solid #333; border-radius: 6px; padding: 3px 8px; cursor: pointer; font-size: 12px; }
+.tile-head button.approve { background: #22c55e; border-color: #22c55e; color: #fff; font-weight: 700; }
+.q-approve { background: #22c55e; color: #fff; border: 0; padding: 3px 10px; border-radius: 6px; cursor: pointer; font-weight: 700; font-size: 12px; margin-left: 6px; }
 .tile.needs-allow .tile-head { background: #7c2d12; }
 .tile-body { flex: 1; display: flex; align-items: center; justify-content: center; color: #6b7280; font-size: 13px; }
 #note { margin: 0; padding: 6px 12px; font-size: 12px; color: #6b7280; background: #171a21; flex-shrink: 0; }

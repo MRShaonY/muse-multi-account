@@ -114,8 +114,8 @@ function renderGrid() {
     const tEl = document.createElement('div');
     tEl.className = 'tile' + (need ? ' needs-allow' : '');
     tEl.innerHTML = `<div class="tile-head"><span class="dot" style="background:${colorForId(id)}"></span><b>${nameFor(id)}</b>
-      <span>${need ? (cd !== undefined ? `Auto-allow in ${cd}s… ` : 'Allow needed — approve it') : 'muse.ai — separate login'}</span>
-      ${cd !== undefined ? '<button data-act="cancel">Cancel auto-allow</button>' : ''}
+      <span>${cd !== undefined ? `Auto-allow in ${cd}s… ` : need ? 'Allow needed — approve it' : 'muse.ai — separate login'}</span>
+      ${cd !== undefined ? '<button data-act="cancel">Cancel auto-allow</button>' : need ? '<button data-act="approve" class="approve">Approve</button>' : ''}
       <label class="aa-wrap tile-aa" title="Always Allow"><input type="checkbox" class="aa-check" ${aa ? 'checked' : ''} /><span class="aa-label">Always Allow</span></label>
       <button data-act="reload">↻</button><button data-act="max">${state.layout === 1 ? 'Back to grid' : 'Fullscreen'}</button></div>
       <div class="tile-body">Muse is loading… (real muse.ai runs in this tile)</div>`;
@@ -126,6 +126,8 @@ function renderGrid() {
     };
     const cancelBtn = tEl.querySelector('[data-act="cancel"]');
     if (cancelBtn) cancelBtn.onclick = () => window.museMulti.cancelAutoAllow(id);
+    const approveBtn = tEl.querySelector('[data-act="approve"]');
+    if (approveBtn) approveBtn.onclick = () => window.museMulti.manualApprove(id);
     tEl.querySelector('.aa-check').onchange = (e) => window.museMulti.toggleAlwaysAllow(id, e.target.checked);
     gridEl.appendChild(tEl);
   });
@@ -150,14 +152,15 @@ function renderTop() {
 }
 
 function renderPanels() {
-  // Auto-allow log
+  // Auto-allow log (auto + manual Approve attempts, with clear results)
   $('autoLog').innerHTML = state.autoAllowLog.length
-    ? state.autoAllowLog.slice().reverse().map(x => `<div>${nameFor(x.id)} — auto-allowed after ${x.delay}s · ${new Date(x.at).toLocaleTimeString()}${x.clicked ? '' : ' (button not found)'}</div>`).join('')
+    ? state.autoAllowLog.slice().reverse().map(x => `<div>${nameFor(x.id)} — ${x.manual ? (x.clicked ? 'manual Approve clicked ✓' : 'manual Approve — button not found') : `auto-allowed after ${x.delay}s`} · ${new Date(x.at).toLocaleTimeString()}${!x.manual && !x.clicked ? ' (button not found)' : ''}</div>`).join('')
     : 'No auto-allows yet.';
-  // Allow queue
+  // Allow queue — each waiting account gets its own Approve button
   $('allowQueue').innerHTML = state.queue.length
-    ? state.queue.map(q => `<div>${nameFor(q.id)} — waiting since ${new Date(q.at).toLocaleTimeString()}${q.snoozedUntil ? ' · snoozed until ' + new Date(q.snoozedUntil).toLocaleTimeString() : ''}</div>`).join('')
+    ? state.queue.map(q => `<div>${nameFor(q.id)} — waiting since ${new Date(q.at).toLocaleTimeString()}${q.snoozedUntil ? ' · snoozed until ' + new Date(q.snoozedUntil).toLocaleTimeString() : ''} <button class="q-approve" data-q="${q.id}">Approve</button></div>`).join('')
     : 'No account is waiting for Allow.';
+  $('allowQueue').querySelectorAll('.q-approve').forEach(b => b.onclick = () => window.museMulti.manualApprove(Number(b.dataset.q)));
   // Templates
   $('templateList').innerHTML = state.templates.map((tp, i) =>
     `<div class="tpl"><span>${tp}</span><button data-i="${i}">Use</button><button data-r="${i}">✕</button></div>`).join('');
@@ -211,6 +214,10 @@ $('goToAllow').onclick = () => {
   const id = state.needsAllow[0]; if (!id) return;
   state.focusedId = id; window.museMulti.focusAccount(id);
   banner.classList.add('hidden');
+};
+$('approveBtn').onclick = () => {
+  const id = state.needsAllow[0]; if (!id) return;
+  window.museMulti.manualApprove(id);
 };
 $('snoozeBtn').onclick = () => {
   const id = state.needsAllow[0]; if (!id) return;
@@ -274,7 +281,29 @@ window.museMulti.onAllowCleared((id) => {
 window.museMulti.onAutoAllowed((d) => {
   state.autoAllowLog.push(d);
   countdowns.delete(d.id);
-  state.needsAllow = state.needsAllow.filter(x => x !== d.id);
+  // Only clear the request when the button was actually clicked. When the
+  // button was NOT found, main.js re-flags the account — keep it visible.
+  if (d.clicked) {
+    state.needsAllow = state.needsAllow.filter(x => x !== d.id);
+    state.queue = state.queue.filter(q => q.id !== d.id);
+    if (!state.needsAllow.length) banner.classList.add('hidden');
+  }
+  render();
+});
+window.museMulti.onManualApproveResult((d) => {
+  if (d.clicked) {
+    state.needsAllow = state.needsAllow.filter(x => x !== d.id);
+    state.queue = state.queue.filter(q => q.id !== d.id);
+    if (!state.needsAllow.length) banner.classList.add('hidden');
+  } else {
+    alertText.textContent = `${nameFor(d.id)} asked for Allow, but no Allow button was found in the Muse page — click Allow inside the tile.`;
+    banner.classList.remove('hidden');
+  }
+  render();
+});
+window.museMulti.onAutoAllowFailed((d) => {
+  alertText.textContent = `${nameFor(d.id)} asked for Allow, but no Allow button was found — click Approve below or Allow inside the tile.`;
+  banner.classList.remove('hidden');
   render();
 });
 window.museMulti.onAutoAllowTick((d) => { countdowns.set(d.id, d.left); renderGrid(); renderTop(); });
