@@ -27,7 +27,8 @@ const PALETTE = ['#7c5cff', '#0ea5e9', '#22c55e', '#f59e0b', '#ef4444', '#ec4899
 const colorFor = (id) => PALETTE[(id - 1) % PALETTE.length];
 
 let state = {
-  accounts: [], activity: {}, alwaysAllow: [], autoAllowLog: [], autoFront: true, delays: {},
+  accounts: [], activity: {}, allowDebug: {}, alwaysAllow: [], autoAllowLog: [], autoFront: true, delays: {},
+  noButton: {},
   focusedId: 1, history: [], language: 'en', layout: 4, locked: false, needsAllow: [],
   pinnedSets: { A: null, B: null, C: null }, priorityMode: 'hybrid', priorityOrder: [],
   queue: [], scheduled: [], sleepInactive: false, soundOn: true, starred: [], templates: [], theme: 'dark',
@@ -114,7 +115,7 @@ function renderGrid() {
     const tEl = document.createElement('div');
     tEl.className = 'tile' + (need ? ' needs-allow' : '');
     tEl.innerHTML = `<div class="tile-head"><span class="dot" style="background:${colorForId(id)}"></span><b>${nameFor(id)}</b>
-      <span>${cd !== undefined ? `Auto-allow in ${cd}s… ` : need ? 'Allow needed — approve it' : 'muse.ai — separate login'}</span>
+      <span>${cd !== undefined ? `Auto-allow in ${cd}s… ` : state.noButton && state.noButton[id] ? 'No Allow button found — reply in the chat' : need ? 'Allow needed — approve it' : 'muse.ai — separate login'}</span>
       ${cd !== undefined ? '<button data-act="cancel">Cancel auto-allow</button>' : need ? '<button data-act="approve" class="approve">Approve</button>' : ''}
       <label class="aa-wrap tile-aa" title="Always Allow"><input type="checkbox" class="aa-check" ${aa ? 'checked' : ''} /><span class="aa-label">Always Allow</span></label>
       <button data-act="reload">↻</button><button data-act="max">${state.layout === 1 ? 'Back to grid' : 'Fullscreen'}</button></div>
@@ -158,9 +159,20 @@ function renderPanels() {
     : 'No auto-allows yet.';
   // Allow queue — each waiting account gets its own Approve button
   $('allowQueue').innerHTML = state.queue.length
-    ? state.queue.map(q => `<div>${nameFor(q.id)} — waiting since ${new Date(q.at).toLocaleTimeString()}${q.snoozedUntil ? ' · snoozed until ' + new Date(q.snoozedUntil).toLocaleTimeString() : ''} <button class="q-approve" data-q="${q.id}">Approve</button></div>`).join('')
+    ? state.queue.map(q => `<div>${nameFor(q.id)} — waiting since ${new Date(q.at).toLocaleTimeString()}${q.snoozedUntil ? ' · snoozed until ' + new Date(q.snoozedUntil).toLocaleTimeString() : ''}${state.noButton && state.noButton[q.id] ? ' — No Allow button found on this page; this looks like a question waiting for your typed answer.' : ''} <button class="q-approve" data-q="${q.id}">Approve</button></div>`).join('')
     : 'No account is waiting for Allow.';
   $('allowQueue').querySelectorAll('.q-approve').forEach(b => b.onclick = () => window.museMulti.manualApprove(Number(b.dataset.q)));
+  // Detection debug — what the page scan last saw, per account. When
+  // auto-allow (or manual Approve) finds no button, this lists the visible
+  // buttons that WERE on the page, so the real Allow label can be named.
+  const dbg = state.allowDebug || {};
+  const dbgIds = Object.keys(dbg);
+  $('debugBox').innerHTML = dbgIds.length
+    ? dbgIds.map(k => {
+      const d = dbg[k];
+      return `<div><b>${nameFor(Number(k))}</b> · ${new Date(d.at).toLocaleTimeString()} · ${d.source === 'detected' ? 'detected' : d.source === 'manual' ? 'manual Approve found nothing' : 'auto-allow found nothing'}${d.detected ? `<br>Detected button: "${d.detected}"` : ''}<br>Visible buttons: ${d.buttons && d.buttons.length ? d.buttons.join(' | ') : '(none found)'}</div>`;
+    }).join('')
+    : 'No detection events yet. When an Allow request is detected, or an auto-allow finds no button, the button texts found on the page appear here.';
   // Templates
   $('templateList').innerHTML = state.templates.map((tp, i) =>
     `<div class="tpl"><span>${tp}</span><button data-i="${i}">Use</button><button data-r="${i}">✕</button></div>`).join('');
@@ -268,6 +280,7 @@ window.museMulti.onState((d) => {
 });
 window.museMulti.onAllow((d) => {
   if (!state.needsAllow.includes(d.id)) state.needsAllow.push(d.id);
+  if (state.noButton) delete state.noButton[d.id]; // fresh request
   alertText.textContent = `${nameFor(d.id)} is asking for Allow!`;
   banner.classList.remove('hidden');
   if (state.soundOn) $('beep').play().catch(() => {});
@@ -286,6 +299,7 @@ window.museMulti.onAutoAllowed((d) => {
   if (d.clicked) {
     state.needsAllow = state.needsAllow.filter(x => x !== d.id);
     state.queue = state.queue.filter(q => q.id !== d.id);
+    if (state.noButton) delete state.noButton[d.id];
     if (!state.needsAllow.length) banner.classList.add('hidden');
   }
   render();
@@ -294,15 +308,25 @@ window.museMulti.onManualApproveResult((d) => {
   if (d.clicked) {
     state.needsAllow = state.needsAllow.filter(x => x !== d.id);
     state.queue = state.queue.filter(q => q.id !== d.id);
+    if (state.noButton) delete state.noButton[d.id];
     if (!state.needsAllow.length) banner.classList.add('hidden');
   } else {
-    alertText.textContent = `${nameFor(d.id)} asked for Allow, but no Allow button was found in the Muse page — click Allow inside the tile.`;
+    // Honest result, not a silent failure: no button exists on this page,
+    // most likely a question waiting for a typed answer.
+    state.noButton = state.noButton || {};
+    state.noButton[d.id] = { at: new Date().toISOString(), buttons: d.buttons || [] };
+    alertText.textContent = `${nameFor(d.id)}: no Allow button found on this page — this looks like a question waiting for your typed answer.`;
     banner.classList.remove('hidden');
   }
   render();
 });
 window.museMulti.onAutoAllowFailed((d) => {
-  alertText.textContent = `${nameFor(d.id)} asked for Allow, but no Allow button was found — click Approve below or Allow inside the tile.`;
+  // Keep the diagnostic payload: which buttons WERE visible on the page.
+  state.allowDebug = state.allowDebug || {};
+  state.allowDebug[d.id] = { at: new Date().toISOString(), buttons: d.buttons || [], detected: (state.allowDebug[d.id] || {}).detected || null, source: 'auto' };
+  state.noButton = state.noButton || {};
+  state.noButton[d.id] = { at: new Date().toISOString(), buttons: d.buttons || [] };
+  alertText.textContent = `${nameFor(d.id)}: no Allow button found on this page — this looks like a question waiting for your typed answer. See Detection debug below for the buttons that were on the page.`;
   banner.classList.remove('hidden');
   render();
 });

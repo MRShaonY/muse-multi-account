@@ -86,6 +86,11 @@ let history = []; // { at, type, id, text } — last 200
 let scheduled = []; // { id, accountId, text, at, done }
 let queue = []; // Allow queue: { id, at, snoozedUntil }
 let autoAllowLog = []; // { id, at, delay, clicked } — last 50
+let allowDebug = {}; // id -> { at, buttons: [], detected: string|null, source: 'detected'|'auto'|'manual' }
+let noButton = {}; // id -> { at, buttons } — a countdown / manual Approve ran but NO
+// Allow button exists on this page (e.g. Muse asked a question in plain
+// text and waits for a typed answer). Shown honestly in the UI instead of
+// leaving "needs Allow" hanging with nothing to click.
 let pendingCountdowns = new Map(); // id -> { timer, endsAt, delay }
 let companionToken = crypto.randomBytes(12).toString('hex');
 let companionServer = null;
@@ -153,9 +158,10 @@ function gridDims(n) {
 function statePayload() {
   return {
     accounts: ACCOUNTS.map(a => ({ color: a.color, group: a.group, id: a.id, name: a.name, partition: a.partition })),
-    activity, alwaysAllow: [...alwaysAllow], autoAllowLog: autoAllowLog.slice(-20), autoFront,
+    activity, allowDebug, alwaysAllow: [...alwaysAllow], autoAllowLog: autoAllowLog.slice(-20), autoFront,
     delays, focusedId, history: history.slice(0, 30), language, layout, locked,
     needsAllow: ACCOUNTS.filter(a => a.needsAllow).map(a => a.id),
+    noButton,
     pinnedSets, priorityMode, priorityOrder, queue: queue.map(q => ({ at: q.at, id: q.id, snoozedUntil: q.snoozedUntil })),
     scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
     version: app.getVersion(),
@@ -312,32 +318,100 @@ function notify(title, body) {
 }
 
 // Click the Allow / Approve button inside one account's Muse page.
-// Broad matcher (keep in sync with looksLikeAllow() in preload-allow.js):
-// any visible button / role="button" / link / input-button whose own text,
-// aria-label or title contains "allow" or "approve" (label < 60 chars).
-// Returns true only if a matching element was found and clicked.
+// STRICT matcher (keep in sync with preload-allow.js): only a real,
+// clickable control — <button>, [role="button"], <input type=button|submit>
+// — whose OWN label (innerText, aria-label, title, or input value)
+// *contains* "allow" or "approve" (label < 60 chars). No bare <a> links,
+// no textContent of wrapping elements, no "confirm" / "waiting for
+// approval" phrase match: those flagged plain chat text as "Allow
+// needed" (a conversational "Was this you?" question is NOT a button).
+// The scan pierces open shadow DOMs and same-origin iframes, because the
+// permission card may be rendered inside either. The click dispatches a
+// full pointer sequence (not just el.click()) so frameworks that gate on
+// pointerdown also react. Returns true only if a matching element was
+// found and clicked.
 async function tryAutoAllow(id) {
   const view = views.get(id);
   if (!view) return false;
   try {
     return await view.webContents.executeJavaScript(`(() => {
-      const els = [...document.querySelectorAll('button, [role="button"], a, input[type="button"], input[type="submit"]')];
-      const b = els.find(el => {
-        if (el.offsetParent === null) return false; // hidden
-        const vals = [el.innerText, el.getAttribute('aria-label'), el.getAttribute('title')];
-        for (const v of vals) {
+      const SEL = 'button, [role="button"], input[type="button"], input[type="submit"]';
+      function textsOf(el) {
+        return [el.innerText, el.getAttribute('aria-label'), el.getAttribute('title'), el.value];
+      }
+      function matches(el) {
+        if (!el || el.offsetParent === null) return false;
+        for (const v of textsOf(el)) {
           const s = (v || '').trim().toLowerCase();
           if (s.length > 0 && s.length < 60 && (s.includes('allow') || s.includes('approve'))) return true;
         }
-        const t = (el.innerText || '').trim().toLowerCase();
-        return t.includes('needs your approval') || t.includes('waiting for approval') ||
-          (t.includes('confirm') && t.length < 30);
-      });
+        return false;
+      }
+      function scanRoot(root) {
+        if (!root || !root.querySelectorAll) return null;
+        for (const el of root.querySelectorAll(SEL)) { if (matches(el)) return el; }
+        for (const el of root.querySelectorAll('*')) {
+          if (el.shadowRoot) { const hit = scanRoot(el.shadowRoot); if (hit) return hit; }
+        }
+        return null;
+      }
+      let b = scanRoot(document);
+      if (!b) {
+        for (const f of document.querySelectorAll('iframe')) {
+          try { if (f.contentDocument) { b = scanRoot(f.contentDocument); if (b) break; } } catch {}
+        }
+      }
       if (!b) return false;
-      b.click();
+      try { b.focus(); } catch {}
+      for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+        try { b.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window })); } catch {}
+      }
+      try { b.click(); } catch {}
       return true;
     })()`);
   } catch { return false; }
+}
+
+// Diagnostic: what buttons does the Muse page actually show right now?
+// Returns up to 20 visible control labels (first 40 chars each), scanned
+// through shadow DOMs and same-origin iframes. Shown in the Detection
+// debug panel so the real Allow label can be identified when auto-allow
+// (or manual Approve) finds nothing to click.
+async function listVisibleButtons(id) {
+  const view = views.get(id);
+  if (!view) return [];
+  try {
+    return await view.webContents.executeJavaScript(`(() => {
+      const SEL = 'button, [role="button"], a, input[type="button"], input[type="submit"]';
+      const out = [];
+      function labelOf(el) {
+        const vals = [el.innerText, el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.value];
+        for (const v of vals) { const t = (v || '').trim().replace(/\\s+/g, ' '); if (t) return t.slice(0, 40); }
+        return '';
+      }
+      function walk(root) {
+        if (!root || !root.querySelectorAll) return;
+        for (const el of root.querySelectorAll(SEL)) {
+          if (el.offsetParent === null) continue;
+          const label = labelOf(el);
+          if (label && !out.includes(label)) out.push(label);
+          if (out.length >= 20) return;
+        }
+        for (const el of root.querySelectorAll('*')) {
+          if (out.length >= 20) return;
+          if (el.shadowRoot) walk(el.shadowRoot);
+        }
+      }
+      walk(document);
+      if (out.length < 20) {
+        for (const f of document.querySelectorAll('iframe')) {
+          try { if (f.contentDocument) walk(f.contentDocument); } catch {}
+          if (out.length >= 20) break;
+        }
+      }
+      return out;
+    })()`);
+  } catch { return []; }
 }
 
 // Manual Approve: the user pressed the app's own Approve button (tile
@@ -353,6 +427,7 @@ async function manualApprove(id) {
   if (autoAllowLog.length > 50) autoAllowLog = autoAllowLog.slice(-50);
   if (clicked) {
     if (acc) acc.needsAllow = false;
+    delete noButton[id];
     queue = queue.filter(q => q.id !== id);
     cancelCountdown(id, true);
     touchActivity(id, 'allow');
@@ -365,11 +440,17 @@ async function manualApprove(id) {
       acc.needsAllow = true;
       if (!queue.some(q => q.id === id)) queue.push({ at: new Date().toISOString(), id, snoozedUntil: null });
     }
-    logEvent('manual-approve-failed', id, `${acc ? acc.name : 'Muse ' + id} — Approve pressed but no Allow button was found in the Muse page`);
+    const buttons = await listVisibleButtons(id);
+    allowDebug[id] = { at: new Date().toISOString(), buttons, detected: allowDebug[id]?.detected || null, source: 'manual' };
+    // Same honest verdict as auto-allow: no button on this page, most
+    // likely a question waiting for a typed answer. Report it, don't
+    // fail silently.
+    noButton[id] = { at: new Date().toISOString(), buttons };
+    logEvent('manual-approve-failed', id, `${acc ? acc.name : 'Muse ' + id} — Approve pressed but no Allow button was found in the Muse page. Visible buttons: ${buttons.length ? buttons.join(' | ') : '(none found)'}`);
     saveState();
-    if (win) win.webContents.send('manual-approve-result', { clicked: false, id });
-    if (win) win.webContents.send('auto-allow-failed', { id });
-    notify('Allow needs you', `${acc ? acc.name : 'Muse ' + id} asked for Allow, but the button was not found. Click Allow inside the Muse page.`);
+    if (win) win.webContents.send('manual-approve-result', { buttons, clicked: false, id });
+    if (win) win.webContents.send('auto-allow-failed', { buttons, id });
+    notify('No Allow button found', `${acc ? acc.name : 'Muse ' + id}: no Allow button on this page — this looks like a question waiting for your typed answer.`);
     layoutViews();
   }
   return clicked;
@@ -417,6 +498,7 @@ async function finishAutoAllow(id, delaySec) {
   if (autoAllowLog.length > 50) autoAllowLog = autoAllowLog.slice(-50);
   const acc = ACCOUNTS.find(a => a.id === id);
   if (acc) acc.needsAllow = false;
+  if (clicked) delete noButton[id];
   touchActivity(id, 'allow');
   logEvent('auto-allowed', id, `${acc ? acc.name : 'Muse ' + id} auto-allowed after ${delaySec}s${clicked ? '' : ' (button not found — manual needed)'}`);
   queue = queue.filter(q => q.id !== id);
@@ -426,10 +508,19 @@ async function finishAutoAllow(id, delaySec) {
   if (!clicked) { // Muse changed its UI — fall back to manual Allow flow
     if (acc) acc.needsAllow = true;
     queue.push({ at: new Date().toISOString(), id, snoozedUntil: null });
+    // Diagnostic: record what buttons the page actually shows, so the
+    // real Allow label can be identified (see Detection debug panel).
+    const buttons = await listVisibleButtons(id);
+    allowDebug[id] = { at: new Date().toISOString(), buttons, detected: allowDebug[id]?.detected || null, source: 'auto' };
+    // Honest verdict: there is no Allow button on this page — most likely
+    // Muse asked a question in plain text and waits for a typed answer.
+    // Say so in the UI instead of leaving "needs Allow" hanging.
+    noButton[id] = { at: new Date().toISOString(), buttons };
+    logEvent('auto-allow-no-button', id, `${acc ? acc.name : 'Muse ' + id} — auto-allow found no button. Visible buttons: ${buttons.length ? buttons.join(' | ') : '(none found)'}`);
     // Make the failure visible in the app, not just in the log: show the
     // banner with the Approve button so the user can approve manually.
-    if (win) win.webContents.send('auto-allow-failed', { id });
-    notify('Allow needs you', `${acc ? acc.name : 'Muse ' + id} asked for Allow, but the button was not found. Click Allow inside the Muse page.`);
+    if (win) win.webContents.send('auto-allow-failed', { buttons, id });
+    notify('No Allow button found', `${acc ? acc.name : 'Muse ' + id}: no Allow button on this page — this looks like a question waiting for your typed answer.`);
     layoutViews();
   }
 }
@@ -438,6 +529,7 @@ async function handleAllow(id, simulated) {
   const acc = ACCOUNTS.find(a => a.id === id);
   if (!acc) return;
   if (acc.needsAllow && !simulated && !pendingCountdowns.has(id)) return; // already flagged
+  delete noButton[id]; // fresh request — forget the previous no-button verdict
   touchActivity(id, 'allow');
   if (alwaysAllow.has(id)) {
     // Always Allow ON: auto-click after the per-account delay, every time.
@@ -461,6 +553,7 @@ async function handleAllow(id, simulated) {
 function clearAllow(id) {
   const acc = ACCOUNTS.find(a => a.id === id);
   if (acc) acc.needsAllow = false;
+  delete noButton[id];
   queue = queue.filter(q => q.id !== id);
   cancelCountdown(id, true);
   layoutViews();
@@ -700,9 +793,19 @@ ipcMain.on('quit-and-install', () => quitAndInstall());
 ipcMain.on('get-companion-info', () => {
   if (win) win.webContents.send('companion-info', { port: COMPANION_PORT, token: companionToken, url: `http://localhost:${COMPANION_PORT}` });
 });
-ipcMain.on('allow-detected', (e) => {
+ipcMain.on('allow-detected', (e, d) => {
   for (const [id, view] of views) {
-    if (view.webContents === e.sender) { handleAllow(id, false); break; }
+    if (view.webContents === e.sender) {
+      // Diagnostic: record which button text the page scan matched, so a
+      // later failure can be compared against what was detected.
+      const text = d && d.text ? String(d.text).slice(0, 60) : null;
+      if (text) {
+        allowDebug[id] = { ...(allowDebug[id] || { buttons: [], source: 'detected' }), at: new Date().toISOString(), detected: text, source: 'detected' };
+        logEvent('allow-detected', id, `Detected Allow button: "${text}"`);
+      }
+      handleAllow(id, false);
+      break;
+    }
   }
 });
 
