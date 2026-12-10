@@ -74,6 +74,12 @@ Decisive evidence: the user sent a photo of the app running on their Windows lap
 4. Bump `version` in `package.json`, `npm run build:win`, upload the new installer + `dist/latest.yml` to a new GitHub Release. The app's auto-updater picks it up; the "Update available" button appears in the user's app.
 5. Updating does NOT log the user out: logins live in Electron userData partitions, not in the app folder. Manual install-over-old has the same effect.
 
+## Status 2026-12-10 06:36 (Asia/Dhaka) — live test pending
+- Fix rounds 1–3 are on GitHub `main` as commit `de979a37` (verified head). Round 1 was `5ac5876e`; rounds 2–3 were pushed 06:27 after the user's approval.
+- The user added `.github/workflows/build-windows.yml` himself via the web UI (commit `91ad7234`). The `de979a37` push should have triggered the Actions build of the real NSIS installer — run status NOT yet verified (no workflow-runs tool in the GitHub connector; check the repo Actions tab).
+- The fixed portable zip (109 MB) was delivered to the user 00:58; it is NOT proven on a real Muse Allow prompt yet. The user is testing now: a real approval card in this chat is the test — if Always Allow auto-clicks it in the Muse 1 tile, the fix is proven.
+- Correction to older notes above: the repo DOES exist now (`MRShaonY/muse-multi-account`, private, created 2026-12-09 23:52), `package.json` publish owner is `MRShaonY` (not `YOUR_GITHUB_USERNAME`), and the workflow file IS on GitHub.
+
 ## Never do
 - Never store passwords, cookies, or tokens in the repo. `.gitignore` blocks `node_modules/`, `dist/`, and state files.
 - Never auto-enable Always Allow for all accounts (default OFF everywhere; the user turns it on per account or with the Always Allow All button).
