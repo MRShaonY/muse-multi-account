@@ -1,4 +1,4 @@
-# Muse Multi — v1.0 (Windows, final)
+# Muse Multi — v1.0.1 (Windows, final)
 
 10+ Muse accounts in one Windows window. Split grid 1 / 4 / 6 / 9, priority, Allow brings to front, per-account Always Allow with 3/4/5-second delay, Always Allow All button, cloud profile sync (optional), Chrome + Mobile Live Companions, auto-update.
 
@@ -26,7 +26,7 @@
 
 ## Install (Windows)
 
-1. Download `Muse-Multi-Setup-1.0.0.exe` from the GitHub Releases page (or use the installer file given to you).
+1. Download `Muse-Multi-Setup-1.0.1.exe` from the GitHub Releases page (or use the installer file given to you).
 2. Run it. If Windows SmartScreen appears (unsigned build): **More info → Run anyway** — normal for a self-built app. A code-signing certificate (~$200–400/year) would remove this warning; it is optional.
 3. First run: log in once per tile in Muse. After that the logins persist.
 

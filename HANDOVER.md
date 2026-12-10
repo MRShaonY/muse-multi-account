@@ -1,6 +1,6 @@
-# Muse Multi — Handover for any Muse agent (v1.0, Windows final)
+# Muse Multi — Handover for any Muse agent (v1.0.1, Windows final)
 
-Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.0. 10+ Muse accounts in one window, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
+Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.1. 10+ Muse accounts in one window, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
 
 ## Single source of truth
 - GitHub private repo (user chose GitHub, 2026-12-09). Proposed name: **`muse-multi-account`**. Repo does NOT exist yet — see README "GitHub setup" for the exact steps. This folder is the repo root.
@@ -38,7 +38,7 @@ Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.0. 10+ Muse accou
 1. Node.js 20 LTS installed.
 2. `npm install`
 3. `npm start` — first run, log in once per tile. Logins persist in the partition.
-4. Build installer: `npm run build:win` → `dist/Muse-Multi-Setup-1.0.0.exe` (NSIS, x64, unsigned — SmartScreen on first run is normal: More info → Run anyway).
+4. Build installer: `npm run build:win` → `dist/Muse-Multi-Setup-1.0.1.exe` (NSIS, x64, unsigned — SmartScreen on first run is normal: More info → Run anyway).
 
 ## v1.0 build note (2026-12-09, Linux build VM)
 - The v1.0.0 release was built on a Linux VM: `dist/Muse-Multi-Setup-1.0.0.zip` (105 MB, portable — unzip and run `Muse Multi.exe`). It was verified: zip contains `Muse Multi.exe` + `resources/app.asar` with all app files; the app launches under Xvfb and the companion server answers on port 4780 with token auth.
@@ -87,6 +87,11 @@ Decisive evidence: user photos (2026-12-10 06:41) of the app running on his Wind
 - The user added `.github/workflows/build-windows.yml` himself via the web UI (commit `91ad7234`). The `de979a37` push should have triggered the Actions build of the real NSIS installer — run status NOT yet verified (no workflow-runs tool in the GitHub connector; check the repo Actions tab).
 - The fixed portable zip (109 MB) was delivered to the user 00:58. Real-allow test 06:36: a genuine approval card (the HANDOVER push) was raised in this chat; it was approved after ~160s, but the user reports the app did NOT auto-click it — he approved it himself. Photos 06:41 prove why: the approval shows as "A task needs review" + a "Review" link, the app said "No Allow waiting", and the user clicked Review manually. The matcher never knew the word "review". Round 4 (this fix) adds Review detection + the two-stage Review → Approve flow — see the section above. NOT proven on a real Muse Allow prompt yet: this VM cannot load muse.ai, so the user must confirm on his Windows PC.
 - Correction to older notes above: the repo DOES exist now (`MRShaonY/muse-multi-account`, private, created 2026-12-09 23:52), `package.json` publish owner is `MRShaonY` (not `YOUR_GITHUB_USERNAME`), and the workflow file IS on GitHub.
+
+## Version 1.0.1 (2026-12-10) — version bump only, no feature changes
+- User rule (2026-12-10): every new build gets a bumped version number (semver 1.0.1, 1.0.2...; never 1.0.01 — leading zeros are not valid semver). Same-name zips caused a duplicate "(1)" folder on his PC and he could not tell old from new.
+- 1.0.1 = the round-4 fix (Review two-stage auto-allow, commit 883cbfa8) with the version bumped in package.json / package-lock.json and the displayed version (window title + sidebar brand) changed to v1.0.1. Zip is `Muse-Multi-Setup-1.0.1.zip`.
+- No code changes besides the version strings.
 
 ## Never do
 - Never store passwords, cookies, or tokens in the repo. `.gitignore` blocks `node_modules/`, `dist/`, and state files.

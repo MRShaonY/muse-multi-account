@@ -1,4 +1,4 @@
-// Muse Multi v1.0 — Windows Electron app (final).
+// Muse Multi v1.0.1 — Windows Electron app (final).
 // One isolated WebContentsView per Muse account, each with its own session
 // partition persist:muse-<id>. Logins live in the partition (Electron
 // userData), NOT in the app folder, so updating the app never logs anyone out.
