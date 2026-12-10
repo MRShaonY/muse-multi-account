@@ -1,4 +1,4 @@
-/* Muse Multi v1.0.3 — simple, calm, modern.
+/* Muse Multi v1.0.4 — simple, calm, modern.
    Main screen shows only the essentials: top bar, slim sidebar with the
    accounts, the grid, the Allow banner + queue. Everything else lives in
    the Settings panel (gear icon). Dark and light themes both supported. */
@@ -94,6 +94,13 @@ body[data-theme="light"] .tile-head { background: #eceef2; }
 .tile-head button { background: #262b38; color: #e8eaef; border: 1px solid #2b3140; border-radius: 7px; padding: 4px 9px; cursor: pointer; font-size: 12px; }
 body[data-theme="light"] .tile-head button { background: #fff; color: #1a1d23; border-color: #d5d9e0; }
 .tile-head button.approve { background: var(--green); border-color: var(--green); color: #fff; font-weight: 700; }
+/* Per-tile load status pill (v1.0.4) — sits in the tile header, which the
+   WebContentsView never covers, so the user can always see what the app
+   thinks is happening with this tile. */
+.tile-head span.tile-status { flex: 0 0 auto; min-width: 0; font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 20px; white-space: nowrap; }
+.tile-status.loading, .tile-status.verifying { background: #33270d; color: #fbbf24; }
+.tile-status.loaded { background: #0f2e1a; color: #4ade80; }
+.tile-status.failed { background: #3f1010; color: #f87171; }
 .q-approve { background: var(--green); color: #fff; border: 0; padding: 4px 12px; border-radius: 7px; cursor: pointer; font-weight: 700; font-size: 12px; }
 .tile.needs-allow .tile-head { background: #7c2d12; }
 .tile-body { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: #8b93a5; font-size: 13px; padding: 16px; text-align: center; }
@@ -130,8 +137,13 @@ body[data-theme="light"] .settings-body section { border-color: #eceef2; }
 .settings-body .check input { flex: 0 0 auto; width: 16px; height: 16px; min-width: 0; accent-color: var(--accent); }
 .tpl { display: flex; gap: 6px; align-items: center; padding: 4px 0; }
 .tpl span { flex: 1; }
-#autoLog, #debugBox, #activityBox, #dailyBox, #historyBox, #schedList, #companionBox { font-size: 13px; line-height: 1.6; color: #b9c0cf; }
-body[data-theme="light"] #autoLog, body[data-theme="light"] #debugBox, body[data-theme="light"] #activityBox, body[data-theme="light"] #dailyBox, body[data-theme="light"] #historyBox, body[data-theme="light"] #schedList, body[data-theme="light"] #companionBox { color: #4b5563; }
+#autoLog, #debugBox, #diagBox, #activityBox, #dailyBox, #historyBox, #schedList, #companionBox { font-size: 13px; line-height: 1.6; color: #b9c0cf; }
+body[data-theme="light"] #autoLog, body[data-theme="light"] #debugBox, body[data-theme="light"] #diagBox, body[data-theme="light"] #activityBox, body[data-theme="light"] #dailyBox, body[data-theme="light"] #historyBox, body[data-theme="light"] #schedList, body[data-theme="light"] #companionBox { color: #4b5563; }
+/* Diagnostics table (v1.0.4): one row per account — URL, load state,
+   content-verified + probe numbers, last error. */
+#diagBox { font-size: 12px; }
+.diag-head, .diag-row { display: grid; grid-template-columns: 64px 1fr 76px 150px 1fr; gap: 8px; padding: 4px 0; border-bottom: 1px solid #1e2230; word-break: break-all; }
+.diag-head { font-weight: 700; color: #8b93a5; }
 #autoLog > div, #debugBox > div, #activityBox > div, #historyBox > div, #schedList > div { padding: 3px 0; border-bottom: 1px solid #1e2230; }
 body[data-theme="light"] #autoLog > div, body[data-theme="light"] #debugBox > div, body[data-theme="light"] #activityBox > div, body[data-theme="light"] #historyBox > div, body[data-theme="light"] #schedList > div { border-color: #eceef2; }
 

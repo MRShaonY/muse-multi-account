@@ -1,6 +1,6 @@
-# Muse Multi — Handover for any Muse agent (v1.0.3, Windows final)
+# Muse Multi — Handover for any Muse agent (v1.0.4, Windows final)
 
-Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.3. 10+ Muse accounts in one window, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
+Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.4. 10+ Muse accounts in one window, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
 
 ## Single source of truth
 - GitHub private repo (user chose GitHub, 2026-12-09). Proposed name: **`muse-multi-account`**. Repo does NOT exist yet — see README "GitHub setup" for the exact steps. This folder is the repo root.
@@ -38,7 +38,7 @@ Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.3. 10+ Muse accou
 1. Node.js 20 LTS installed.
 2. `npm install`
 3. `npm start` — first run, log in once per tile. Logins persist in the partition.
-4. Build installer: `npm run build:win` → `dist/Muse-Multi-Setup-1.0.3.exe` (NSIS, x64, unsigned — SmartScreen on first run is normal: More info → Run anyway).
+4. Build installer: `npm run build:win` → `dist/Muse-Multi-Setup-1.0.4.exe` (NSIS, x64, unsigned — SmartScreen on first run is normal: More info → Run anyway).
 
 ## v1.0 build note (2026-12-09, Linux build VM)
 - The v1.0.0 release was built on a Linux VM: `dist/Muse-Multi-Setup-1.0.0.zip` (105 MB, portable — unzip and run `Muse Multi.exe`). It was verified: zip contains `Muse Multi.exe` + `resources/app.asar` with all app files; the app launches under Xvfb and the companion server answers on port 4780 with token auth.
@@ -131,6 +131,36 @@ User direction (2026-12-10 12:39): reload did NOT fix the blank white tiles — 
 Testing ran the real app under Xvfb against a local fake-Muse page (two-page model: chat `/` with a Review link, detail `/review` with Approve) because this VM cannot load muse.ai. Both bugs were proven with logs, then fixed and re-proven (10/10 accounts, one clean Review → Approve cycle each, all views back on `/`, needsAllow empty, no stuck flags).
 - **Electron goBack() is a no-op for these views (round-5 return was broken).** After the Review click navigated to the detail page, `history.length` is 2 and the active index is 1, yet BOTH `webContents.canGoBack()` and `navigationHistory.canGoBack()` return false, and an unconditional `goBack()` leaves the URL unchanged. The page's OWN `history.back()` DOES work (proven by probe). Fix: `returnToChatAfterApprove` now goes back via `executeJavaScript('history.back()')` (gated on `history.length > 1`); never reloads. The old code logged "no history to go back to, page left as-is" for every approval — that message was the symptom.
 - **Mid-cycle re-detection race left accounts stuck in "needs Allow".** While the two-stage flow runs (Review clicked, detail page open), the preload re-detects the Approve button on the detail page and sends a second `allow-detected`. The Always Allow path never marked the request pending, so the "already flagged" guard could not tell it was the SAME request: a spurious second countdown started and ended "button not found" (stage 'none'), leaving 9/10 accounts stuck in needsAllow + queue. Fix: `handleAllow` now sets `acc.needsAllow = true` before starting the Always Allow countdown, so the existing guard blocks re-detections while a cycle is in flight; `finishAutoAllow` clears the flag on success and the 30s suppression covers post-approve detections.
+
+## Version 1.0.4 (2026-12-10) — the 1.0.3 blank-tile fix did NOT work on the user's PC
+
+User report (2026-12-10 15:25, screenshot, message "Not solved"): v1.0.3 IS running (title bar "Muse Multi — v1.0.3", new simple UI visible), but ALL FOUR tiles (Muse 1–4) are STILL BLANK WHITE — no spinner, no error message, no Retry button anywhere. Reloading a tile did not help. Always Allow All still OFF 0/10.
+
+### Diagnosed cause (from the code + the photo — the failure mode on his PC is different from the one 1.0.3 fixed)
+- v1.0.3 only proved the case where the load actually FAILS (did-fail-load fires → view hidden → DOM error visible). On his PC the load can "succeed" yet render blank: v1.0.3 positioned the view on `did-finish-load` (HTML arrived, before the SPA rendered). A WebContentsView is a native overlay — once positioned, it COVERS the DOM spinner/error, so the user never sees it.
+- v1.0.3's 4s blank check only measured `body.innerText.length < 20`; a shell page can carry ≥20 chars (loading line, noscript, hidden text) while showing nothing, so the check passed and the view stayed positioned, blank, forever. The check ran once only, silently returned when `executeJavaScript` threw, and silently skipped non-muse.ai URLs. A crashed renderer shows blank white and fires `render-process-gone`, not `did-fail-load` — no handler existed.
+
+### What changed in 1.0.4 (main.js, preload-ui.js, renderer/renderer.js, renderer/index.html, renderer/styles.css)
+- **A view is never positioned until content is VERIFIED.** New load states: `loading` (spinner, view hidden) → `verifying` (HTML arrived, checking content, view hidden) → `loaded` (verified, positioned) → `failed` (error + Retry). Verification probes at 2s / 5s / 10s after `did-finish-load`; still blank at 10s = FAILED. Every timer is guarded by a load-generation counter (`loadGen`) so stale timers can't mark a newer page failed. `layoutViews()` positions a view ONLY when its status is `loaded` (which now means verified-loaded) — no exceptions, no race.
+- **Stronger blank detection (not innerText alone):** the probe counts visible elements with non-zero size and real text or controls, body text length, body scrollHeight, and whether Muse's app root (`#__next` / `#root` / `main`) actually has children. The root falls back to `body` when the app root is empty (found by testing: the probe first scanned only an empty `#__next` and missed content outside it). A page counts as blank unless it has real visible content.
+- **Crash / hang / never-loading are now failures, not silence:** `render-process-gone` → failed ("stopped unexpectedly… press Retry"); `unresponsive` during load/verify → failed; 20s load watchdog (page never finishes loading → failed); 15s verify watchdog (probe hangs → failed).
+- **Two bugs found by testing 1.0.4 (fixed before delivery):**
+  1. **Error page overwrote the failure.** When a navigation fails, Chromium shows an internal error page (`chrome-error://chromewebdata/`) and fires `did-finish-load` for it AFTER `did-fail-load` — the handler moved the tile to 'verifying' and it sat on the spinner for 10s before failing with the wrong ("page is still empty") message. Fix: `did-finish-load` returns early when the status is already 'failed', and a `chrome-error://` URL fails immediately with the real load error.
+  2. **A positioned view covers the Settings modal and the PIN lock box.** A WebContentsView sits on top of ALL renderer DOM, so with tiles loaded the Settings modal's body was hidden behind the view (only the header showed) and the PIN overlay would be covered too. Fix: `layoutViews()` hides all views while the Settings modal is open (`settings-opened` / `settings-closed` IPC from the renderer) or while the app is PIN-locked; they return when the modal closes / the app unlocks.
+- **Per-tile status pill** in the tile header (never covered by the view): "Loading…", "Checking page…", "✓ Loaded", "✗ Failed".
+- **Diagnostics section in Settings:** per account — URL, load state, content verified (with probe numbers), last error — plus a "Copy diagnostics" button (copies the table as text; button confirms "Copied ✓"). The next user screenshot can now tell us the cause.
+- **Unchanged:** the simple v1.0.3 UI exactly as is; the auto-allow engine, Review two-stage flow, `history.back()` return fix, and state handling; `persist:muse-<id>` partitions; no settings/state reset. Version 1.0.4 everywhere (package.json, package-lock.json, window title, sidebar brand, README). Zips: `Muse-Multi-Setup-1.0.4.zip` and `muse-multi-windows-final-v1.0.4.zip`.
+
+### Testing (real app under Xvfb, local fake-Muse server on :48080 — this VM cannot load muse.ai, so the user's real load is NOT proven; he must confirm on his PC)
+- **(a) Page that loads but is visually blank** (`/blank` — 200 with only a "Loading Muse, please wait…" line, 26 chars, which fools the old innerText check): PASS, re-verified with the final code. All 4 tiles show dark "Couldn't load Muse — Muse loaded but the page is still empty after 10 seconds (26 chars of text, 1 visible elements). Check your internet connection and press Retry." + Retry button, "✗ Failed" pills, no white anywhere (true X11 screen capture).
+- **(b) Page that never finishes loading** (`/hang`): PASS. Spinner + "Loading Muse…" visible at ~8s (view hidden, nothing covered); at ~24s all tiles "✗ Failed — Muse is taking too long to load (the page never finished loading)…" + Retry (20s load watchdog).
+- **(c) Normal page** (`/`): PASS with the final code. True screen capture shows the fake chat page actually rendered inside the tile (sidebar, conversation list, "Chat with Muse", Review link, Send message / New chat, composer). All 10 views verified-loaded.
+- **Auto-allow regression:** PASS with the final code. Always Allow ON for Muse 1 → `autoAllowLog` shows one entry, id 1, clicked, delay 5, label "approve", stage "review-then-approve"; `needsAllow` cleared for Muse 1; view back on `/` and re-verified (10 visible elements, 266 chars).
+- **Settings + Diagnostics:** PASS. Modal opens fully readable (views hidden while open — fix #2 above, proven by screen capture), 10 diag rows ("loaded / yes (266 chars, 10 visible, root 2 children) / —"), Copy button → "Copied ✓". After closing Settings the views return and the fake page is visible again.
+- **State persistence:** PASS. Quit + relaunch with the same profile: `alwaysAllow` still `[1]` (also confirmed in the state file on disk), all 4 visible views re-loaded and verified.
+- **Bonus — real muse.ai blocked on this VM:** a run that accidentally pointed at the real `https://muse.ai` failed with `ERR_TUNNEL_CONNECTION_FAILED` and the tile failed FAST with the correct message (no 10s spinner) — the did-fail-load path works; the error-page guard (fix #1) was proven by the same accident.
+- No JS errors in any run's log. `node --check` passes on all 6 JS files.
+- **Known pre-existing bug, NOT fixed:** `starred` is a `Set` serialized to `{}` so stars don't survive restart.
 
 ## Never do
 - Never store passwords, cookies, or tokens in the repo. `.gitignore` blocks `node_modules/`, `dist/`, and state files.

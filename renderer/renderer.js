@@ -1,4 +1,4 @@
-// Muse Multi v1.0.3 renderer — simple main screen, Settings panel.
+// Muse Multi v1.0.4 renderer — simple main screen, Settings panel.
 // English-first, EN / বাংলা / Mixed switcher. All state comes from
 // main.js via the 'state' event; this file only renders.
 'use strict';
@@ -108,11 +108,23 @@ function renderSidebar() {
   });
 }
 
+function tileStatusText(vl) {
+  // Per-tile status, shown in the tile header (which the WebContentsView
+  // never covers) so the user can always see what the app thinks is
+  // happening with this tile — v1.0.4.
+  if (vl.status === 'loaded') return '✓ Loaded';
+  if (vl.status === 'failed') return '✗ Failed';
+  if (vl.status === 'verifying') return 'Checking page…';
+  return 'Loading…';
+}
+
 function tileBodyHtml(id) {
-  // The Muse page (WebContentsView) covers this area once it has loaded.
-  // While it is loading the tile shows a spinner; if the load failed it
-  // shows a plain-words error with a Retry button — never a silent
-  // blank white tile (v1.0.3 fix).
+  // The Muse page (WebContentsView) covers this area once its content
+  // has been VERIFIED. While it is loading or being checked the tile
+  // shows a spinner; if the load failed it shows a plain-words error
+  // with a Retry button — never a silent blank white tile (v1.0.4:
+  // 'loaded' now means verified-loaded, and a blank shell is failed
+  // at the 10s check instead of being shown).
   const vl = loadStateFor(id);
   if (vl.status === 'failed') {
     return `<div class="tile-error"><div class="err-title">Couldn't load Muse</div>
@@ -120,6 +132,7 @@ function tileBodyHtml(id) {
       <button data-act="retry">↻ Retry</button></div>`;
   }
   if (vl.status === 'loaded') return `<div>Muse is running in this tile.</div>`;
+  if (vl.status === 'verifying') return `<div class="spinner"></div><div>Page loaded — checking it shows content…</div>`;
   return `<div class="spinner"></div><div>Loading Muse…</div>`;
 }
 
@@ -131,9 +144,11 @@ function renderGrid() {
     const need = state.needsAllow.includes(id);
     const aa = state.alwaysAllow.includes(id);
     const cd = countdowns.get(id);
+    const vl = loadStateFor(id);
     const tEl = document.createElement('div');
     tEl.className = 'tile' + (need ? ' needs-allow' : '');
     tEl.innerHTML = `<div class="tile-head"><span class="dot" style="background:${colorForId(id)}"></span><b>${nameFor(id)}</b>
+      <span class="tile-status ${vl.status}" title="${vl.status === 'failed' ? (vl.error || '').replace(/"/g, '&quot;') : vl.status === 'loaded' ? 'Content verified' : ''}">${tileStatusText(vl)}</span>
       <span>${cd !== undefined ? `Auto-allow in ${cd}s… ` : state.noButton && state.noButton[id] ? (state.noButton[id].message || 'No Allow button found — reply in the chat') : need ? 'Allow needed — approve it' : 'muse.ai — separate login'}</span>
       ${cd !== undefined ? '<button data-act="cancel">Cancel auto-allow</button>' : need ? '<button data-act="approve" class="approve">Approve</button>' : ''}
       <label class="aa-wrap tile-aa" title="Always Allow"><input type="checkbox" class="aa-check" ${aa ? 'checked' : ''} /><span class="aa-label">Always Allow</span></label>
@@ -186,10 +201,29 @@ function renderQueueStrip() {
   $('allowQueue').querySelectorAll('.q-approve').forEach(b => b.onclick = () => window.museMulti.manualApprove(Number(b.dataset.q)));
 }
 
+// Diagnostics (v1.0.4): per-account load state, so the next blank tile
+// can actually be diagnosed from a screenshot or a copied report instead
+// of guessed at. URL, load state, whether content was verified (with the
+// probe numbers), and the last load error, per account.
+function renderDiagnostics() {
+  const box = $('diagBox');
+  if (!box) return;
+  const rows = state.accounts.map(a => {
+    const vl = loadStateFor(a.id);
+    const probe = vl.probe || {};
+    const err = vl.lastError ? `${vl.lastError.code ?? ''} ${vl.lastError.description || ''}`.trim() : '—';
+    const verified = vl.contentVerified ? 'yes' : 'no';
+    const probeTxt = probe.textLen !== undefined ? ` (${probe.textLen} chars, ${probe.visible} visible, root ${probe.childCount} children)` : '';
+    return `<div class="diag-row"><b>${a.name}</b><span>${vl.url || '—'}</span><span>${vl.status}</span><span>${verified}${probeTxt}</span><span>${err}</span></div>`;
+  }).join('');
+  box.innerHTML = `<div class="diag-head"><span>Account</span><span>URL</span><span>Load state</span><span>Content verified</span><span>Last error</span></div>` + rows;
+}
+
 // Everything that used to fill the main screen now lives in the Settings
 // panel (gear icon). Same controls, same code — only hidden from the main
 // screen. Rendered on every state push so the panel is never stale.
 function renderSettings() {
+  renderDiagnostics();
   // Auto-allow log (auto + manual Approve attempts, with clear results
   // and the flow stage: direct Approve, Review → Approve, or Review
   // opened with no Approve button appearing)
@@ -243,8 +277,17 @@ function renderSettings() {
 
 function render() { applyI18n(); renderSidebar(); renderGrid(); renderTop(); renderQueueStrip(); renderSettings(); }
 
-function openSettings() { settingsOpen = true; $('settingsModal').classList.remove('hidden'); renderSettings(); }
-function closeSettings() { settingsOpen = false; $('settingsModal').classList.add('hidden'); }
+function openSettings() {
+  settingsOpen = true; $('settingsModal').classList.remove('hidden'); renderSettings();
+  // Tell main to hide the views while the modal is open: a positioned
+  // WebContentsView sits on top of all renderer DOM and would cover the
+  // modal (v1.0.4, found by testing).
+  window.museMulti.settingsOpened();
+}
+function closeSettings() {
+  settingsOpen = false; $('settingsModal').classList.add('hidden');
+  window.museMulti.settingsClosed();
+}
 
 // ------------------------------------------------------------------ events
 document.querySelectorAll('#layouts button').forEach(b => b.onclick = () => window.museMulti.setLayout(Number(b.dataset.layout)));
@@ -262,6 +305,23 @@ $('resetAllBtn').onclick = () => { if (window.confirm('Reset priority, layout an
 $('autoFront').onchange = (e) => window.museMulti.toggleAutoFront(e.target.checked);
 $('soundOn').onchange = (e) => window.museMulti.toggleSound(e.target.checked);
 $('sleepOn').onchange = (e) => window.museMulti.toggleSleep(e.target.checked);
+$('copyDiagBtn').onclick = async () => {
+  const lines = state.accounts.map(a => {
+    const vl = loadStateFor(a.id);
+    return `${a.name}: url=${vl.url || '—'} state=${vl.status} verified=${vl.contentVerified ? 'yes' : 'no'} probe=${vl.probe ? JSON.stringify(vl.probe) : '—'} lastError=${vl.lastError ? JSON.stringify(vl.lastError) : '—'} error=${vl.error || '—'}`;
+  });
+  const text = `Muse Multi v${state.version || ''} diagnostics — ${new Date().toISOString()}\n` + lines.join('\n');
+  let done = false;
+  try { await navigator.clipboard.writeText(text); done = true; } catch {}
+  if (!done) {
+    const ta = document.createElement('textarea');
+    ta.value = text; document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); done = true; } catch {}
+    ta.remove();
+  }
+  $('copyDiagBtn').textContent = done ? 'Copied ✓' : 'Copy failed — select the text above';
+  setTimeout(() => { $('copyDiagBtn').textContent = 'Copy diagnostics'; }, 2000);
+};
 $('simulateBtn').onclick = () => window.museMulti.simulateAllow(visibleIds()[0] || 1);
 $('addAccBtn').onclick = () => {
   const name = window.prompt('New account name:', `Muse ${state.accounts.length + 1}`);

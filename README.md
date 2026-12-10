@@ -1,4 +1,4 @@
-# Muse Multi — v1.0.3 (Windows, final)
+# Muse Multi — v1.0.4 (Windows, final)
 
 10+ Muse accounts in one Windows window. Split grid 1 / 4 / 6 / 9, priority, Allow brings to front, per-account Always Allow with 3/4/5-second delay, Always Allow All button, cloud profile sync (optional), Chrome + Mobile Live Companions, auto-update.
 
@@ -28,7 +28,7 @@
 
 ## Install (Windows)
 
-1. Download `Muse-Multi-Setup-1.0.3.exe` from the GitHub Releases page (or use the installer file given to you).
+1. Download `Muse-Multi-Setup-1.0.4.exe` from the GitHub Releases page (or use the installer file given to you).
 2. Run it. If Windows SmartScreen appears (unsigned build): **More info → Run anyway** — normal for a self-built app. A code-signing certificate (~$200–400/year) would remove this warning; it is optional.
 3. First run: log in once per tile in Muse. After that the logins persist.
 
@@ -83,6 +83,12 @@ The user asked how to give the GitHub link. Steps (do this once, on github.com, 
 - Unsigned installer shows SmartScreen on first run (see Install).
 - Auto-update needs the GitHub repo + a published release (see GitHub setup). Without it, the app works but cannot auto-update.
 - Firebase sync and remote companions need the setup steps above; without them the app is local-only, which is the default.
+
+## What's new in v1.0.4
+
+- **Blank tiles can no longer stay silent.** A tile only shows its Muse page once the app has verified real content is actually rendered. While a page is loading or being checked you see a spinner; if it stays blank, crashes, or never finishes loading, the tile shows a plain-words error and a Retry button — never a blank white tile. Each tile header shows its status (Loading… / Checking page… / ✓ Loaded / ✗ Failed).
+- **Diagnostics in Settings (gear icon).** Per account: the page URL, load state, whether content was verified, and the last error — with a "Copy diagnostics" button. If a tile ever goes blank again, open Settings and send us that table (or a screenshot of it) — it tells us the cause.
+- The simple v1.0.3 look is unchanged, and Always Allow, the Review → Approve flow, and your logins/settings are unchanged.
 
 ## Files
 

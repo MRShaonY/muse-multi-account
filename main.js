@@ -1,4 +1,4 @@
-// Muse Multi v1.0.3 — Windows Electron app (final).
+// Muse Multi v1.0.4 — Windows Electron app (final).
 // One isolated WebContentsView per Muse account, each with its own session
 // partition persist:muse-<id>. Logins live in the partition (Electron
 // userData), NOT in the app folder, so updating the app never logs anyone out.
@@ -108,58 +108,154 @@ let autoFocusedForAllow = {}; // id -> { layout } — the layout the app itself
 let companionToken = crypto.randomBytes(12).toString('hex');
 let companionServer = null;
 let autoUpdater = null;
+let settingsOpen = false; // v1.0.4: while the Settings modal (or the PIN
+// lock overlay) is open, the views must be hidden — a WebContentsView is
+// a native overlay that sits ON TOP of all renderer DOM, so a positioned
+// view would cover the modal / PIN box and the user could not read or
+// click it. layoutViews() hides the views while either is open.
 
 function statePath() { return path.join(app.getPath('userData'), 'muse-multi-state.json'); }
 function stateBackupPath() { return statePath() + '.bak'; }
 
 // ------------------------------------------------------------------ view load
-// ROUND 6 (v1.0.3) — blank-tile fix. A WebContentsView is a native overlay
-// on top of the renderer DOM: when muse.ai fails to load, the view stays
-// BLANK WHITE and silently covers the tile's "Muse is loading…" text, so
-// the user sees white with no error and no way to know what happened
-// (user photo 2026-12-10 12:37: Muse 1 + 2 blank white, reload did not
-// help). There was no did-fail-load handler at all. Now each view tracks
-// its load state: 'loading' | 'loaded' | 'failed'. A view is only
-// positioned on screen once it has loaded — until then the tile shows a
-// spinner, and on failure it shows a plain-words error with a Retry
-// button. No blind reload loops: a failed view stays failed until the
-// user presses Retry (or the tile reload button).
-//   status: 'loading' — spinner visible, view hidden (0x0 bounds)
-//   status: 'loaded'  — view positioned over the tile, page visible
-//   status: 'failed'  — view hidden, tile shows the error + Retry
-let viewLoad = new Map(); // id -> { status, error, everLoaded }
+// ROUND 7 (v1.0.4) — blank-tile fix, second attempt. v1.0.3 did NOT solve
+// it on the user's PC (photo 2026-12-10 15:25: all four tiles still blank
+// white, no spinner, no error, no Retry — even though v1.0.3 hides the
+// view until it loads and shows an error on failure). Diagnosis from the
+// code + that photo:
+//   * The photo can only be status 'loaded' with the view positioned:
+//     'loading' would show the DOM spinner and 'failed' would show the
+//     DOM error + Retry — neither is visible, so the view IS on screen
+//     and its page is blank.
+//   * v1.0.3 positioned the view on did-finish-load, i.e. as soon as the
+//     HTML arrived — before the app had rendered anything. A JS-heavy
+//     SPA shell can sit blank for seconds (or forever, if a chunk stalls
+//     or the app never hydrates), and did-finish-load fires anyway.
+//   * The 4s blank check only measured body.innerText length (< 20).
+//     A shell can carry >= 20 chars of text (loading line, noscript,
+//     hidden text) while showing nothing, so the check passed and the
+//     view stayed positioned, blank, forever. The check also ran once
+//     only, silently returned when executeJavaScript threw, and silently
+//     skipped non-muse.ai URLs.
+//   * A crashed renderer shows blank white too, and fires
+//     'render-process-gone' — NOT did-fail-load. There was no handler
+//     for it at all.
+// So a view is NEVER positioned until its content is VERIFIED:
+//   status: 'loading'    — spinner visible, view hidden (0x0 bounds)
+//   status: 'verifying'  — page HTML arrived, still checking it has
+//                          rendered content; spinner visible, view hidden
+//   status: 'loaded'     — content verified, view positioned over tile
+//   status: 'failed'     — view hidden, tile shows the error + Retry
+// Verification runs at 2s, 5s and 10s after did-finish-load and checks
+// RENDERED content, not text alone: visible elements with non-zero size
+// (and real text or controls), body text length, and the app root having
+// children. Still blank at 10s, or unreadable at 10s, = FAILED with a
+// plain-words error + Retry. A renderer crash, a hung page, or a load
+// that never finishes is also a failure now, never a silent white tile.
+// Every timer is guarded by a load generation counter (loadGen): a new
+// load or a new did-finish-load bumps it, so stale timers from an older
+// round can never mark a newer page failed.
+let viewLoad = new Map(); // id -> { status, error, everLoaded, url, lastError, probe, probeError, contentVerified, loadGen }
 function viewLoadState(id) {
-  return viewLoad.get(id) || { error: null, everLoaded: false, status: 'loading' };
+  return viewLoad.get(id) || { contentVerified: false, error: null, everLoaded: false, lastError: null, loadGen: 0, probe: null, probeError: null, status: 'loading', url: '' };
 }
 function setViewLoad(id, status, error) {
   const prev = viewLoadState(id);
-  viewLoad.set(id, { error: error || null, everLoaded: prev.everLoaded || status === 'loaded', status });
+  viewLoad.set(id, { ...prev, error: error || null, everLoaded: prev.everLoaded || status === 'loaded', status });
   pushState();
   layoutViews();
 }
-// After a successful load, check the page is not an empty white shell:
-// if the loaded muse.ai page has (almost) no readable text a few seconds
-// after loading, treat it as failed so the tile shows the error + Retry
-// instead of staying blank. Conservative: only when the body is
-// essentially empty AND the URL is still muse.ai.
-function scheduleBlankCheck(id) {
-  setTimeout(async () => {
-    const view = views.get(id);
-    if (!view) return;
-    if (viewLoadState(id).status !== 'loaded') return; // failed / reloaded since
-    let url = '';
-    try { url = view.webContents.getURL() || ''; } catch {}
-    if (!url.startsWith('https://muse.ai')) return;
-    let len = -1;
-    try {
-      len = await view.webContents.executeJavaScript(
-        `(document.body ? (document.body.innerText || '').trim().length : 0)`);
-    } catch { return; }
-    if (typeof len === 'number' && len < 20) {
-      setViewLoad(id, 'failed', 'Muse loaded but the page is empty — nothing to show. Check your connection and press Retry.');
-      logEvent('view-blank', id, `Muse ${id}: page loaded but body is empty (${len} chars) — marked failed so the tile shows Retry`);
+// Start (or restart) a load for one view: fresh generation, spinner
+// visible, view hidden, old probes/errors forgotten. A load watchdog
+// marks the tile failed if the page never finishes loading at all.
+function beginViewLoad(id) {
+  const prev = viewLoadState(id);
+  const gen = (prev.loadGen || 0) + 1;
+  viewLoad.set(id, { contentVerified: false, error: null, everLoaded: prev.everLoaded, lastError: null, loadGen: gen, probe: null, probeError: null, status: 'loading', url: '' });
+  pushState();
+  layoutViews();
+  setTimeout(() => {
+    const st = viewLoadState(id);
+    if (st.loadGen === gen && st.status === 'loading') {
+      setViewLoad(id, 'failed', 'Muse is taking too long to load (the page never finished loading). Check your internet connection and press Retry.');
+      logEvent('view-load-timeout', id, `Muse ${id}: page never finished loading within 20s — marked failed so the tile shows Retry`);
     }
-  }, 4000);
+  }, 20000);
+}
+// Probe the page for RENDERED content. Returns null when the page cannot
+// be read at all (renderer gone/hung). ok requires real visible content:
+// at least 3 visible elements carrying text or being controls, some body
+// text, and the app root actually having children. A loading shell (one
+// "Loading…" line, an empty React root) fails all three — the old
+// innerText-only check could be fooled by shell text, this cannot.
+const VERIFY_PROBE_JS = `(() => {
+  const body = document.body;
+  if (!body) return null;
+  let root = document.getElementById('__next') || document.querySelector('#root') || document.querySelector('main') || body;
+  if (root !== body && root.children.length === 0) root = body; // empty app root: scan the whole body instead
+  const text = (body.innerText || '').trim();
+  let visible = 0;
+  const els = root.querySelectorAll('button, a, input, select, textarea, img, h1, h2, h3, h4, p, li, span, div');
+  for (const el of els) {
+    const r = el.getBoundingClientRect();
+    if (r.width <= 2 || r.height <= 2) continue;
+    const t = (el.innerText || '').trim();
+    if (t.length > 0 || el.tagName === 'BUTTON' || el.tagName === 'A' || el.tagName === 'INPUT' || el.tagName === 'IMG') visible++;
+    if (visible >= 10) break;
+  }
+  return { childCount: root.children.length, ok: text.length >= 20 && visible >= 3 && root.children.length > 0, scrollH: body.scrollHeight, textLen: text.length, url: location.href, visible };
+})()`;
+const VERIFY_DELAYS = [2000, 5000, 10000]; // ms after did-finish-load
+function scheduleContentVerification(id) {
+  const st = viewLoadState(id);
+  const gen = (st.loadGen || 0) + 1; // new verification round
+  viewLoad.set(id, { ...st, loadGen: gen });
+  for (const delay of VERIFY_DELAYS) setTimeout(() => verifyContent(id, delay, gen), delay);
+  // Watchdog: if a probe itself hangs (renderer stuck mid-check), the
+  // 10s check never completes — fail the tile at 15s instead of leaving
+  // it on the spinner forever.
+  setTimeout(() => {
+    const cur = viewLoadState(id);
+    if (cur.loadGen === gen && cur.status === 'verifying') {
+      setViewLoad(id, 'failed', 'Muse stopped responding while loading. Press Retry to reload it.');
+      logEvent('view-verify-timeout', id, `Muse ${id}: still verifying 15s after load — marked failed so the tile shows Retry`);
+    }
+  }, 15000);
+}
+async function verifyContent(id, delayMs, gen) {
+  const view = views.get(id);
+  if (!view) return;
+  const st = viewLoadState(id);
+  if (st.status !== 'verifying' || st.loadGen !== gen) return; // stale round / already decided
+  let probe = null;
+  let probeError = null;
+  try {
+    probe = await view.webContents.executeJavaScript(VERIFY_PROBE_JS);
+  } catch (e) { probeError = String((e && e.message) || e); }
+  if (!views.get(id)) return;
+  const st2 = viewLoadState(id);
+  if (st2.status !== 'verifying' || st2.loadGen !== gen) return;
+  let url = st2.url;
+  try { url = view.webContents.getURL() || url; } catch {}
+  if (probe && probe.ok) {
+    viewLoad.set(id, { ...st2, contentVerified: true, error: null, everLoaded: true, probe: { ...probe, at: new Date().toISOString() }, probeError: null, status: 'loaded', url });
+    logEvent('view-content-verified', id, `Muse ${id}: content verified (${probe.visible} visible elements, ${probe.textLen} chars) — showing tile`);
+    pushState();
+    layoutViews();
+    return;
+  }
+  // Not verified yet — record the probe for Diagnostics and keep waiting
+  // until the 10s deadline. A probe that cannot run at all is also
+  // recorded (it usually means the renderer is gone or hung).
+  viewLoad.set(id, { ...st2, probe: probe ? { ...probe, at: new Date().toISOString() } : st2.probe, probeError: probeError || null, url });
+  pushState();
+  if (delayMs >= 10000) {
+    const reason = probeError
+      ? 'Muse did not answer when checked (the page may have stopped). Press Retry to reload it.'
+      : `Muse loaded but the page is still empty after 10 seconds${probe ? ` (${probe.textLen} chars of text, ${probe.visible} visible elements)` : ''}. Check your internet connection and press Retry.`;
+    setViewLoad(id, 'failed', reason);
+    logEvent('view-blank', id, `Muse ${id}: no visible content 10s after load — marked failed so the tile shows Retry`);
+  }
 }
 function defaultDelay(id) { return delays[id] || 5; }
 function logEvent(type, id, text) {
@@ -254,7 +350,7 @@ function statePayload() {
     pinnedSets, priorityMode, priorityOrder, queue: queue.map(q => ({ at: q.at, id: q.id, snoozedUntil: q.snoozedUntil })),
     scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
     version: app.getVersion(),
-    viewLoad: Object.fromEntries([...viewLoad.entries()].map(([id, v]) => [id, { error: v.error, status: v.status }])),
+    viewLoad: Object.fromEntries([...viewLoad.entries()].map(([id, v]) => [id, { contentVerified: v.contentVerified, error: v.error, lastError: v.lastError, probe: v.probe, status: v.status, url: v.url }])),
   };
 }
 function pushState() { if (win) win.webContents.send('state', statePayload()); }
@@ -272,10 +368,16 @@ function layoutViews() {
     const v = views.get(acc.id);
     if (!v) continue;
     const idx = ids.indexOf(acc.id);
-    // A view that has not loaded yet (or failed to load) stays hidden
-    // (0x0 bounds) so the tile shows its spinner / error + Retry instead
-    // of a blank white page. See viewLoad above.
-    if (idx === -1 || viewLoadState(acc.id).status !== 'loaded') {
+    // Only a view whose content has been VERIFIED is positioned on
+    // screen. Anything else (loading, verifying, failed, or not visible)
+    // stays hidden (0x0 bounds) so the tile shows its spinner / error +
+    // Retry instead of a blank white page. See viewLoad above (v1.0.4):
+    // 'loaded' now means verified-loaded — a blank shell can never be
+    // positioned, however far its load events got. Views are also hidden
+    // while the Settings modal or the PIN lock overlay is open: a
+    // WebContentsView sits on top of ALL renderer DOM, so a positioned
+    // view would cover the modal / PIN box (found by testing, 1.0.4).
+    if (idx === -1 || settingsOpen || locked || viewLoadState(acc.id).status !== 'loaded') {
       v.setBounds({ x: 0, y: 0, width: 0, height: 0 });
       try { v.webContents.setBackgroundThrottling(true); } catch {}
       continue;
@@ -299,9 +401,9 @@ function createView(acc) {
   const view = new WebContentsView({
     webPreferences: { contextIsolation: true, partition: acc.partition, preload: path.join(__dirname, 'preload-allow.js') },
   });
-  setViewLoad(acc.id, 'loading');
+  beginViewLoad(acc.id);
   view.webContents.loadURL(MUSE_URL);
-  // Loading state tracking (v1.0.3 blank-tile fix). did-start-loading
+  // Loading state tracking (v1.0.4 blank-tile fix). did-start-loading
   // only re-shows the spinner when the view has never loaded or is
   // recovering from a failure — a normal in-page navigation must not
   // flash the spinner over a working page.
@@ -310,9 +412,31 @@ function createView(acc) {
     if (!st.everLoaded || st.status === 'failed') setViewLoad(acc.id, 'loading');
   });
   view.webContents.on('did-finish-load', () => {
-    setViewLoad(acc.id, 'loaded');
+    // Do NOT show the view yet — the HTML has arrived but the app may
+    // not have rendered anything (v1.0.3 positioned it here and a blank
+    // shell stayed on screen forever). Verify real content first; the
+    // view stays hidden and the tile shows its spinner until then.
+    // Two guards (found by testing, v1.0.4): (1) when a navigation
+    // FAILS, Chromium shows an internal error page
+    // (chrome-error://chromewebdata/) and fires did-finish-load for it
+    // AFTER did-fail-load — without this guard the error page would
+    // overwrite the failure with 'verifying' and the tile would sit on
+    // the spinner for 10s before failing with the wrong message. (2) If
+    // this navigation already failed (did-fail-load ran), stay failed.
+    const st = viewLoadState(acc.id);
+    if (st.status === 'failed') return;
+    let url = '';
+    try { url = view.webContents.getURL() || ''; } catch {}
+    if (url.startsWith('chrome-error://')) {
+      setViewLoad(acc.id, 'failed', `Couldn't load muse.ai (${(st.lastError && st.lastError.description) || 'the page failed to load'}). Check your internet connection and press Retry.`);
+      logEvent('view-load-failed', acc.id, `Muse ${acc.id}: error page shown (${url}) — kept failed so the tile shows Retry`);
+      return;
+    }
+    setViewLoad(acc.id, 'verifying');
+    try { viewLoad.set(acc.id, { ...viewLoadState(acc.id), url }); } catch {}
+    pushState();
     flushOfflineQueue(acc.id);
-    scheduleBlankCheck(acc.id);
+    scheduleContentVerification(acc.id);
   });
   // A failed load used to stay blank white forever with no error at all.
   // Now the tile shows a plain-words error + Retry. Only the main frame
@@ -320,8 +444,30 @@ function createView(acc) {
   // navigation that was interrupted, not a failure.
   view.webContents.on('did-fail-load', (_e, errorCode, errorDescription, _url, isMainFrame) => {
     if (!isMainFrame || errorCode === -3) return;
+    const prev = viewLoadState(acc.id);
+    viewLoad.set(acc.id, { ...prev, lastError: { code: errorCode, description: errorDescription || '' } });
     setViewLoad(acc.id, 'failed', `Couldn't load muse.ai (${errorDescription || 'network error'}). Check your internet connection and press Retry.`);
     logEvent('view-load-failed', acc.id, `Muse ${acc.id}: muse.ai failed to load (${errorDescription || 'error ' + errorCode})`);
+  });
+  // A crashed renderer shows blank white and does NOT fire
+  // did-fail-load — without this handler it stayed white forever.
+  view.webContents.on('render-process-gone', (_e, details) => {
+    const prev = viewLoadState(acc.id);
+    viewLoad.set(acc.id, { ...prev, lastError: { code: 'crashed', description: (details && details.reason) || '' } });
+    setViewLoad(acc.id, 'failed', `Muse stopped unexpectedly in this tile (${(details && details.reason) || 'the page crashed'}). Press Retry to reload it.`);
+    logEvent('view-crashed', acc.id, `Muse ${acc.id}: renderer gone (${(details && details.reason) || 'unknown reason'})`);
+  });
+  // A hung renderer: fail the tile (with Retry) while it is still
+  // loading/verifying. A verified page that hangs later keeps showing
+  // (frozen, but visible) — the user can press the tile reload button.
+  view.webContents.on('unresponsive', () => {
+    const st = viewLoadState(acc.id);
+    if (st.status === 'loading' || st.status === 'verifying') {
+      setViewLoad(acc.id, 'failed', 'Muse stopped responding while loading. Press Retry to reload it.');
+      logEvent('view-unresponsive', acc.id, `Muse ${acc.id}: renderer unresponsive during load — marked failed so the tile shows Retry`);
+    } else {
+      logEvent('view-unresponsive', acc.id, `Muse ${acc.id}: renderer unresponsive (page already loaded — left as-is)`);
+    }
   });
   win.contentView.addChildView(view);
   views.set(acc.id, view);
@@ -973,8 +1119,9 @@ ipcMain.on('reload-account', (_e, id) => {
   const view = views.get(id);
   if (!view) return;
   // Fresh load (not a plain reload): after a failed load, reload() can
-  // just re-show the error page. Show the spinner while it loads.
-  setViewLoad(id, 'loading');
+  // just re-show the error page. Show the spinner while it loads, and
+  // verify the content before showing the tile (v1.0.4).
+  beginViewLoad(id);
   try { view.webContents.loadURL(MUSE_URL); } catch { view.webContents.reload(); }
 });
 ipcMain.on('add-account', (_e, name) => { const acc = addAccount(name); if (win && acc) win.webContents.send('account-added', { id: acc.id, name: acc.name }); });
@@ -1010,6 +1157,8 @@ ipcMain.on('schedule-comment', (_e, { accountId, at, text }) => {
   logEvent('scheduled', accountId, `Comment scheduled for ${new Date(at).toLocaleString()}`);
 });
 ipcMain.on('set-language', (_e, lang) => { language = lang; saveState(); layoutViews(); });
+ipcMain.on('settings-opened', () => { settingsOpen = true; layoutViews(); });
+ipcMain.on('settings-closed', () => { settingsOpen = false; layoutViews(); });
 ipcMain.on('set-theme', (_e, t) => { theme = t; saveState(); layoutViews(); });
 ipcMain.on('set-pin', (_e, pin) => {
   pinHash = pin ? crypto.createHash('sha256').update(String(pin)).digest('hex') : null;
