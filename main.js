@@ -86,11 +86,12 @@ let history = []; // { at, type, id, text } — last 200
 let scheduled = []; // { id, accountId, text, at, done }
 let queue = []; // Allow queue: { id, at, snoozedUntil }
 let autoAllowLog = []; // { id, at, delay, clicked } — last 50
-let allowDebug = {}; // id -> { at, buttons: [], detected: string|null, source: 'detected'|'auto'|'manual' }
-let noButton = {}; // id -> { at, buttons } — a countdown / manual Approve ran but NO
+let allowDebug = {}; // id -> { at, buttons: [], detected: string|null, detectedKind: 'approve'|'review'|null, source: 'detected'|'auto'|'manual', stage: string|null }
+let noButton = {}; // id -> { at, buttons, message: string|null } — a countdown / manual Approve ran but NO
 // Allow button exists on this page (e.g. Muse asked a question in plain
-// text and waits for a typed answer). Shown honestly in the UI instead of
-// leaving "needs Allow" hanging with nothing to click.
+// text and waits for a typed answer), or Review was clicked but no
+// Approve button appeared within 5s ('review-opened'). Shown honestly in
+// the UI instead of leaving "needs Allow" hanging with nothing to click.
 let pendingCountdowns = new Map(); // id -> { timer, endsAt, delay }
 let companionToken = crypto.randomBytes(12).toString('hex');
 let companionServer = null;
@@ -317,59 +318,94 @@ function notify(title, body) {
   } catch {}
 }
 
-// Click the Allow / Approve button inside one account's Muse page.
-// STRICT matcher (keep in sync with preload-allow.js): only a real,
-// clickable control — <button>, [role="button"], <input type=button|submit>
-// — whose OWN label (innerText, aria-label, title, or input value)
-// *contains* "allow" or "approve" (label < 60 chars). No bare <a> links,
-// no textContent of wrapping elements, no "confirm" / "waiting for
-// approval" phrase match: those flagged plain chat text as "Allow
-// needed" (a conversational "Was this you?" question is NOT a button).
-// The scan pierces open shadow DOMs and same-origin iframes, because the
-// permission card may be rendered inside either. The click dispatches a
-// full pointer sequence (not just el.click()) so frameworks that gate on
-// pointerdown also react. Returns true only if a matching element was
-// found and clicked.
-async function tryAutoAllow(id) {
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+// Click ONE approval control inside one account's Muse page.
+// kind 'approve' matches a control whose OWN label (innerText, aria-label,
+// title, or input value) *contains* "allow" or "approve" (label < 60
+// chars). kind 'review' matches a control whose OWN label is exactly
+// "review" — the Review control is a text link, so <a> is a candidate for
+// review only. STRICT matcher (keep in sync with preload-allow.js): no
+// bare <a> links for approve, no textContent of wrapping elements, no
+// "confirm" / "waiting for approval" phrase match. The scan pierces open
+// shadow DOMs and same-origin iframes, because the permission card may be
+// rendered inside either. The click dispatches a full pointer sequence
+// (not just el.click()) so frameworks that gate on pointerdown also
+// react. Returns the clicked control's label, or null when no matching
+// control was found.
+async function clickControl(id, kind) {
   const view = views.get(id);
-  if (!view) return false;
+  if (!view) return null;
   try {
     return await view.webContents.executeJavaScript(`(() => {
-      const SEL = 'button, [role="button"], input[type="button"], input[type="submit"]';
+      const KIND = ${JSON.stringify(kind)};
+      const SEL = KIND === 'review'
+        ? 'button, [role="button"], a, input[type="button"], input[type="submit"]'
+        : 'button, [role="button"], input[type="button"], input[type="submit"]';
       function textsOf(el) {
         return [el.innerText, el.getAttribute('aria-label'), el.getAttribute('title'), el.value];
       }
-      function matches(el) {
-        if (!el || el.offsetParent === null) return false;
+      function matchLabel(el) {
+        if (!el || el.offsetParent === null) return '';
         for (const v of textsOf(el)) {
           const s = (v || '').trim().toLowerCase();
-          if (s.length > 0 && s.length < 60 && (s.includes('allow') || s.includes('approve'))) return true;
+          if (KIND === 'review') { if (s === 'review') return s; }
+          else if (s.length > 0 && s.length < 60 && (s.includes('allow') || s.includes('approve'))) return s;
         }
-        return false;
+        return '';
       }
       function scanRoot(root) {
         if (!root || !root.querySelectorAll) return null;
-        for (const el of root.querySelectorAll(SEL)) { if (matches(el)) return el; }
+        for (const el of root.querySelectorAll(SEL)) { const m = matchLabel(el); if (m) return { el, label: m }; }
         for (const el of root.querySelectorAll('*')) {
           if (el.shadowRoot) { const hit = scanRoot(el.shadowRoot); if (hit) return hit; }
         }
         return null;
       }
-      let b = scanRoot(document);
-      if (!b) {
+      let hit = scanRoot(document);
+      if (!hit) {
         for (const f of document.querySelectorAll('iframe')) {
-          try { if (f.contentDocument) { b = scanRoot(f.contentDocument); if (b) break; } } catch {}
+          try { if (f.contentDocument) { hit = scanRoot(f.contentDocument); if (hit) break; } } catch {}
         }
       }
-      if (!b) return false;
+      if (!hit) return null;
+      const b = hit.el;
       try { b.focus(); } catch {}
       for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
         try { b.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window })); } catch {}
       }
       try { b.click(); } catch {}
-      return true;
+      return hit.label;
     })()`);
-  } catch { return false; }
+  } catch { return null; }
+}
+
+// Two-stage auto-allow. Muse's approval UI is "A task needs review" +
+// a "Review" link: clicking Review opens the approval detail, which then
+// shows Approve/Decline buttons (proven by user photos, 2026-12-10 —
+// the old matcher only knew "allow"/"approve", so it never saw Review
+// and the app said "No Allow waiting" while the user approved manually).
+//   Stage 1: click an Allow/Approve button directly if one is visible.
+//   Stage 2: otherwise click "Review", then poll up to ~5s (first check
+//   after ~1.5s so the detail has time to render) for an Approve button
+//   and click it.
+// Returns { clicked, stage, label, reviewLabel? } where stage is
+// 'approve' | 'review-then-approve' | 'review-opened' | 'none'.
+// 'review-opened' means Review was clicked but no Approve button
+// appeared within 5s — the request stays flagged, it is NOT cleared.
+async function tryAutoAllow(id) {
+  const approveLabel = await clickControl(id, 'approve');
+  if (approveLabel) return { clicked: true, label: approveLabel, stage: 'approve' };
+  const reviewLabel = await clickControl(id, 'review');
+  if (!reviewLabel) return { clicked: false, label: null, stage: 'none' };
+  const deadline = Date.now() + 5000;
+  await sleep(1500);
+  while (Date.now() < deadline) {
+    const label = await clickControl(id, 'approve');
+    if (label) return { clicked: true, label, reviewLabel, stage: 'review-then-approve' };
+    await sleep(500);
+  }
+  return { clicked: false, label: reviewLabel, reviewClicked: true, stage: 'review-opened' };
 }
 
 // Diagnostic: what buttons does the Muse page actually show right now?
@@ -415,15 +451,16 @@ async function listVisibleButtons(id) {
 }
 
 // Manual Approve: the user pressed the app's own Approve button (tile
-// header, Allow queue, banner, or a companion). Clicks the Allow button
-// inside that account's Muse page and reports the result visibly —
-// clicked=true clears the request, clicked=false keeps it waiting and
-// shows a clear "button not found" banner so the user can click Allow
-// inside the Muse page itself.
+// header, Allow queue, banner, or a companion). Runs the SAME two-stage
+// flow as auto-allow (Approve directly, else Review then Approve) and
+// reports the stage result visibly — clicked=true clears the request,
+// clicked=false keeps it waiting with an honest verdict so the user can
+// approve inside the Muse page itself.
 async function manualApprove(id) {
-  const clicked = await tryAutoAllow(id);
+  const res = await tryAutoAllow(id);
+  const clicked = res.clicked;
   const acc = ACCOUNTS.find(a => a.id === id);
-  autoAllowLog.push({ at: new Date().toISOString(), clicked, delay: 0, id, manual: true });
+  autoAllowLog.push({ at: new Date().toISOString(), clicked, delay: 0, id, label: res.label || null, manual: true, stage: res.stage });
   if (autoAllowLog.length > 50) autoAllowLog = autoAllowLog.slice(-50);
   if (clicked) {
     if (acc) acc.needsAllow = false;
@@ -431,9 +468,9 @@ async function manualApprove(id) {
     queue = queue.filter(q => q.id !== id);
     cancelCountdown(id, true);
     touchActivity(id, 'allow');
-    logEvent('manual-approved', id, `${acc ? acc.name : 'Muse ' + id} approved manually (button clicked)`);
+    logEvent('manual-approved', id, `${acc ? acc.name : 'Muse ' + id} approved manually${res.stage === 'review-then-approve' ? ' (Review clicked, then Approve clicked)' : ' (button clicked)'}`);
     saveState();
-    if (win) win.webContents.send('manual-approve-result', { clicked: true, id });
+    if (win) win.webContents.send('manual-approve-result', { clicked: true, id, label: res.label, stage: res.stage });
     layoutViews();
   } else {
     if (acc) {
@@ -441,16 +478,21 @@ async function manualApprove(id) {
       if (!queue.some(q => q.id === id)) queue.push({ at: new Date().toISOString(), id, snoozedUntil: null });
     }
     const buttons = await listVisibleButtons(id);
-    allowDebug[id] = { at: new Date().toISOString(), buttons, detected: allowDebug[id]?.detected || null, source: 'manual' };
-    // Same honest verdict as auto-allow: no button on this page, most
-    // likely a question waiting for a typed answer. Report it, don't
-    // fail silently.
-    noButton[id] = { at: new Date().toISOString(), buttons };
-    logEvent('manual-approve-failed', id, `${acc ? acc.name : 'Muse ' + id} — Approve pressed but no Allow button was found in the Muse page. Visible buttons: ${buttons.length ? buttons.join(' | ') : '(none found)'}`);
+    allowDebug[id] = { at: new Date().toISOString(), buttons, detected: allowDebug[id]?.detected || null, detectedKind: allowDebug[id]?.detectedKind || null, source: 'manual', stage: res.stage };
+    // Honest verdict, not a silent failure. 'review-opened' means Review
+    // was clicked but the approval detail showed no Approve button within
+    // 5s — the detail is open, approve it in the chat. 'none' means no
+    // Allow/Review control exists on this page at all, most likely a
+    // question waiting for a typed answer.
+    const message = res.stage === 'review-opened'
+      ? 'Review opened — no Approve button appeared yet; approve it in the chat'
+      : null;
+    noButton[id] = { at: new Date().toISOString(), buttons, message };
+    logEvent('manual-approve-failed', id, `${acc ? acc.name : 'Muse ' + id} — Approve pressed but ${res.stage === 'review-opened' ? 'Review was clicked and no Approve button appeared within 5s' : 'no Allow/Review button was found in the Muse page'}. Visible buttons: ${buttons.length ? buttons.join(' | ') : '(none found)'}`);
     saveState();
-    if (win) win.webContents.send('manual-approve-result', { buttons, clicked: false, id });
-    if (win) win.webContents.send('auto-allow-failed', { buttons, id });
-    notify('No Allow button found', `${acc ? acc.name : 'Muse ' + id}: no Allow button on this page — this looks like a question waiting for your typed answer.`);
+    if (win) win.webContents.send('manual-approve-result', { buttons, clicked: false, id, message, stage: res.stage });
+    if (win) win.webContents.send('auto-allow-failed', { buttons, id, message, stage: res.stage });
+    notify(res.stage === 'review-opened' ? 'Review opened, no Approve yet' : 'No Allow button found', message || `${acc ? acc.name : 'Muse ' + id}: no Allow button on this page — this looks like a question waiting for your typed answer.`);
     layoutViews();
   }
   return clicked;
@@ -493,17 +535,18 @@ function cancelCountdown(id, silent) {
   return true;
 }
 async function finishAutoAllow(id, delaySec) {
-  const clicked = await tryAutoAllow(id);
-  autoAllowLog.push({ at: new Date().toISOString(), clicked, delay: delaySec, id });
+  const res = await tryAutoAllow(id);
+  const clicked = res.clicked;
+  autoAllowLog.push({ at: new Date().toISOString(), clicked, delay: delaySec, id, label: res.label || null, stage: res.stage });
   if (autoAllowLog.length > 50) autoAllowLog = autoAllowLog.slice(-50);
   const acc = ACCOUNTS.find(a => a.id === id);
   if (acc) acc.needsAllow = false;
   if (clicked) delete noButton[id];
   touchActivity(id, 'allow');
-  logEvent('auto-allowed', id, `${acc ? acc.name : 'Muse ' + id} auto-allowed after ${delaySec}s${clicked ? '' : ' (button not found — manual needed)'}`);
+  logEvent('auto-allowed', id, `${acc ? acc.name : 'Muse ' + id} auto-allowed after ${delaySec}s${clicked ? (res.stage === 'review-then-approve' ? ' (Review clicked, then Approve clicked)' : '') : res.stage === 'review-opened' ? ' (Review clicked, no Approve button appeared — manual needed)' : ' (button not found — manual needed)'}`);
   queue = queue.filter(q => q.id !== id);
   saveState();
-  if (win) win.webContents.send('auto-allowed', { at: autoAllowLog[autoAllowLog.length - 1].at, clicked, delay: delaySec, id });
+  if (win) win.webContents.send('auto-allowed', { at: autoAllowLog[autoAllowLog.length - 1].at, clicked, delay: delaySec, id, label: res.label, stage: res.stage });
   layoutViews();
   if (!clicked) { // Muse changed its UI — fall back to manual Allow flow
     if (acc) acc.needsAllow = true;
@@ -511,16 +554,22 @@ async function finishAutoAllow(id, delaySec) {
     // Diagnostic: record what buttons the page actually shows, so the
     // real Allow label can be identified (see Detection debug panel).
     const buttons = await listVisibleButtons(id);
-    allowDebug[id] = { at: new Date().toISOString(), buttons, detected: allowDebug[id]?.detected || null, source: 'auto' };
-    // Honest verdict: there is no Allow button on this page — most likely
-    // Muse asked a question in plain text and waits for a typed answer.
-    // Say so in the UI instead of leaving "needs Allow" hanging.
-    noButton[id] = { at: new Date().toISOString(), buttons };
-    logEvent('auto-allow-no-button', id, `${acc ? acc.name : 'Muse ' + id} — auto-allow found no button. Visible buttons: ${buttons.length ? buttons.join(' | ') : '(none found)'}`);
+    allowDebug[id] = { at: new Date().toISOString(), buttons, detected: allowDebug[id]?.detected || null, detectedKind: allowDebug[id]?.detectedKind || null, source: 'auto', stage: res.stage };
+    // Honest verdict: 'review-opened' means Review was clicked but the
+    // approval detail showed no Approve button within 5s — the detail is
+    // open, approve it in the chat. Otherwise there is no Allow/Review
+    // button on this page — most likely Muse asked a question in plain
+    // text and waits for a typed answer. Say so in the UI instead of
+    // leaving "needs Allow" hanging.
+    const message = res.stage === 'review-opened'
+      ? 'Review opened — no Approve button appeared yet; approve it in the chat'
+      : null;
+    noButton[id] = { at: new Date().toISOString(), buttons, message };
+    logEvent('auto-allow-no-button', id, `${acc ? acc.name : 'Muse ' + id} — auto-allow found no button${res.stage === 'review-opened' ? ' (Review was clicked, no Approve appeared within 5s)' : ''}. Visible buttons: ${buttons.length ? buttons.join(' | ') : '(none found)'}`);
     // Make the failure visible in the app, not just in the log: show the
     // banner with the Approve button so the user can approve manually.
-    if (win) win.webContents.send('auto-allow-failed', { buttons, id });
-    notify('No Allow button found', `${acc ? acc.name : 'Muse ' + id}: no Allow button on this page — this looks like a question waiting for your typed answer.`);
+    if (win) win.webContents.send('auto-allow-failed', { buttons, id, message, stage: res.stage });
+    notify(res.stage === 'review-opened' ? 'Review opened, no Approve yet' : 'No Allow button found', message || `${acc ? acc.name : 'Muse ' + id}: no Allow button on this page — this looks like a question waiting for your typed answer.`);
     layoutViews();
   }
 }
@@ -796,12 +845,14 @@ ipcMain.on('get-companion-info', () => {
 ipcMain.on('allow-detected', (e, d) => {
   for (const [id, view] of views) {
     if (view.webContents === e.sender) {
-      // Diagnostic: record which button text the page scan matched, so a
+      // Diagnostic: record which button text the page scan matched (and
+      // whether it was a Review link or an Allow/Approve button), so a
       // later failure can be compared against what was detected.
       const text = d && d.text ? String(d.text).slice(0, 60) : null;
+      const kind = d && d.kind === 'review' ? 'review' : 'approve';
       if (text) {
-        allowDebug[id] = { ...(allowDebug[id] || { buttons: [], source: 'detected' }), at: new Date().toISOString(), detected: text, source: 'detected' };
-        logEvent('allow-detected', id, `Detected Allow button: "${text}"`);
+        allowDebug[id] = { ...(allowDebug[id] || { buttons: [], source: 'detected' }), at: new Date().toISOString(), detected: text, detectedKind: kind, source: 'detected' };
+        logEvent('allow-detected', id, `Detected ${kind === 'review' ? 'Review' : 'Allow'} button: "${text}"`);
       }
       handleAllow(id, false);
       break;

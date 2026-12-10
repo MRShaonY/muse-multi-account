@@ -1,28 +1,43 @@
 // Runs INSIDE each Muse WebContentsView (one per account).
-// Watches the Muse page for a real, clickable Allow / Approve button and
-// tells main.js, which flashes that tile and brings it to front.
+// Watches the Muse page for a real, clickable approval control and tells
+// main.js, which flashes that tile and brings it to front.
 //
 // This is heuristic DOM watching, not a Muse API - Muse has no public
 // API for approvals. The matcher must stay in sync with tryAutoAllow()
 // in main.js.
 //
 // STRICT RULE (fix 2026-12-10, round 3): a flag must mean "a clickable
-// Allow/Approve button exists". The earlier matcher also fired on the
-// words "confirm" / "waiting for approval" / "needs your approval" and
-// on bare links — and it flagged a plain chat message ("Was this you?
-// ... I won't do anything until your answer comes"), which is a
-// conversational confirmation waiting for a TYPED reply, not a button.
-// There was nothing to click, so the countdown ended "button not found"
-// and the banner cried wolf. So now:
-//   - only real controls: <button>, [role="button"], <input type=button|submit>
-//     (bare <a> links are NOT candidates — a link is not an Allow button);
+// approval control exists". The earlier matcher also fired on the words
+// "confirm" / "waiting for approval" / "needs your approval" and on bare
+// links — and it flagged a plain chat message ("Was this you? ... I
+// won't do anything until your answer comes"), which is a conversational
+// confirmation waiting for a TYPED reply, not a button. There was nothing
+// to click, so the countdown ended "button not found" and the banner
+// cried wolf. So now:
+//   - only real controls: <button>, [role="button"], <input type=button|submit>;
 //   - only the control's OWN label: innerText, aria-label, title, or an
 //     <input> value — never textContent of a wrapping element, never
 //     message text;
-//   - the label must contain "allow" or "approve" (under 60 chars).
 //   - NO "confirm" fallback, NO "waiting for approval" phrase match.
 // The scan still pierces open shadow DOMs and same-origin iframes,
 // because the permission card may be rendered inside either.
+//
+// ROUND 4 (2026-12-10) — the real Muse approval UI is NOT an
+// Allow/Approve button at all. User photos prove it: the chat shows
+// "A task needs review" with a "Review" link, and only AFTER clicking
+// Review does an Approve/Decline detail appear. The old matcher only
+// looked for "allow"/"approve", so it never flagged the Review link and
+// the app said "No Allow waiting" while the user approved manually.
+// So the matcher now has TWO kinds, Approve first, Review second:
+//   - kind 'approve': label *contains* "allow" or "approve" (< 60 chars),
+//     candidates <button>, [role="button"], <input type=button|submit>.
+//   - kind 'review': label is EXACTLY "review" (case-insensitive,
+//     trimmed). The Review control is a text link, so <a> IS a candidate
+//     for review only. Exact match keeps this narrow — a "Review" link
+//     elsewhere in the UI is unlikely, and Approve is always preferred
+//     when both are visible.
+// main.js then runs the two-stage flow: click Review, wait, click the
+// Approve button that appears.
 //
 // LIMIT: auto-allow can only CLICK a button. If Muse asks a question in
 // plain text and waits for a typed answer, there is no button and nothing
@@ -33,7 +48,9 @@ const { ipcRenderer } = require('electron');
 
 let lastSent = 0;
 
-const CANDIDATE_SELECTOR = 'button, [role="button"], input[type="button"], input[type="submit"]';
+const APPROVE_SELECTOR = 'button, [role="button"], input[type="button"], input[type="submit"]';
+// Review is a text link, so <a> is a candidate for review only.
+const REVIEW_SELECTOR = 'button, [role="button"], a, input[type="button"], input[type="submit"]';
 
 // The control's own label: visible text, aria-label, title, or the value
 // of an <input> button (inputs have no innerText). Never textContent —
@@ -43,59 +60,69 @@ function textsOf(el) {
 }
 
 // Strict: returns the matched label, or '' when this is not a clickable
-// Allow/Approve button.
-function matchesAllow(el) {
+// approval control of the given kind.
+function matchesKind(el, kind) {
   if (!el || el.offsetParent === null) return ''; // hidden
   for (const v of textsOf(el)) {
     const t = (v || '').trim().toLowerCase();
-    if (t.length > 0 && t.length < 60 && (t.includes('allow') || t.includes('approve'))) return t;
+    if (kind === 'review') {
+      if (t === 'review') return t; // exact — "Review" is a common word
+    } else if (t.length > 0 && t.length < 60 && (t.includes('allow') || t.includes('approve'))) {
+      return t;
+    }
   }
   return '';
 }
 
-function labelOf(el) {
-  for (const v of textsOf(el)) {
-    const t = (v || '').trim();
-    if (t) return t.length > 60 ? t.slice(0, 60) : t;
-  }
-  return el.tagName || 'element';
-}
-
 // Scan one root (document, shadow root or iframe document) for a matching
-// button, piercing open shadow DOMs. Returns the matched label or ''.
-function scanRoot(root) {
+// control of the given kind, piercing open shadow DOMs. Returns the
+// matched label or ''.
+function scanRoot(root, kind) {
   if (!root || !root.querySelectorAll) return '';
-  const els = root.querySelectorAll(CANDIDATE_SELECTOR);
+  const sel = kind === 'review' ? REVIEW_SELECTOR : APPROVE_SELECTOR;
+  const els = root.querySelectorAll(sel);
   for (const el of els) {
-    const m = matchesAllow(el);
+    const m = matchesKind(el, kind);
     if (m) return m;
   }
   // Open shadow DOMs: the permission card may live inside a web component.
   const all = root.querySelectorAll('*');
   for (const el of all) {
     if (el.shadowRoot) {
-      const m = scanRoot(el.shadowRoot);
+      const m = scanRoot(el.shadowRoot, kind);
       if (m) return m;
     }
   }
   return '';
 }
 
-function scan() {
-  const now = Date.now();
-  if (now - lastSent < 5000) return; // throttle: max 1 alert per 5s per view
-  let label = scanRoot(document);
+function scanKind(kind) {
+  let label = scanRoot(document, kind);
   if (!label) {
     // Same-origin iframes: cross-origin ones throw and are skipped.
     for (const f of document.querySelectorAll('iframe')) {
       try {
-        if (f.contentDocument) { label = scanRoot(f.contentDocument); if (label) break; }
+        if (f.contentDocument) { label = scanRoot(f.contentDocument, kind); if (label) break; }
       } catch {}
     }
   }
+  return label;
+}
+
+function scan() {
+  const now = Date.now();
+  if (now - lastSent < 5000) return; // throttle: max 1 alert per 5s per view
+  // Approve first: if an Approve button is already visible, go straight
+  // to it instead of opening the Review detail.
+  let label = scanKind('approve');
+  let kind = 'approve';
+  if (!label) {
+    label = scanKind('review');
+    kind = 'review';
+  }
   if (label) {
     lastSent = now;
-    ipcRenderer.send('allow-detected', { text: label });
+    ipcRenderer.send('allow-detected', { kind, text: label });
   }
 }
 

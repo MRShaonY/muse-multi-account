@@ -115,7 +115,7 @@ function renderGrid() {
     const tEl = document.createElement('div');
     tEl.className = 'tile' + (need ? ' needs-allow' : '');
     tEl.innerHTML = `<div class="tile-head"><span class="dot" style="background:${colorForId(id)}"></span><b>${nameFor(id)}</b>
-      <span>${cd !== undefined ? `Auto-allow in ${cd}s… ` : state.noButton && state.noButton[id] ? 'No Allow button found — reply in the chat' : need ? 'Allow needed — approve it' : 'muse.ai — separate login'}</span>
+      <span>${cd !== undefined ? `Auto-allow in ${cd}s… ` : state.noButton && state.noButton[id] ? (state.noButton[id].message || 'No Allow button found — reply in the chat') : need ? 'Allow needed — approve it' : 'muse.ai — separate login'}</span>
       ${cd !== undefined ? '<button data-act="cancel">Cancel auto-allow</button>' : need ? '<button data-act="approve" class="approve">Approve</button>' : ''}
       <label class="aa-wrap tile-aa" title="Always Allow"><input type="checkbox" class="aa-check" ${aa ? 'checked' : ''} /><span class="aa-label">Always Allow</span></label>
       <button data-act="reload">↻</button><button data-act="max">${state.layout === 1 ? 'Back to grid' : 'Fullscreen'}</button></div>
@@ -153,24 +153,34 @@ function renderTop() {
 }
 
 function renderPanels() {
-  // Auto-allow log (auto + manual Approve attempts, with clear results)
+  // Auto-allow log (auto + manual Approve attempts, with clear results
+  // and the flow stage: direct Approve, Review → Approve, or Review
+  // opened with no Approve button appearing)
   $('autoLog').innerHTML = state.autoAllowLog.length
-    ? state.autoAllowLog.slice().reverse().map(x => `<div>${nameFor(x.id)} — ${x.manual ? (x.clicked ? 'manual Approve clicked ✓' : 'manual Approve — button not found') : `auto-allowed after ${x.delay}s`} · ${new Date(x.at).toLocaleTimeString()}${!x.manual && !x.clicked ? ' (button not found)' : ''}</div>`).join('')
+    ? state.autoAllowLog.slice().reverse().map(x => {
+      const stageTxt = x.stage === 'review-then-approve' ? ' · Review → Approve' : x.stage === 'review-opened' ? ' · Review opened, no Approve button appeared' : '';
+      const base = x.manual
+        ? (x.clicked ? 'manual Approve clicked ✓' : 'manual Approve — button not found')
+        : `auto-allowed after ${x.delay}s`;
+      return `<div>${nameFor(x.id)} — ${base}${stageTxt} · ${new Date(x.at).toLocaleTimeString()}${!x.manual && !x.clicked && x.stage !== 'review-opened' ? ' (button not found)' : ''}</div>`;
+    }).join('')
     : 'No auto-allows yet.';
   // Allow queue — each waiting account gets its own Approve button
   $('allowQueue').innerHTML = state.queue.length
-    ? state.queue.map(q => `<div>${nameFor(q.id)} — waiting since ${new Date(q.at).toLocaleTimeString()}${q.snoozedUntil ? ' · snoozed until ' + new Date(q.snoozedUntil).toLocaleTimeString() : ''}${state.noButton && state.noButton[q.id] ? ' — No Allow button found on this page; this looks like a question waiting for your typed answer.' : ''} <button class="q-approve" data-q="${q.id}">Approve</button></div>`).join('')
+    ? state.queue.map(q => `<div>${nameFor(q.id)} — waiting since ${new Date(q.at).toLocaleTimeString()}${q.snoozedUntil ? ' · snoozed until ' + new Date(q.snoozedUntil).toLocaleTimeString() : ''}${state.noButton && state.noButton[q.id] ? ' — ' + (state.noButton[q.id].message || 'No Allow button found on this page; this looks like a question waiting for your typed answer.') : ''} <button class="q-approve" data-q="${q.id}">Approve</button></div>`).join('')
     : 'No account is waiting for Allow.';
   $('allowQueue').querySelectorAll('.q-approve').forEach(b => b.onclick = () => window.museMulti.manualApprove(Number(b.dataset.q)));
   // Detection debug — what the page scan last saw, per account. When
   // auto-allow (or manual Approve) finds no button, this lists the visible
   // buttons that WERE on the page, so the real Allow label can be named.
+  // It also records whether the detected control was a Review link or an
+  // Allow/Approve button, and which flow stage was reached.
   const dbg = state.allowDebug || {};
   const dbgIds = Object.keys(dbg);
   $('debugBox').innerHTML = dbgIds.length
     ? dbgIds.map(k => {
       const d = dbg[k];
-      return `<div><b>${nameFor(Number(k))}</b> · ${new Date(d.at).toLocaleTimeString()} · ${d.source === 'detected' ? 'detected' : d.source === 'manual' ? 'manual Approve found nothing' : 'auto-allow found nothing'}${d.detected ? `<br>Detected button: "${d.detected}"` : ''}<br>Visible buttons: ${d.buttons && d.buttons.length ? d.buttons.join(' | ') : '(none found)'}</div>`;
+      return `<div><b>${nameFor(Number(k))}</b> · ${new Date(d.at).toLocaleTimeString()} · ${d.source === 'detected' ? 'detected' : d.source === 'manual' ? 'manual Approve found nothing' : 'auto-allow found nothing'}${d.detected ? `<br>Detected button: "${d.detected}"${d.detectedKind ? ' (' + (d.detectedKind === 'review' ? 'Review stage' : 'Approve stage') + ')' : ''}` : ''}${d.stage ? `<br>Flow stage: ${d.stage}` : ''}<br>Visible buttons: ${d.buttons && d.buttons.length ? d.buttons.join(' | ') : '(none found)'}</div>`;
     }).join('')
     : 'No detection events yet. When an Allow request is detected, or an auto-allow finds no button, the button texts found on the page appear here.';
   // Templates
@@ -311,22 +321,24 @@ window.museMulti.onManualApproveResult((d) => {
     if (state.noButton) delete state.noButton[d.id];
     if (!state.needsAllow.length) banner.classList.add('hidden');
   } else {
-    // Honest result, not a silent failure: no button exists on this page,
-    // most likely a question waiting for a typed answer.
+    // Honest result, not a silent failure: either no button exists on
+    // this page (most likely a question waiting for a typed answer), or
+    // Review was clicked but no Approve button appeared yet.
     state.noButton = state.noButton || {};
-    state.noButton[d.id] = { at: new Date().toISOString(), buttons: d.buttons || [] };
-    alertText.textContent = `${nameFor(d.id)}: no Allow button found on this page — this looks like a question waiting for your typed answer.`;
+    state.noButton[d.id] = { at: new Date().toISOString(), buttons: d.buttons || [], message: d.message || null };
+    alertText.textContent = `${nameFor(d.id)}: ${d.message || 'no Allow button found on this page — this looks like a question waiting for your typed answer.'}`;
     banner.classList.remove('hidden');
   }
   render();
 });
 window.museMulti.onAutoAllowFailed((d) => {
-  // Keep the diagnostic payload: which buttons WERE visible on the page.
+  // Keep the diagnostic payload: which buttons WERE visible on the page,
+  // and which flow stage was reached (Review opened vs nothing found).
   state.allowDebug = state.allowDebug || {};
-  state.allowDebug[d.id] = { at: new Date().toISOString(), buttons: d.buttons || [], detected: (state.allowDebug[d.id] || {}).detected || null, source: 'auto' };
+  state.allowDebug[d.id] = { at: new Date().toISOString(), buttons: d.buttons || [], detected: (state.allowDebug[d.id] || {}).detected || null, detectedKind: (state.allowDebug[d.id] || {}).detectedKind || null, source: 'auto', stage: d.stage || null };
   state.noButton = state.noButton || {};
-  state.noButton[d.id] = { at: new Date().toISOString(), buttons: d.buttons || [] };
-  alertText.textContent = `${nameFor(d.id)}: no Allow button found on this page — this looks like a question waiting for your typed answer. See Detection debug below for the buttons that were on the page.`;
+  state.noButton[d.id] = { at: new Date().toISOString(), buttons: d.buttons || [], message: d.message || null };
+  alertText.textContent = `${nameFor(d.id)}: ${d.message || 'no Allow button found on this page — this looks like a question waiting for your typed answer.'} See Detection debug below for the buttons that were on the page.`;
   banner.classList.remove('hidden');
   render();
 });
