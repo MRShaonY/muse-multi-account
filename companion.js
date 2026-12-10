@@ -1,4 +1,4 @@
-// Muse Multi — Live Companion server (v1.0.2, local network edition).
+// Muse Multi — Live Companion server (v1.0.4, local network edition).
 //
 // Serves a mobile-friendly companion page on the home PC. Any browser on the
 // same Wi-Fi / Tailscale network can open it with the token shown in the app

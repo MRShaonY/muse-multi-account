@@ -1,5 +1,6 @@
-// Muse Multi v1.0.2 renderer — English-first, EN / বাংলা / Mixed switcher.
-// All state comes from main.js via the 'state' event; this file only renders.
+// Muse Multi v1.0.4 renderer — simple main screen, Settings panel.
+// English-first, EN / বাংলা / Mixed switcher. All state comes from
+// main.js via the 'state' event; this file only renders.
 'use strict';
 const I18N = {
   en: {
@@ -32,10 +33,11 @@ let state = {
   focusedId: 1, history: [], language: 'en', layout: 4, locked: false, needsAllow: [],
   pinnedSets: { A: null, B: null, C: null }, priorityMode: 'hybrid', priorityOrder: [],
   queue: [], scheduled: [], sleepInactive: false, soundOn: true, starred: [], templates: [], theme: 'dark',
+  viewLoad: {},
 };
 let countdowns = new Map(); // id -> seconds left
 let searchTerm = '';
-let panelsVisible = true;
+let settingsOpen = false;
 let selectedBulk = new Set();
 let currentSetToSave = 'A';
 
@@ -49,6 +51,7 @@ function visibleIds() { return state.layout === 1 ? [state.focusedId] : state.pr
 function colsFor(n) { return n === 1 ? 'cols-1' : n <= 4 ? 'cols-2' : 'cols-3'; }
 function aaCount() { return state.alwaysAllow.length; }
 function aaState() { return aaCount() === 0 ? 'off' : aaCount() === state.accounts.length ? 'on' : 'partial'; }
+function loadStateFor(id) { return (state.viewLoad && state.viewLoad[id]) || { error: null, status: 'loading' }; }
 
 function applyI18n() {
   document.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = t(el.dataset.i18n); });
@@ -76,12 +79,13 @@ function renderSidebar() {
     const compact = state.accounts.length > 10;
     d.className = 'acc' + (id === state.focusedId ? ' active' : '') + (need ? ' needs-allow' : '') + (compact ? ' compact' : '');
     d.draggable = true;
-    d.innerHTML = `<span class="dot" style="background:${a.color}"></span>
+    d.innerHTML = `<div class="acc-line1"><span class="dot" style="background:${a.color}"></span>
       <span class="nm">${a.name}${state.starred.includes(id) ? ' ★' : ''}</span>
-      <span class="st">${need ? 'Allow!' : aa ? 'Always Allow ON' : 'Priority ' + (idx + 1)}</span>
+      <span class="st">${need ? 'Allow!' : aa ? 'Always Allow ON' : 'Priority ' + (idx + 1)}</span></div>
+      <div class="acc-line2">
       <label class="aa-wrap" title="Always Allow — auto-click Allow after delay"><input type="checkbox" class="aa-check" ${aa ? 'checked' : ''} /><span class="aa-label">${compact ? '' : 'Always Allow'}</span></label>
       <select class="delay-sel" title="Auto-allow delay (seconds)">${[3, 4, 5].map(s => `<option value="${s}" ${ (state.delays[id] || 5) === s ? 'selected' : ''}>${s}s</option>`).join('')}</select>
-      <button class="mini" title="Star">★</button>`;
+      <button class="mini" title="Star">★</button></div>`;
     d.onclick = (e) => { if (e.target.closest('.aa-wrap,.delay-sel,.mini')) return; state.focusedId = id; window.museMulti.focusAccount(id); };
     d.querySelector('.aa-check').onchange = (e) => { window.museMulti.toggleAlwaysAllow(id, e.target.checked); };
     d.querySelector('.delay-sel').onchange = (e) => { window.museMulti.setAlwaysAllowDelay(id, Number(e.target.value)); };
@@ -104,6 +108,34 @@ function renderSidebar() {
   });
 }
 
+function tileStatusText(vl) {
+  // Per-tile status, shown in the tile header (which the WebContentsView
+  // never covers) so the user can always see what the app thinks is
+  // happening with this tile — v1.0.4.
+  if (vl.status === 'loaded') return '✓ Loaded';
+  if (vl.status === 'failed') return '✗ Failed';
+  if (vl.status === 'verifying') return 'Checking page…';
+  return 'Loading…';
+}
+
+function tileBodyHtml(id) {
+  // The Muse page (WebContentsView) covers this area once its content
+  // has been VERIFIED. While it is loading or being checked the tile
+  // shows a spinner; if the load failed it shows a plain-words error
+  // with a Retry button — never a silent blank white tile (v1.0.4:
+  // 'loaded' now means verified-loaded, and a blank shell is failed
+  // at the 10s check instead of being shown).
+  const vl = loadStateFor(id);
+  if (vl.status === 'failed') {
+    return `<div class="tile-error"><div class="err-title">Couldn't load Muse</div>
+      <div class="err-msg">${vl.error || 'muse.ai did not load. Check your internet connection and try again.'}</div>
+      <button data-act="retry">↻ Retry</button></div>`;
+  }
+  if (vl.status === 'loaded') return `<div>Muse is running in this tile.</div>`;
+  if (vl.status === 'verifying') return `<div class="spinner"></div><div>Page loaded — checking it shows content…</div>`;
+  return `<div class="spinner"></div><div>Loading Muse…</div>`;
+}
+
 function renderGrid() {
   const vis = visibleIds();
   gridEl.className = colsFor(vis.length);
@@ -112,18 +144,25 @@ function renderGrid() {
     const need = state.needsAllow.includes(id);
     const aa = state.alwaysAllow.includes(id);
     const cd = countdowns.get(id);
+    const vl = loadStateFor(id);
     const tEl = document.createElement('div');
     tEl.className = 'tile' + (need ? ' needs-allow' : '');
     tEl.innerHTML = `<div class="tile-head"><span class="dot" style="background:${colorForId(id)}"></span><b>${nameFor(id)}</b>
+      <span class="tile-status ${vl.status}" title="${vl.status === 'failed' ? (vl.error || '').replace(/"/g, '&quot;') : vl.status === 'loaded' ? 'Content verified' : ''}">${tileStatusText(vl)}</span>
       <span>${cd !== undefined ? `Auto-allow in ${cd}s… ` : state.noButton && state.noButton[id] ? (state.noButton[id].message || 'No Allow button found — reply in the chat') : need ? 'Allow needed — approve it' : 'muse.ai — separate login'}</span>
       ${cd !== undefined ? '<button data-act="cancel">Cancel auto-allow</button>' : need ? '<button data-act="approve" class="approve">Approve</button>' : ''}
       <label class="aa-wrap tile-aa" title="Always Allow"><input type="checkbox" class="aa-check" ${aa ? 'checked' : ''} /><span class="aa-label">Always Allow</span></label>
       <button data-act="reload">↻</button><button data-act="max">${state.layout === 1 ? 'Back to grid' : 'Fullscreen'}</button></div>
-      <div class="tile-body">Muse is loading… (real muse.ai runs in this tile)</div>`;
+      <div class="tile-body">${tileBodyHtml(id)}</div>`;
     tEl.querySelector('[data-act="reload"]').onclick = () => window.museMulti.reloadAccount(id);
+    const retryBtn = tEl.querySelector('[data-act="retry"]');
+    if (retryBtn) retryBtn.onclick = () => window.museMulti.reloadAccount(id);
     tEl.querySelector('[data-act="max"]').onclick = () => {
+      // Fullscreen must work even when the tile is already visible:
+      // focusAccount alone only switches to layout 1 for a hidden
+      // account, so set the layout explicitly first.
       if (state.layout === 1) { window.museMulti.setLayout(4); }
-      else { state.focusedId = id; window.museMulti.focusAccount(id); }
+      else { state.focusedId = id; window.museMulti.setLayout(1); window.museMulti.focusAccount(id); }
     };
     const cancelBtn = tEl.querySelector('[data-act="cancel"]');
     if (cancelBtn) cancelBtn.onclick = () => window.museMulti.cancelAutoAllow(id);
@@ -152,7 +191,39 @@ function renderTop() {
   $('lockOverlay').classList.toggle('hidden', !state.locked);
 }
 
-function renderPanels() {
+// Slim Allow queue strip on the main screen (hidden when nobody waits).
+// Each waiting account gets its own Approve button.
+function renderQueueStrip() {
+  const strip = $('queueStrip');
+  strip.classList.toggle('hidden', state.queue.length === 0);
+  if (state.queue.length === 0) return;
+  $('allowQueue').innerHTML = state.queue.map(q => `<div>${nameFor(q.id)} — waiting since ${new Date(q.at).toLocaleTimeString()}${q.snoozedUntil ? ' · snoozed until ' + new Date(q.snoozedUntil).toLocaleTimeString() : ''}${state.noButton && state.noButton[q.id] ? ' — ' + (state.noButton[q.id].message || 'No Allow button found on this page; this looks like a question waiting for your typed answer.') : ''} <button class="q-approve" data-q="${q.id}">Approve</button></div>`).join('');
+  $('allowQueue').querySelectorAll('.q-approve').forEach(b => b.onclick = () => window.museMulti.manualApprove(Number(b.dataset.q)));
+}
+
+// Diagnostics (v1.0.4): per-account load state, so the next blank tile
+// can actually be diagnosed from a screenshot or a copied report instead
+// of guessed at. URL, load state, whether content was verified (with the
+// probe numbers), and the last load error, per account.
+function renderDiagnostics() {
+  const box = $('diagBox');
+  if (!box) return;
+  const rows = state.accounts.map(a => {
+    const vl = loadStateFor(a.id);
+    const probe = vl.probe || {};
+    const err = vl.lastError ? `${vl.lastError.code ?? ''} ${vl.lastError.description || ''}`.trim() : '—';
+    const verified = vl.contentVerified ? 'yes' : 'no';
+    const probeTxt = probe.textLen !== undefined ? ` (${probe.textLen} chars, ${probe.visible} visible, root ${probe.childCount} children)` : '';
+    return `<div class="diag-row"><b>${a.name}</b><span>${vl.url || '—'}</span><span>${vl.status}</span><span>${verified}${probeTxt}</span><span>${err}</span></div>`;
+  }).join('');
+  box.innerHTML = `<div class="diag-head"><span>Account</span><span>URL</span><span>Load state</span><span>Content verified</span><span>Last error</span></div>` + rows;
+}
+
+// Everything that used to fill the main screen now lives in the Settings
+// panel (gear icon). Same controls, same code — only hidden from the main
+// screen. Rendered on every state push so the panel is never stale.
+function renderSettings() {
+  renderDiagnostics();
   // Auto-allow log (auto + manual Approve attempts, with clear results
   // and the flow stage: direct Approve, Review → Approve, or Review
   // opened with no Approve button appearing)
@@ -165,11 +236,6 @@ function renderPanels() {
       return `<div>${nameFor(x.id)} — ${base}${stageTxt} · ${new Date(x.at).toLocaleTimeString()}${!x.manual && !x.clicked && x.stage !== 'review-opened' ? ' (button not found)' : ''}</div>`;
     }).join('')
     : 'No auto-allows yet.';
-  // Allow queue — each waiting account gets its own Approve button
-  $('allowQueue').innerHTML = state.queue.length
-    ? state.queue.map(q => `<div>${nameFor(q.id)} — waiting since ${new Date(q.at).toLocaleTimeString()}${q.snoozedUntil ? ' · snoozed until ' + new Date(q.snoozedUntil).toLocaleTimeString() : ''}${state.noButton && state.noButton[q.id] ? ' — ' + (state.noButton[q.id].message || 'No Allow button found on this page; this looks like a question waiting for your typed answer.') : ''} <button class="q-approve" data-q="${q.id}">Approve</button></div>`).join('')
-    : 'No account is waiting for Allow.';
-  $('allowQueue').querySelectorAll('.q-approve').forEach(b => b.onclick = () => window.museMulti.manualApprove(Number(b.dataset.q)));
   // Detection debug — what the page scan last saw, per account. When
   // auto-allow (or manual Approve) finds no button, this lists the visible
   // buttons that WERE on the page, so the real Allow label can be named.
@@ -209,12 +275,27 @@ function renderPanels() {
     `<div>${new Date(h.at).toLocaleTimeString()} — ${h.type}${h.id ? ' · ' + nameFor(h.id) : ''} ${h.text || ''}</div>`).join('') || 'No activity yet.';
 }
 
-function render() { applyI18n(); renderSidebar(); renderGrid(); renderTop(); renderPanels(); }
+function render() { applyI18n(); renderSidebar(); renderGrid(); renderTop(); renderQueueStrip(); renderSettings(); }
+
+function openSettings() {
+  settingsOpen = true; $('settingsModal').classList.remove('hidden'); renderSettings();
+  // Tell main to hide the views while the modal is open: a positioned
+  // WebContentsView sits on top of all renderer DOM and would cover the
+  // modal (v1.0.4, found by testing).
+  window.museMulti.settingsOpened();
+}
+function closeSettings() {
+  settingsOpen = false; $('settingsModal').classList.add('hidden');
+  window.museMulti.settingsClosed();
+}
 
 // ------------------------------------------------------------------ events
 document.querySelectorAll('#layouts button').forEach(b => b.onclick = () => window.museMulti.setLayout(Number(b.dataset.layout)));
 $('aaAllBtn').onclick = () => window.museMulti.toggleAlwaysAllowAll(aaState() !== 'on');
 $('searchBox').oninput = (e) => { searchTerm = e.target.value; renderSidebar(); };
+$('settingsBtn').onclick = () => openSettings();
+$('settingsClose').onclick = () => closeSettings();
+$('settingsModal').addEventListener('click', (e) => { if (e.target === $('settingsModal')) closeSettings(); });
 $('priorityMode').onchange = (e) => window.museMulti.setPriorityMode(e.target.value);
 document.querySelectorAll('[data-set]').forEach(b => b.onclick = () => { currentSetToSave = b.dataset.set; window.museMulti.loadSet(b.dataset.set); });
 $('saveSetBtn').onclick = () => window.museMulti.saveSet(currentSetToSave, [...state.priorityOrder]);
@@ -224,6 +305,23 @@ $('resetAllBtn').onclick = () => { if (window.confirm('Reset priority, layout an
 $('autoFront').onchange = (e) => window.museMulti.toggleAutoFront(e.target.checked);
 $('soundOn').onchange = (e) => window.museMulti.toggleSound(e.target.checked);
 $('sleepOn').onchange = (e) => window.museMulti.toggleSleep(e.target.checked);
+$('copyDiagBtn').onclick = async () => {
+  const lines = state.accounts.map(a => {
+    const vl = loadStateFor(a.id);
+    return `${a.name}: url=${vl.url || '—'} state=${vl.status} verified=${vl.contentVerified ? 'yes' : 'no'} probe=${vl.probe ? JSON.stringify(vl.probe) : '—'} lastError=${vl.lastError ? JSON.stringify(vl.lastError) : '—'} error=${vl.error || '—'}`;
+  });
+  const text = `Muse Multi v${state.version || ''} diagnostics — ${new Date().toISOString()}\n` + lines.join('\n');
+  let done = false;
+  try { await navigator.clipboard.writeText(text); done = true; } catch {}
+  if (!done) {
+    const ta = document.createElement('textarea');
+    ta.value = text; document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); done = true; } catch {}
+    ta.remove();
+  }
+  $('copyDiagBtn').textContent = done ? 'Copied ✓' : 'Copy failed — select the text above';
+  setTimeout(() => { $('copyDiagBtn').textContent = 'Copy diagnostics'; }, 2000);
+};
 $('simulateBtn').onclick = () => window.museMulti.simulateAllow(visibleIds()[0] || 1);
 $('addAccBtn').onclick = () => {
   const name = window.prompt('New account name:', `Muse ${state.accounts.length + 1}`);
@@ -264,7 +362,6 @@ $('nextBtn').onclick = () => {
 };
 document.querySelectorAll('.lang-switch button').forEach(b => b.onclick = () => window.museMulti.setLanguage(b.dataset.lang));
 $('themeBtn').onclick = () => window.museMulti.setTheme(state.theme === 'dark' ? 'light' : 'dark');
-$('panelToggle').onclick = () => { panelsVisible = !panelsVisible; $('panels').style.display = panelsVisible ? '' : 'none'; };
 $('pinSaveBtn').onclick = () => { window.museMulti.setPin($('pinSet').value); $('pinSet').value = ''; alert('PIN saved. Use "Lock now" to test it.'); };
 $('lockBtn').onclick = () => window.museMulti.lockNow();
 $('unlockBtn').onclick = () => window.museMulti.unlock($('pinInput').value);
@@ -273,6 +370,7 @@ $('popoutBtn').onclick = () => window.museMulti.popoutAccount(state.focusedId);
 $('checkUpdateBtn').onclick = () => { $('updateStatus').textContent = 'Checking…'; window.museMulti.checkForUpdates(); };
 $('updateBtn').onclick = () => { window.museMulti.downloadUpdate(); $('updateBtn').textContent = 'Downloading update…'; };
 document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && settingsOpen) { closeSettings(); return; }
   if (e.key === 'Escape' && state.layout === 1) window.museMulti.setLayout(4);
   if (e.ctrlKey && e.key >= '1' && e.key <= '9') {
     const id = Number(e.key);
@@ -338,7 +436,7 @@ window.museMulti.onAutoAllowFailed((d) => {
   state.allowDebug[d.id] = { at: new Date().toISOString(), buttons: d.buttons || [], detected: (state.allowDebug[d.id] || {}).detected || null, detectedKind: (state.allowDebug[d.id] || {}).detectedKind || null, source: 'auto', stage: d.stage || null };
   state.noButton = state.noButton || {};
   state.noButton[d.id] = { at: new Date().toISOString(), buttons: d.buttons || [], message: d.message || null };
-  alertText.textContent = `${nameFor(d.id)}: ${d.message || 'no Allow button found on this page — this looks like a question waiting for your typed answer.'} See Detection debug below for the buttons that were on the page.`;
+  alertText.textContent = `${nameFor(d.id)}: ${d.message || 'no Allow button found on this page — this looks like a question waiting for your typed answer.'} See Detection debug in Settings for the buttons that were on the page.`;
   banner.classList.remove('hidden');
   render();
 });

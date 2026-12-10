@@ -33,6 +33,8 @@ contextBridge.exposeInMainWorld('museMulti', {
   copyComment: (fromId, toId, text) => ipcRenderer.send('copy-comment', { fromId, toId, text }),
   scheduleComment: (accountId, at, text) => ipcRenderer.send('schedule-comment', { accountId, at, text }),
   setLanguage: (lang) => ipcRenderer.send('set-language', lang),
+  settingsOpened: () => ipcRenderer.send('settings-opened'),
+  settingsClosed: () => ipcRenderer.send('settings-closed'),
   setTheme: (t) => ipcRenderer.send('set-theme', t),
   setPin: (pin) => ipcRenderer.send('set-pin', pin),
   unlock: (pin) => ipcRenderer.send('unlock', pin),
