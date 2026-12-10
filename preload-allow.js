@@ -47,6 +47,7 @@
 const { ipcRenderer } = require('electron');
 
 let lastSent = 0;
+let lastResolvedSent = 0; // throttle for 'allow-resolved' (round 5): once per 30s per view
 
 const APPROVE_SELECTOR = 'button, [role="button"], input[type="button"], input[type="submit"]';
 // Review is a text link, so <a> is a candidate for review only.
@@ -123,6 +124,28 @@ function scan() {
   if (label) {
     lastSent = now;
     ipcRenderer.send('allow-detected', { kind, text: label });
+    return;
+  }
+  // ROUND 5 — defensive cleanup: after an approval is granted, the
+  // detail page shows "Allowed · just now" but no clickable control
+  // remains. If the user approved inside the Muse page (not via the app's
+  // Approve button), the app never learns about it and the Allow flag
+  // would stick forever. Tell main.js the request looks resolved; main
+  // clears the flag only when one is actually set and no countdown is
+  // pending, and only while no Review/Approve control is visible
+  // (checked above — controls are always preferred over this). The
+  // "Allowed ·" pattern matches Muse's approval-history format, not
+  // stray chat text. Throttled to once per 30s per view.
+  if (now - lastResolvedSent >= 30000) {
+    let resolved = false;
+    try {
+      const txt = document.body ? (document.body.innerText || '') : '';
+      resolved = /allowed\s*·/i.test(txt);
+    } catch {}
+    if (resolved) {
+      lastResolvedSent = now;
+      ipcRenderer.send('allow-resolved', {});
+    }
   }
 }
 

@@ -1,4 +1,4 @@
-// Muse Multi v1.0.1 renderer — English-first, EN / বাংলা / Mixed switcher.
+// Muse Multi v1.0.2 renderer — English-first, EN / বাংলা / Mixed switcher.
 // All state comes from main.js via the 'state' event; this file only renders.
 'use strict';
 const I18N = {

@@ -1,4 +1,4 @@
-// Muse Multi v1.0.1 — Windows Electron app (final).
+// Muse Multi v1.0.2 — Windows Electron app (final).
 // One isolated WebContentsView per Muse account, each with its own session
 // partition persist:muse-<id>. Logins live in the partition (Electron
 // userData), NOT in the app folder, so updating the app never logs anyone out.
@@ -93,6 +93,18 @@ let noButton = {}; // id -> { at, buttons, message: string|null } — a countdow
 // Approve button appeared within 5s ('review-opened'). Shown honestly in
 // the UI instead of leaving "needs Allow" hanging with nothing to click.
 let pendingCountdowns = new Map(); // id -> { timer, endsAt, delay }
+let lastApprovedAt = {}; // id -> timestamp of the last SUCCESSFUL approve
+// (auto or manual). ROUND 5: the approval detail page keeps a Review link
+// visible after the approval is granted, so the preload keeps re-detecting
+// the SAME already-approved request and the flag comes straight back.
+// Detections within 30s of a successful approve are ignored — a genuinely
+// new request is re-detected by the next scan after the window expires.
+let suppressedLogAt = {}; // id -> timestamp of the last "ignored re-detection" log (avoid history spam)
+let autoFocusedForAllow = {}; // id -> { layout } — the layout the app itself
+// replaced when it auto-brought this tile to the front for an Allow
+// (handleAllow + autoFront). Only an app-triggered focus is recorded, so
+// returning to the grid after an approve never yanks the user out of a
+// tile they opened themselves.
 let companionToken = crypto.randomBytes(12).toString('hex');
 let companionServer = null;
 let autoUpdater = null;
@@ -450,6 +462,34 @@ async function listVisibleButtons(id) {
   } catch { return []; }
 }
 
+// ROUND 5 (2026-12-10) — post-approve return. After an approval succeeds,
+// Muse leaves the view on the approval detail page ("Allowed · just now"),
+// so the tile looks stuck there instead of returning to the chat (user
+// photo 2026-12-10 07:16). Wait ~1s, then go back in that view's history:
+// the Review click pushed a history entry, so Back returns to the chat.
+// If there is no history to go back to, the page is left exactly as-is —
+// NEVER reload (a reload could lose state). If the app itself brought this
+// tile to the front for this Allow (autoFront), restore the grid layout it
+// replaced; a tile the user opened themselves is never yanked away.
+// Fire-and-forget: callers do not await this.
+async function returnToChatAfterApprove(id, via) {
+  const acc = ACCOUNTS.find(a => a.id === id);
+  await sleep(1000);
+  const view = views.get(id);
+  if (!view) return;
+  let wentBack = false;
+  try { if (view.webContents.canGoBack()) { view.webContents.goBack(); wentBack = true; } } catch {}
+  let returnedToGrid = false;
+  const autoFocus = autoFocusedForAllow[id];
+  if (autoFocus) {
+    delete autoFocusedForAllow[id];
+    layout = autoFocus.layout || 4;
+    returnedToGrid = true;
+  }
+  logEvent('approve-returned', id, `${acc ? acc.name : 'Muse ' + id} approved (${via}) — ${wentBack ? 'went back to the chat' : 'no history to go back to, page left as-is'}${returnedToGrid ? '; returned to grid view' : ''}`);
+  layoutViews();
+}
+
 // Manual Approve: the user pressed the app's own Approve button (tile
 // header, Allow queue, banner, or a companion). Runs the SAME two-stage
 // flow as auto-allow (Approve directly, else Review then Approve) and
@@ -466,12 +506,14 @@ async function manualApprove(id) {
     if (acc) acc.needsAllow = false;
     delete noButton[id];
     queue = queue.filter(q => q.id !== id);
+    lastApprovedAt[id] = Date.now(); // suppress re-detection of this same request (round 5)
     cancelCountdown(id, true);
     touchActivity(id, 'allow');
     logEvent('manual-approved', id, `${acc ? acc.name : 'Muse ' + id} approved manually${res.stage === 'review-then-approve' ? ' (Review clicked, then Approve clicked)' : ' (button clicked)'}`);
     saveState();
     if (win) win.webContents.send('manual-approve-result', { clicked: true, id, label: res.label, stage: res.stage });
     layoutViews();
+    returnToChatAfterApprove(id, 'manual');
   } else {
     if (acc) {
       acc.needsAllow = true;
@@ -540,43 +582,61 @@ async function finishAutoAllow(id, delaySec) {
   autoAllowLog.push({ at: new Date().toISOString(), clicked, delay: delaySec, id, label: res.label || null, stage: res.stage });
   if (autoAllowLog.length > 50) autoAllowLog = autoAllowLog.slice(-50);
   const acc = ACCOUNTS.find(a => a.id === id);
-  if (acc) acc.needsAllow = false;
-  if (clicked) delete noButton[id];
-  touchActivity(id, 'allow');
-  logEvent('auto-allowed', id, `${acc ? acc.name : 'Muse ' + id} auto-allowed after ${delaySec}s${clicked ? (res.stage === 'review-then-approve' ? ' (Review clicked, then Approve clicked)' : '') : res.stage === 'review-opened' ? ' (Review clicked, no Approve button appeared — manual needed)' : ' (button not found — manual needed)'}`);
-  queue = queue.filter(q => q.id !== id);
-  saveState();
-  if (win) win.webContents.send('auto-allowed', { at: autoAllowLog[autoAllowLog.length - 1].at, clicked, delay: delaySec, id, label: res.label, stage: res.stage });
-  layoutViews();
-  if (!clicked) { // Muse changed its UI — fall back to manual Allow flow
-    if (acc) acc.needsAllow = true;
-    queue.push({ at: new Date().toISOString(), id, snoozedUntil: null });
-    // Diagnostic: record what buttons the page actually shows, so the
-    // real Allow label can be identified (see Detection debug panel).
-    const buttons = await listVisibleButtons(id);
-    allowDebug[id] = { at: new Date().toISOString(), buttons, detected: allowDebug[id]?.detected || null, detectedKind: allowDebug[id]?.detectedKind || null, source: 'auto', stage: res.stage };
-    // Honest verdict: 'review-opened' means Review was clicked but the
-    // approval detail showed no Approve button within 5s — the detail is
-    // open, approve it in the chat. Otherwise there is no Allow/Review
-    // button on this page — most likely Muse asked a question in plain
-    // text and waits for a typed answer. Say so in the UI instead of
-    // leaving "needs Allow" hanging.
-    const message = res.stage === 'review-opened'
-      ? 'Review opened — no Approve button appeared yet; approve it in the chat'
-      : null;
-    noButton[id] = { at: new Date().toISOString(), buttons, message };
-    logEvent('auto-allow-no-button', id, `${acc ? acc.name : 'Muse ' + id} — auto-allow found no button${res.stage === 'review-opened' ? ' (Review was clicked, no Approve appeared within 5s)' : ''}. Visible buttons: ${buttons.length ? buttons.join(' | ') : '(none found)'}`);
-    // Make the failure visible in the app, not just in the log: show the
-    // banner with the Approve button so the user can approve manually.
-    if (win) win.webContents.send('auto-allow-failed', { buttons, id, message, stage: res.stage });
-    notify(res.stage === 'review-opened' ? 'Review opened, no Approve yet' : 'No Allow button found', message || `${acc ? acc.name : 'Muse ' + id}: no Allow button on this page — this looks like a question waiting for your typed answer.`);
+  if (clicked) {
+    if (acc) acc.needsAllow = false;
+    delete noButton[id];
+    queue = queue.filter(q => q.id !== id);
+    lastApprovedAt[id] = Date.now(); // suppress re-detection of this same request (round 5)
+    touchActivity(id, 'allow');
+    logEvent('auto-allowed', id, `${acc ? acc.name : 'Muse ' + id} auto-allowed after ${delaySec}s${res.stage === 'review-then-approve' ? ' (Review clicked, then Approve clicked)' : ''}`);
+    saveState();
+    if (win) win.webContents.send('auto-allowed', { at: autoAllowLog[autoAllowLog.length - 1].at, clicked, delay: delaySec, id, label: res.label, stage: res.stage });
     layoutViews();
+    returnToChatAfterApprove(id, 'auto');
+    return;
   }
+  // Muse changed its UI — fall back to manual Allow flow
+  if (acc) acc.needsAllow = true;
+  if (!queue.some(q => q.id === id)) queue.push({ at: new Date().toISOString(), id, snoozedUntil: null });
+  // Diagnostic: record what buttons the page actually shows, so the
+  // real Allow label can be identified (see Detection debug panel).
+  const buttons = await listVisibleButtons(id);
+  allowDebug[id] = { at: new Date().toISOString(), buttons, detected: allowDebug[id]?.detected || null, detectedKind: allowDebug[id]?.detectedKind || null, source: 'auto', stage: res.stage };
+  // Honest verdict: 'review-opened' means Review was clicked but the
+  // approval detail showed no Approve button within 5s — the detail is
+  // open, approve it in the chat. Otherwise there is no Allow/Review
+  // button on this page — most likely Muse asked a question in plain
+  // text and waits for a typed answer. Say so in the UI instead of
+  // leaving "needs Allow" hanging.
+  const message = res.stage === 'review-opened'
+    ? 'Review opened — no Approve button appeared yet; approve it in the chat'
+    : null;
+  noButton[id] = { at: new Date().toISOString(), buttons, message };
+  logEvent('auto-allow-no-button', id, `${acc ? acc.name : 'Muse ' + id} — auto-allow found no button${res.stage === 'review-opened' ? ' (Review was clicked, no Approve appeared within 5s)' : ''}. Visible buttons: ${buttons.length ? buttons.join(' | ') : '(none found)'}`);
+  // Make the failure visible in the app, not just in the log: show the
+  // banner with the Approve button so the user can approve manually.
+  if (win) win.webContents.send('auto-allow-failed', { buttons, id, message, stage: res.stage });
+  notify(res.stage === 'review-opened' ? 'Review opened, no Approve yet' : 'No Allow button found', message || `${acc ? acc.name : 'Muse ' + id}: no Allow button on this page — this looks like a question waiting for your typed answer.`);
+  saveState();
+  layoutViews();
 }
 
 async function handleAllow(id, simulated) {
   const acc = ACCOUNTS.find(a => a.id === id);
   if (!acc) return;
+  // ROUND 5: the approval detail page keeps a Review link visible after
+  // the approval is granted, so the preload keeps re-detecting the SAME
+  // already-approved request. Ignore detections for 30s after a
+  // successful approve (simulated requests still go through, so the
+  // Simulate Allow test keeps working). A genuinely new request is
+  // re-detected by the next scan after the window expires.
+  if (!simulated && lastApprovedAt[id] && Date.now() - lastApprovedAt[id] < 30000) {
+    if (!suppressedLogAt[id] || Date.now() - suppressedLogAt[id] > 30000) {
+      suppressedLogAt[id] = Date.now();
+      logEvent('allow-ignored', id, `${acc.name}: detection ignored — approved ${Math.round((Date.now() - lastApprovedAt[id]) / 1000)}s ago, same request re-detected on the approval detail page`);
+    }
+    return;
+  }
   if (acc.needsAllow && !simulated && !pendingCountdowns.has(id)) return; // already flagged
   delete noButton[id]; // fresh request — forget the previous no-button verdict
   touchActivity(id, 'allow');
@@ -590,7 +650,14 @@ async function handleAllow(id, simulated) {
   if (!queue.some(q => q.id === id)) queue.push({ at: new Date().toISOString(), id, snoozedUntil: null });
   applyAutoPriority();
   saveState();
-  if (autoFront) { focusedId = id; layout = 1; }
+  if (autoFront) {
+    // Record that the APP brought this tile forward for this Allow, and
+    // which layout it replaced — after a successful approve the tile
+    // goes back to that grid layout (round 5). A tile the user focused
+    // themselves is never recorded here.
+    if (!(layout === 1 && focusedId === id)) autoFocusedForAllow[id] = { layout };
+    focusedId = id; layout = 1;
+  }
   layoutViews();
   if (win) win.webContents.send('allow-needed', { id, simulated });
   notify(`${acc.name} needs Allow`, `${acc.name} is asking for Allow.`);
@@ -855,6 +922,34 @@ ipcMain.on('allow-detected', (e, d) => {
         logEvent('allow-detected', id, `Detected ${kind === 'review' ? 'Review' : 'Allow'} button: "${text}"`);
       }
       handleAllow(id, false);
+      break;
+    }
+  }
+});
+
+// ROUND 5 — defensive cleanup for approvals granted inside the Muse page
+// itself (the user clicked Review + Approve in the tile, not the app's
+// Approve button): no app code runs then, so nothing clears the flag and
+// the status bar keeps saying "1 need Allow" forever. The preload sends
+// this when the page shows an "Allowed" marker ("Allowed · just now") and
+// NO Review/Approve control remains. Only act while a flag is actually
+// set and no countdown is pending — otherwise this is just the approval
+// history of an old, already-handled request. Clearing also returns the
+// view to the chat (same goBack as the app-driven approve paths).
+ipcMain.on('allow-resolved', (e) => {
+  for (const [id, view] of views) {
+    if (view.webContents === e.sender) {
+      const acc = ACCOUNTS.find(a => a.id === id);
+      if (acc && acc.needsAllow && !pendingCountdowns.has(id)) {
+        acc.needsAllow = false;
+        delete noButton[id];
+        queue = queue.filter(q => q.id !== id);
+        lastApprovedAt[id] = Date.now(); // don't re-flag this same request while the detail page lingers
+        saveState();
+        logEvent('allow-resolved', id, `${acc.name}: approval detail shows "Allowed" and no Review/Approve button remains — clearing the stale Allow flag`);
+        layoutViews();
+        returnToChatAfterApprove(id, 'resolved');
+      }
       break;
     }
   }

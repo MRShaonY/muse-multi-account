@@ -1,6 +1,6 @@
-# Muse Multi — Handover for any Muse agent (v1.0.1, Windows final)
+# Muse Multi — Handover for any Muse agent (v1.0.2, Windows final)
 
-Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.1. 10+ Muse accounts in one window, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
+Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.2. 10+ Muse accounts in one window, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
 
 ## Single source of truth
 - GitHub private repo (user chose GitHub, 2026-12-09). Proposed name: **`muse-multi-account`**. Repo does NOT exist yet — see README "GitHub setup" for the exact steps. This folder is the repo root.
@@ -38,7 +38,7 @@ Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.1. 10+ Muse accou
 1. Node.js 20 LTS installed.
 2. `npm install`
 3. `npm start` — first run, log in once per tile. Logins persist in the partition.
-4. Build installer: `npm run build:win` → `dist/Muse-Multi-Setup-1.0.1.exe` (NSIS, x64, unsigned — SmartScreen on first run is normal: More info → Run anyway).
+4. Build installer: `npm run build:win` → `dist/Muse-Multi-Setup-1.0.2.exe` (NSIS, x64, unsigned — SmartScreen on first run is normal: More info → Run anyway).
 
 ## v1.0 build note (2026-12-09, Linux build VM)
 - The v1.0.0 release was built on a Linux VM: `dist/Muse-Multi-Setup-1.0.0.zip` (105 MB, portable — unzip and run `Muse Multi.exe`). It was verified: zip contains `Muse Multi.exe` + `resources/app.asar` with all app files; the app launches under Xvfb and the companion server answers on port 4780 with token auth.
@@ -75,6 +75,13 @@ Decisive evidence: user photos (2026-12-10 06:41) of the app running on his Wind
 - NOT proven on a real Muse Allow prompt: this VM cannot load muse.ai, so the fix is verified by syntax checks + asar content checks + smoke-test launch only. The user must confirm on his Windows PC — the test is: the next "A task needs review" should be flagged, auto-clicked after the delay (Review, then Approve), and the log should read "Review → Approve".
 5. Mac (only when user asks): `npm run build:mac` — needs a Mac or CI; same Firebase backend, same profile.
 
+## Post-approve return + stale-flag fix (2026-12-10, round 5)
+User photo 2026-12-10 07:16 (v1.0.1 confirmed running): the approval WORKED ("Allowed · just now" on the detail page), but the tile stayed stuck on the approval detail screen instead of returning to the chat, and the status bar still said "1 need Allow" with the sidebar Muse 1 row still showing "Allow!" — a stale flag.
+- Root cause, two parts. (1) Nothing navigated back: after a successful approve, no code ever left the approval detail page. (2) The flag came back by itself: the approval detail page keeps a Review link visible after the approval, so the preload kept re-detecting the SAME already-approved request every ~5s — each detection re-flagged the account (and, when Always Allow was ON, re-ran a countdown that failed with 'review-opened' and re-flagged it again). And when the user approves inside the Muse page himself (not via the app's Approve button), no app code runs at all — nothing ever cleared the flag.
+- Fix in main.js: `returnToChatAfterApprove(id, via)` — called after every successful approve (auto `finishAutoAllow`, manual `manualApprove`, and the resolved cleanup below). Waits ~1s, then `goBack()` if `canGoBack()` (the Review click pushed a history entry, so Back returns to the chat); if there is no history, the page is left exactly as-is — never reload. If the app itself brought the tile to the front for this Allow (`autoFocusedForAllow`, recorded in `handleAllow` only when the app changes the layout), the saved grid layout is restored; a tile the user opened themselves is never yanked away. Logged in History as 'approve-returned'.
+- Stale-flag fix: `lastApprovedAt[id]` is stamped on every successful approve, and `handleAllow` ignores detections within 30s of it (simulated requests still go through, so Simulate Allow keeps working; a genuinely new request is re-detected by the next scan after the window, and the ignore is logged once per window as 'allow-ignored'). Defensive cleanup: the preload `scan()` now also watches for the "Allowed ·" marker (Muse's approval-history format) when NO Review/Approve control remains, and sends 'allow-resolved'; main.js clears the flag, queue entry and noButton verdict only while a flag is actually set and no countdown is pending, stamps `lastApprovedAt`, and returns to the chat the same way. Also fixed while here: the `finishAutoAllow` failure path pushed duplicate queue entries (now deduped), and `touchActivity(id, 'allow')` no longer runs when nothing was clicked.
+- NOT proven on a real Muse Allow prompt: this VM cannot load muse.ai. The user must confirm on his Windows PC — the test is: after the next approval, the tile should go back to the chat within ~1s, the status bar should say "No Allow waiting", and the log should read "Review → Approve".
+
 ## Update flow (v1.0)
 1. User tells the change in Bangla in chat.
 2. Agent pulls latest from GitHub, edits only what was asked, runs `node --check` on changed JS.
@@ -95,7 +102,11 @@ Decisive evidence: user photos (2026-12-10 06:41) of the app running on his Wind
 
 ## Status 2026-12-10 07:10 (Asia/Dhaka) — v1.0.1 live test
 - v1.0.1 delivered 06:56 (Review two-stage fix + version bump, commit 69a77a6d). The user is testing it now with a real approval card raised by this push: if the app works, it auto-clicks Review, then Approve, and this push lands without the user touching anything. The user must be running v1.0.1 (not 1.0.0) — the old build does not know the word "review".
-- Next version after this one is 1.0.2 (user rule: bump the version on every new build).
+- v1.0.1 CONFIRMED RUNNING (user photo 2026-12-10 07:16, title bar "Muse Multi — v1.0.1"): the approval WORKED ("Allowed · just now"), but the tile stayed stuck on the approval detail screen instead of returning to the chat, and the status bar still said "1 need Allow" with the sidebar still showing "Allow!" — a stale flag. Whether the approval was auto-clicked or manual is STILL unconfirmed (the push took ~303s, which points to manual, but not proven). Round 5 fixes both: post-approve goBack + grid return, and the stale flag (30s re-detection suppression + "Allowed" resolved cleanup) — see the section above. Next version after this one is 1.0.3.
+
+## Version 1.0.2 (2026-12-10) — post-approve return + stale-flag fix, no other feature changes
+- 1.0.2 = the round-5 fix (return to chat after approve via goBack, return to grid when the app auto-focused the tile, 30s suppression of re-detection of the same approved request, "Allowed" resolved cleanup for manual in-page approvals, queue dedupe) with the version bumped in package.json / package-lock.json and the displayed version (window title + sidebar brand) changed to v1.0.2. Zip is `Muse-Multi-Setup-1.0.2.zip`.
+- No code changes besides the round-5 fix and the version strings.
 
 ## Never do
 - Never store passwords, cookies, or tokens in the repo. `.gitignore` blocks `node_modules/`, `dist/`, and state files.
