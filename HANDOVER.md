@@ -100,6 +100,10 @@ User photo 2026-12-10 07:16 (v1.0.1 confirmed running): the approval WORKED ("Al
 - 1.0.1 = the round-4 fix (Review two-stage auto-allow, commit 883cbfa8) with the version bumped in package.json / package-lock.json and the displayed version (window title + sidebar brand) changed to v1.0.1. Zip is `Muse-Multi-Setup-1.0.1.zip`.
 - No code changes besides the version strings.
 
+## Status 2026-12-10 07:33 (Asia/Dhaka) — v1.0.2 live test
+- v1.0.2 installed on the user's PC. Live test now: this push raises a real approval card. If the app works, it auto-clicks Review, then Approve, and the tile returns to the chat within ~1s with "No Allow waiting" — all without the user touching anything.
+- Next version after this one is 1.0.3 (user rule: bump the version on every new build).
+
 ## Status 2026-12-10 07:10 (Asia/Dhaka) — v1.0.1 live test
 - v1.0.1 delivered 06:56 (Review two-stage fix + version bump, commit 69a77a6d). The user is testing it now with a real approval card raised by this push: if the app works, it auto-clicks Review, then Approve, and this push lands without the user touching anything. The user must be running v1.0.1 (not 1.0.0) — the old build does not know the word "review".
 - v1.0.1 CONFIRMED RUNNING (user photo 2026-12-10 07:16, title bar "Muse Multi — v1.0.1"): the approval WORKED ("Allowed · just now"), but the tile stayed stuck on the approval detail screen instead of returning to the chat, and the status bar still said "1 need Allow" with the sidebar still showing "Allow!" — a stale flag. Whether the approval was auto-clicked or manual is STILL unconfirmed (the push took ~303s, which points to manual, but not proven). Round 5 fixes both: post-approve goBack + grid return, and the stale flag (30s re-detection suppression + "Allowed" resolved cleanup) — see the section above. Next version after this one is 1.0.3.
