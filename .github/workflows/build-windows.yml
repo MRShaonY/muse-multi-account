@@ -33,7 +33,7 @@ jobs:
         run: npm ci
 
       - name: Build Windows installer (NSIS)
-        run: npm run build:win
+        run: npm run build:win -- --publish never
 
       - name: Upload installer
         uses: actions/upload-artifact@v4
