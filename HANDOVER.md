@@ -93,6 +93,10 @@ Decisive evidence: user photos (2026-12-10 06:41) of the app running on his Wind
 - 1.0.1 = the round-4 fix (Review two-stage auto-allow, commit 883cbfa8) with the version bumped in package.json / package-lock.json and the displayed version (window title + sidebar brand) changed to v1.0.1. Zip is `Muse-Multi-Setup-1.0.1.zip`.
 - No code changes besides the version strings.
 
+## Status 2026-12-10 07:10 (Asia/Dhaka) — v1.0.1 live test
+- v1.0.1 delivered 06:56 (Review two-stage fix + version bump, commit 69a77a6d). The user is testing it now with a real approval card raised by this push: if the app works, it auto-clicks Review, then Approve, and this push lands without the user touching anything. The user must be running v1.0.1 (not 1.0.0) — the old build does not know the word "review".
+- Next version after this one is 1.0.2 (user rule: bump the version on every new build).
+
 ## Never do
 - Never store passwords, cookies, or tokens in the repo. `.gitignore` blocks `node_modules/`, `dist/`, and state files.
 - Never auto-enable Always Allow for all accounts (default OFF everywhere; the user turns it on per account or with the Always Allow All button).
