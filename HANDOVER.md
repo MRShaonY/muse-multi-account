@@ -221,3 +221,9 @@ User report (2026-12-13 23:12–23:15, Lenovo, 893 MB free RAM): v1.0.5 login wo
 - Never auto-enable Always Allow for all accounts (default OFF everywhere; the user turns it on per account or with the Always Allow All button).
 - Never change `persist:muse-<id>` for an existing account — that would log that account out.
 - Never invent Firebase credentials or a GitHub repo — if they don't exist, leave the placeholders and say so in the report.
+
+## Status 2026-12-14 00:20 Asia/Dhaka
+- Repo made PUBLIC by user (approved 2026-12-13 23:52; done via his Hermes agent). Release v1.0.6 published with asset Muse-Multi-Setup-1.0.6.zip (113,756,012 bytes, SHA-256 verified by Hermes; placeholder config, no secrets). Update pipeline live: app checks releases, Update button top-right, installs only on user click.
+- v1.0.2 confirmed instant-loading on user's PC 2026-12-13 23:50 (4 and 6 tiles, login + chat history intact) — root cause of v1.0.5 stuck tiles was the v1.0.3/v1.0.4 verified-content gating, removed in v1.0.6.
+- Core-first rule (user 2026-12-13 23:51): multiple Muse accounts + auto allow first; extras only what he asks, one by one, drop any that break core. v1.0.6 scope = exactly four: instant multi-account loading, auto allow, password/login + Firebase, top-right Update button.
+- This commit doubles as a live auto-approval test: approval card raised by this push should be auto-approved by the app (Review → Approve) with no user clicks.
