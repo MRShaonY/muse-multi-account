@@ -1,28 +1,21 @@
-// Muse Multi — Cloud profile sync STUB (v0.3).
+// Muse Multi — profile shape for cloud sync (v1.0.5).
 //
-// What this is: the shape of the sync layer. No Firebase project exists yet,
-// no real keys are in this repo, and no network call is made here. When the
-// user creates a Firebase project (see README "Profile sync"), wire
-// `uploadProfile()` / `downloadProfile()` to the Firebase JS SDK
-// (Auth + Firestore) using firebase-config.json — copied from
-// firebase-config.example.json and NEVER committed.
+// This module defines WHAT syncs; firebase.js is the transport (Firebase
+// Auth + Firestore REST). The profile is keyed by the login: Firestore
+// document users/{uid}, so the same login on another PC downloads the same
+// profile. Without a valid firebase-config.json nothing here touches the
+// network and the app runs purely locally.
 //
-// What syncs (the profile): accounts list (id, name, color, partition),
-// priority order, pinned sets, layout, Always Allow flags, templates.
-// What NEVER syncs: Muse passwords, Muse cookies, Muse login sessions.
-// Each Muse account still needs a one-time login per new PC — Muse controls
-// its own auth, and this app cannot transfer a Muse session between PCs.
-// The same backend (Firebase Auth + Firestore) serves Windows and Mac:
-// the profile is just JSON keyed by the app user ID, so both platforms
-// download the same profile.
-//
-// Usage from main.js (once Firebase is wired):
-//   const { buildProfile, applyProfile, uploadProfile, downloadProfile } =
-//     require('./sync');
-//   const profile = buildProfile({ accounts, priorityOrder, layout, alwaysAllow });
-//   await uploadProfile(firebaseApp, userId, profile);
-//   const remote = await downloadProfile(firebaseApp, userId);
-//   applyProfile(remote, { setAccounts, setPriorityOrder, setLayout, setAlwaysAllow });
+// What syncs (the profile): accounts list (id, name, color, group,
+// partition), priority order, pinned sets, layout, Always Allow flags and
+// delays, templates, and settings (auto-front, sound, sleep, language,
+// theme, priority mode).
+// What NEVER syncs: Muse passwords, Muse cookies, Muse login sessions,
+// the app login password. Each Muse account still needs a one-time login
+// per new PC — Muse controls its own auth, and this app cannot transfer a
+// Muse session between PCs. The same backend serves Windows and Mac: the
+// profile is just JSON keyed by the login, so both platforms download the
+// same profile.
 'use strict';
 
 const SYNC_VERSION = 1;
@@ -32,7 +25,8 @@ const SYNC_VERSION = 1;
 const ALLOWED_PROFILE_KEYS = [
   'version', 'updatedAt', 'userId',
   'accounts', 'priorityOrder', 'pinnedSets', 'layout',
-  'alwaysAllow', 'templates', 'autoFront', 'soundOn',
+  'alwaysAllow', 'delays', 'templates', 'autoFront', 'soundOn',
+  'sleepInactive', 'language', 'theme', 'priorityMode',
 ];
 
 function buildProfile(state) {
@@ -41,15 +35,20 @@ function buildProfile(state) {
     updatedAt: new Date().toISOString(),
     userId: state.userId || null,
     accounts: (state.accounts || []).map(a => ({
-      color: a.color, id: a.id, name: a.name, partition: a.partition,
+      color: a.color, group: a.group || 'Main', id: a.id, name: a.name, partition: a.partition,
     })),
     priorityOrder: [...(state.priorityOrder || [])],
     pinnedSets: state.pinnedSets || {},
     layout: state.layout || 4,
     alwaysAllow: [...(state.alwaysAllow || [])],
+    delays: state.delays || {},
     templates: state.templates || [],
     autoFront: state.autoFront !== false,
     soundOn: state.soundOn !== false,
+    sleepInactive: !!state.sleepInactive,
+    language: state.language || 'en',
+    theme: state.theme || 'dark',
+    priorityMode: state.priorityMode || 'hybrid',
   };
 }
 
@@ -69,12 +68,14 @@ function sanitizeProfile(profile) {
     .filter(a => a && Number.isInteger(a.id) && a.id > 0)
     .map(a => ({
       color: a.color || '#7c5cff',
+      group: a.group || 'Main',
       id: a.id,
       name: a.name || `Muse ${a.id}`,
       partition: a.partition || `persist:muse-${a.id}`,
     }));
   if (!Array.isArray(clean.priorityOrder)) clean.priorityOrder = clean.accounts.map(a => a.id);
   if (!Array.isArray(clean.alwaysAllow)) clean.alwaysAllow = [];
+  if (!clean.delays || typeof clean.delays !== 'object' || Array.isArray(clean.delays)) clean.delays = {};
   return clean;
 }
 
@@ -86,39 +87,16 @@ function applyProfile(profile, setters) {
   if (setters.setPriorityOrder) setters.setPriorityOrder(clean.priorityOrder);
   if (setters.setLayout) setters.setLayout(clean.layout);
   if (setters.setAlwaysAllow) setters.setAlwaysAllow(new Set(clean.alwaysAllow));
+  if (setters.setDelays) setters.setDelays(clean.delays);
   if (setters.setPinnedSets) setters.setPinnedSets(clean.pinnedSets || {});
   if (setters.setTemplates) setters.setTemplates(clean.templates || []);
+  if (setters.setAutoFront) setters.setAutoFront(clean.autoFront !== false);
+  if (setters.setSoundOn) setters.setSoundOn(clean.soundOn !== false);
+  if (setters.setSleepInactive) setters.setSleepInactive(!!clean.sleepInactive);
+  if (setters.setLanguage && clean.language) setters.setLanguage(clean.language);
+  if (setters.setTheme && clean.theme) setters.setTheme(clean.theme);
+  if (setters.setPriorityMode && clean.priorityMode) setters.setPriorityMode(clean.priorityMode);
   return clean;
-}
-
-// --- Firebase wiring points (stubbed: no SDK imported yet) -----------------
-// Replace the bodies below with real Firebase calls once the user has a
-// project and firebase-config.json. Keep the signatures the same so main.js
-// does not change. Both functions must reject with a clear error when the
-// config is missing, so the app never silently pretends it synced.
-
-function requireConfig(firebaseApp) {
-  if (!firebaseApp || !firebaseApp.options || !firebaseApp.options.apiKey ||
-      firebaseApp.options.apiKey === 'YOUR_API_KEY') {
-    throw new Error('Firebase is not configured: copy firebase-config.example.json to firebase-config.json and fill in your project keys (see README).');
-  }
-}
-
-async function uploadProfile(firebaseApp, userId, profile) {
-  requireConfig(firebaseApp);
-  if (!userId) throw new Error('uploadProfile needs a signed-in userId.');
-  const clean = sanitizeProfile({ ...profile, userId });
-  // TODO (Firebase): await setDoc(doc(getFirestore(firebaseApp), 'profiles', userId), clean);
-  // Stub behaviour: report what WOULD be uploaded, without touching a network.
-  return { ok: false, reason: 'not-configured', wouldUpload: clean };
-}
-
-async function downloadProfile(firebaseApp, userId) {
-  requireConfig(firebaseApp);
-  if (!userId) throw new Error('downloadProfile needs a signed-in userId.');
-  // TODO (Firebase): const snap = await getDoc(doc(getFirestore(firebaseApp), 'profiles', userId));
-  //   if (!snap.exists()) return null; return sanitizeProfile(snap.data());
-  return { ok: false, reason: 'not-configured', profile: null };
 }
 
 module.exports = {
@@ -127,6 +105,4 @@ module.exports = {
   buildProfile,
   sanitizeProfile,
   applyProfile,
-  uploadProfile,
-  downloadProfile,
 };

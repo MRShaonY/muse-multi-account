@@ -1,4 +1,4 @@
-// Muse Multi v1.0.4 — Windows Electron app (final).
+// Muse Multi v1.0.5 — Windows Electron app (final).
 // One isolated WebContentsView per Muse account, each with its own session
 // partition persist:muse-<id>. Logins live in the partition (Electron
 // userData), NOT in the app folder, so updating the app never logs anyone out.
@@ -9,6 +9,8 @@ const { app, BrowserWindow, WebContentsView, ipcMain, session, Notification, dia
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
+const firebase = require('./firebase'); // Auth + Firestore REST (v1.0.5)
+const { buildProfile, sanitizeProfile } = require('./sync'); // profile shape
 
 const MUSE_URL = 'https://muse.ai';
 const SIDEBAR_W = 260;
@@ -79,8 +81,32 @@ let templates = [
 ];
 let language = 'en'; // en | bn | mixed
 let theme = 'dark'; // dark | light
-let pinHash = null; // sha256 of the app PIN, null = no PIN set
-let locked = false;
+// v1.0.5 — mandatory login gate (user requirement 2026-12-13): one single
+// app login; without it there is NO way into the app. This supersedes the
+// old optional PIN lock (removed — exactly ONE gate). The credential lives
+// in its own userData file (muse-multi-login.json): login ID + scrypt hash
+// with a per-install salt, never plain text, never in the repo, never in
+// accounts.json. Views, the scheduler and the companion server do not start
+// until login succeeds, so no Muse session loads behind the gate. The
+// login ID is the profile identity: the local profile (accounts, priority,
+// Always Allow, templates, settings) belongs to it, and it is the userId
+// the cloud-sync profile is keyed by when Firebase is configured later.
+let loginRecord = null; // { id, salt, hash, algo, createdAt } or null = no login created yet
+let loggedIn = false;
+let loginId = null; // the profile identity, set on successful login
+let authFailures = 0; // consecutive failed login attempts (growing wait)
+let authCooldownUntil = 0; // timestamp; login attempts before this are refused
+// Firebase (v1.0.5): when a valid firebase-config.json is present, the ONE
+// login is verified against Firebase Authentication (email + password) and
+// the profile syncs through Firestore users/{uid}. The locally hashed
+// credential above then serves only as an OFFLINE fallback (cached after a
+// successful Firebase login) — never a second password to remember.
+// Without a config, the local gate is the login and sync stays off.
+let firebaseConfig = null; // parsed firebase-config.json, or null
+let firebaseSession = null; // { uid, idToken, refreshToken, expiresAt } — memory only, never saved
+let syncStatus = 'Profile sync: not configured. Add firebase-config.json (see README) to sync your profile to another PC. Muse logins never sync — each Muse needs a one-time login per new PC.';
+let lastUploadedProfileJson = null; // change-only uploads: skip if unchanged
+let uploadTimer = null;
 let activity = {}; // id -> { comments, allows, lastActive }
 let history = []; // { at, type, id, text } — last 200
 let scheduled = []; // { id, accountId, text, at, done }
@@ -108,14 +134,167 @@ let autoFocusedForAllow = {}; // id -> { layout } — the layout the app itself
 let companionToken = crypto.randomBytes(12).toString('hex');
 let companionServer = null;
 let autoUpdater = null;
-let settingsOpen = false; // v1.0.4: while the Settings modal (or the PIN
-// lock overlay) is open, the views must be hidden — a WebContentsView is
-// a native overlay that sits ON TOP of all renderer DOM, so a positioned
-// view would cover the modal / PIN box and the user could not read or
-// click it. layoutViews() hides the views while either is open.
+let settingsOpen = false; // v1.0.4: while the Settings modal is open,
+// the views must be hidden — a WebContentsView is a native overlay that
+// sits ON TOP of all renderer DOM, so a positioned view would cover the
+// modal and the user could not read or click it. layoutViews() hides the
+// views while it is open. (The login gate needs no such rule: views are
+// not even created until login succeeds.)
 
 function statePath() { return path.join(app.getPath('userData'), 'muse-multi-state.json'); }
 function stateBackupPath() { return statePath() + '.bak'; }
+function loginPath() { return path.join(app.getPath('userData'), 'muse-multi-login.json'); }
+
+// ------------------------------------------------------------------- login
+// One login per install. The password is stored ONLY as a scrypt hash with
+// a random per-install salt — never plain text. Verification recomputes
+// the hash and compares in constant time. A missing/unreadable login file
+// means "no login yet" and the app shows the create-login screen; the file
+// is written atomically like the state file.
+function loadLoginRecord() {
+  try {
+    const rec = JSON.parse(fs.readFileSync(loginPath(), 'utf8'));
+    if (rec && typeof rec.id === 'string' && rec.id && typeof rec.salt === 'string' && typeof rec.hash === 'string') {
+      loginRecord = rec;
+      return;
+    }
+  } catch { /* no login yet */ }
+  loginRecord = null;
+}
+function saveLoginRecord(rec) {
+  const tmp = loginPath() + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(rec, null, 2));
+  fs.renameSync(tmp, loginPath());
+  loginRecord = rec;
+}
+function hashPassword(password, saltHex) {
+  return crypto.scryptSync(String(password), Buffer.from(saltHex, 'hex'), 64).toString('hex');
+}
+function verifyPassword(password, rec) {
+  try {
+    const expected = Buffer.from(rec.hash, 'hex');
+    const actual = Buffer.from(hashPassword(password, rec.salt), 'hex');
+    return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+  } catch { return false; }
+}
+function cacheLocalCredential(id, password) {
+  // Store (or refresh) the local hashed credential. In local mode this IS
+  // the login; in Firebase mode it is only the offline fallback, cached
+  // after a successful Firebase login so the same ID + password still
+  // opens the app with no network. One ID, one password, either way.
+  const salt = crypto.randomBytes(16).toString('hex');
+  saveLoginRecord({
+    algo: 'scrypt', createdAt: new Date().toISOString(), hash: hashPassword(password, salt),
+    id, salt, version: 1,
+  });
+}
+function localCredentialMatches(id, password) {
+  return !!loginRecord && loginRecord.id === id && verifyPassword(password, loginRecord);
+}
+
+// ------------------------------------------------------------- profile sync
+function currentProfile() {
+  return buildProfile({
+    accounts: ACCOUNTS, alwaysAllow: [...alwaysAllow], autoFront, delays,
+    language, layout, pinnedSets, priorityMode, priorityOrder,
+    sleepInactive, soundOn, templates, theme,
+    userId: firebaseSession ? firebaseSession.uid : loginId,
+  });
+}
+function applyDownloadedProfile(profile) {
+  const clean = sanitizeProfile(profile);
+  if (clean.accounts.length) {
+    // Replace the account list in place (ACCOUNTS is const). Partitions
+    // come from the profile and stay persist:muse-<id> — renaming one
+    // would log that account out, so they are carried over exactly.
+    ACCOUNTS.length = 0;
+    for (const a of clean.accounts) ACCOUNTS.push({ ...a, needsAllow: false });
+    saveAccounts();
+  }
+  const known = new Set(ACCOUNTS.map(a => a.id));
+  priorityOrder = (clean.priorityOrder || []).filter(id => known.has(id));
+  for (const a of ACCOUNTS) if (!priorityOrder.includes(a.id)) priorityOrder.push(a.id);
+  if (!known.has(focusedId)) focusedId = priorityOrder[0];
+  if (clean.layout) layout = clean.layout;
+  alwaysAllow = new Set((clean.alwaysAllow || []).filter(id => known.has(id)));
+  delays = clean.delays || {};
+  pinnedSets = { A: null, B: null, C: null, ...(clean.pinnedSets || {}) };
+  if (Array.isArray(clean.templates) && clean.templates.length) templates = clean.templates;
+  autoFront = clean.autoFront !== false;
+  soundOn = clean.soundOn !== false;
+  sleepInactive = !!clean.sleepInactive;
+  if (clean.language) language = clean.language;
+  if (clean.theme) theme = clean.theme;
+  if (clean.priorityMode) priorityMode = clean.priorityMode;
+  // Local now equals remote: mark it uploaded so saveState() below does
+  // not immediately send the same profile back (change-only uploads).
+  lastUploadedProfileJson = profileJson(currentProfile());
+  saveState();
+}
+function profileJson(profile) {
+  const { updatedAt, ...rest } = profile; // timestamp alone is not a change
+  return JSON.stringify(rest);
+}
+async function ensureFreshIdToken() {
+  if (!firebaseSession) return null;
+  if (Date.now() < firebaseSession.expiresAt - 60000) return firebaseSession.idToken;
+  const fresh = await firebase.refreshIdToken(firebaseConfig, firebaseSession.refreshToken);
+  firebaseSession = { ...firebaseSession, ...fresh };
+  return firebaseSession.idToken;
+}
+// Change-only, debounced upload (free-tier friendly): called from
+// saveState(), sends at most one write per burst of changes and only when
+// the profile actually changed. A failed upload never blocks the app —
+// it is reported in Diagnostics and retried on the next change.
+function scheduleProfileUpload() {
+  if (!loggedIn || !firebaseConfig || !firebaseSession) return;
+  // Do NOT reset a pending timer: saveState() fires on unrelated state
+  // changes too (Allow detections, view loads), and resetting would
+  // starve the upload forever. The timer reads the latest profile when
+  // it fires, so one pending upload always sends current state.
+  if (uploadTimer) return;
+  uploadTimer = setTimeout(async () => {
+    uploadTimer = null;
+    try {
+      const profile = currentProfile();
+      const json = profileJson(profile);
+      if (json === lastUploadedProfileJson) return;
+      const idToken = await ensureFreshIdToken();
+      await firebase.uploadProfileDoc(firebaseConfig, firebaseSession.uid, idToken, profile);
+      lastUploadedProfileJson = json;
+      syncStatus = `Profile sync: on (Firebase) — profile saved ${new Date().toLocaleTimeString()}.`;
+      logEvent('profile-synced', null, 'Profile uploaded to Firestore');
+    } catch (e) {
+      syncStatus = `Profile sync: could not upload (${(e && e.message) || e}) — working with the local profile; will retry on the next change.`;
+      logEvent('profile-sync-failed', null, `Profile upload failed: ${(e && e.message) || e}`);
+    }
+    pushState();
+  }, 3000);
+}
+// On Firebase login: download the profile and apply it (same login on
+// another PC → same profile). No document yet → seed it from this PC.
+// Any failure leaves the local profile in place and says so — entry is
+// never blocked on sync.
+async function syncProfileOnLogin() {
+  if (!firebaseConfig || !firebaseSession) return;
+  try {
+    const remote = await firebase.downloadProfileDoc(firebaseConfig, firebaseSession.uid, firebaseSession.idToken);
+    if (remote) {
+      applyDownloadedProfile(remote);
+      syncStatus = `Profile sync: on (Firebase) — profile downloaded ${new Date().toLocaleTimeString()}.`;
+      logEvent('profile-synced', null, 'Profile downloaded from Firestore and applied');
+    } else {
+      const profile = currentProfile();
+      await firebase.uploadProfileDoc(firebaseConfig, firebaseSession.uid, firebaseSession.idToken, profile);
+      lastUploadedProfileJson = profileJson(profile);
+      syncStatus = `Profile sync: on (Firebase) — profile saved ${new Date().toLocaleTimeString()}.`;
+      logEvent('profile-synced', null, 'No cloud profile yet — local profile uploaded');
+    }
+  } catch (e) {
+    syncStatus = `Profile sync: could not reach Firebase (${(e && e.message) || e}) — working with the local profile.`;
+    logEvent('profile-sync-failed', null, `Profile download failed: ${(e && e.message) || e}`);
+  }
+}
 
 // ------------------------------------------------------------------ view load
 // ROUND 7 (v1.0.4) — blank-tile fix, second attempt. v1.0.3 did NOT solve
@@ -155,9 +334,9 @@ function stateBackupPath() { return statePath() + '.bak'; }
 // Every timer is guarded by a load generation counter (loadGen): a new
 // load or a new did-finish-load bumps it, so stale timers from an older
 // round can never mark a newer page failed.
-let viewLoad = new Map(); // id -> { status, error, everLoaded, url, lastError, probe, probeError, contentVerified, loadGen }
+let viewLoad = new Map(); // id -> { status, error, everLoaded, url, lastError, certInfo, probe, probeError, contentVerified, loadGen }
 function viewLoadState(id) {
-  return viewLoad.get(id) || { contentVerified: false, error: null, everLoaded: false, lastError: null, loadGen: 0, probe: null, probeError: null, status: 'loading', url: '' };
+  return viewLoad.get(id) || { certInfo: null, contentVerified: false, error: null, everLoaded: false, lastError: null, loadGen: 0, probe: null, probeError: null, status: 'loading', url: '' };
 }
 function setViewLoad(id, status, error) {
   const prev = viewLoadState(id);
@@ -165,13 +344,40 @@ function setViewLoad(id, status, error) {
   pushState();
   layoutViews();
 }
+// v1.0.5 — certificate failures get their own plain-words message. On the
+// user's PC every tile failed with ERR_CERT_COMMON_NAME_INVALID: the
+// certificate presented for muse.ai did not match muse.ai, which means
+// something on that PC or network is intercepting the connection (or the
+// PC clock is wrong). Telling him to "check your internet connection" was
+// wrong — the connection works, the certificate does not verify. The
+// bad certificate's subject/issuer (captured by the certificate-error
+// handler below) are shown so the interceptor can be named from a
+// screenshot. There is deliberately NO certificate bypass anywhere in
+// this app: accepting a mismatched certificate would expose every Muse
+// session to whoever is intercepting.
+function isCertError(description) {
+  return typeof description === 'string' && description.startsWith('ERR_CERT_');
+}
+function certErrorMessage(id) {
+  const ci = viewLoadState(id).certInfo;
+  const certLine = ci && (ci.subject || ci.issuer)
+    ? ` Certificate: issued to ${ci.subject || '(unknown)'} by ${ci.issuer || '(unknown)'}.`
+    : '';
+  return 'The security certificate for muse.ai doesn\'t match. Something on this PC or network may be intercepting the connection.'
+    + certLine
+    + ' Check the PC\'s date and time. If a VPN or antivirus is running, try turning it off. Try a phone hotspot. Open muse.ai in Chrome — if Chrome also warns, it\'s the network, not this app.';
+}
+function loadFailureMessage(id, description) {
+  if (isCertError(description)) return certErrorMessage(id);
+  return `Couldn't load muse.ai (${description || 'network error'}). Check your internet connection and press Retry.`;
+}
 // Start (or restart) a load for one view: fresh generation, spinner
 // visible, view hidden, old probes/errors forgotten. A load watchdog
 // marks the tile failed if the page never finishes loading at all.
 function beginViewLoad(id) {
   const prev = viewLoadState(id);
   const gen = (prev.loadGen || 0) + 1;
-  viewLoad.set(id, { contentVerified: false, error: null, everLoaded: prev.everLoaded, lastError: null, loadGen: gen, probe: null, probeError: null, status: 'loading', url: '' });
+  viewLoad.set(id, { certInfo: null, contentVerified: false, error: null, everLoaded: prev.everLoaded, lastError: null, loadGen: gen, probe: null, probeError: null, status: 'loading', url: '' });
   pushState();
   layoutViews();
   setTimeout(() => {
@@ -280,7 +486,9 @@ function applyStateObject(s) {
   if (Array.isArray(s.templates) && s.templates.length) templates = s.templates;
   if (s.language) language = s.language;
   if (s.theme) theme = s.theme;
-  if (s.pinHash) pinHash = s.pinHash;
+  // v1.0.5: the old optional PIN is gone (superseded by the mandatory
+  // login gate). A pinHash left in an older state file is simply ignored
+  // here and dropped on the next save; accounts/settings are untouched.
   if (s.activity && typeof s.activity === 'object') activity = s.activity;
   if (Array.isArray(s.history)) history = s.history.slice(0, 200);
   if (Array.isArray(s.scheduled)) scheduled = s.scheduled;
@@ -311,7 +519,7 @@ function saveState() {
   try {
     const data = JSON.stringify({
       activity, alwaysAllow: [...alwaysAllow], autoFront, delays, history,
-      language, layout, pinHash, pinnedSets, priorityMode, priorityOrder,
+      language, layout, pinnedSets, priorityMode, priorityOrder,
       scheduled, sleepInactive, soundOn, starred, templates, theme,
     }, null, 2);
     const tmp = statePath() + '.tmp';
@@ -321,6 +529,7 @@ function saveState() {
     } catch {}
     fs.renameSync(tmp, statePath());
   } catch (e) { console.error('saveState failed', e); }
+  scheduleProfileUpload(); // no-op unless logged in via Firebase
 }
 function touchActivity(id, kind) {
   const a = activity[id] || (activity[id] = { allows: 0, comments: 0, lastActive: null });
@@ -340,17 +549,39 @@ function gridDims(n) {
   if (n <= 6) return { cols: 3, rows: 2 };
   return { cols: 3, rows: 3 };
 }
+function authPayload() {
+  return {
+    firebase: !!firebaseConfig, // a valid firebase-config.json is present
+    loginExists: !!loginRecord,
+    loggedIn,
+    loginId: loggedIn ? loginId : null,
+    syncStatus, // human-readable profile-sync state for Diagnostics
+  };
+}
 function statePayload() {
+  // Before login the renderer gets only what the login screen needs
+  // (auth state, theme, language, version) — no account list, no profile,
+  // and the views do not exist yet, so there is nothing to enter.
+  if (!loggedIn) {
+    return {
+      accounts: [], activity: {}, allowDebug: {}, alwaysAllow: [], autoAllowLog: [], autoFront,
+      auth: authPayload(), delays: {}, focusedId, history: [], language, layout,
+      needsAllow: [], noButton: {}, pinnedSets: { A: null, B: null, C: null },
+      priorityMode, priorityOrder: [], queue: [], scheduled: [], sleepInactive,
+      soundOn, starred: [], templates: [], theme, version: app.getVersion(), viewLoad: {},
+    };
+  }
   return {
     accounts: ACCOUNTS.map(a => ({ color: a.color, group: a.group, id: a.id, name: a.name, partition: a.partition })),
     activity, allowDebug, alwaysAllow: [...alwaysAllow], autoAllowLog: autoAllowLog.slice(-20), autoFront,
-    delays, focusedId, history: history.slice(0, 30), language, layout, locked,
+    auth: authPayload(),
+    delays, focusedId, history: history.slice(0, 30), language, layout,
     needsAllow: ACCOUNTS.filter(a => a.needsAllow).map(a => a.id),
     noButton,
     pinnedSets, priorityMode, priorityOrder, queue: queue.map(q => ({ at: q.at, id: q.id, snoozedUntil: q.snoozedUntil })),
     scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
     version: app.getVersion(),
-    viewLoad: Object.fromEntries([...viewLoad.entries()].map(([id, v]) => [id, { contentVerified: v.contentVerified, error: v.error, lastError: v.lastError, probe: v.probe, status: v.status, url: v.url }])),
+    viewLoad: Object.fromEntries([...viewLoad.entries()].map(([id, v]) => [id, { certInfo: v.certInfo, contentVerified: v.contentVerified, error: v.error, lastError: v.lastError, probe: v.probe, status: v.status, url: v.url }])),
   };
 }
 function pushState() { if (win) win.webContents.send('state', statePayload()); }
@@ -374,10 +605,10 @@ function layoutViews() {
     // Retry instead of a blank white page. See viewLoad above (v1.0.4):
     // 'loaded' now means verified-loaded — a blank shell can never be
     // positioned, however far its load events got. Views are also hidden
-    // while the Settings modal or the PIN lock overlay is open: a
-    // WebContentsView sits on top of ALL renderer DOM, so a positioned
-    // view would cover the modal / PIN box (found by testing, 1.0.4).
-    if (idx === -1 || settingsOpen || locked || viewLoadState(acc.id).status !== 'loaded') {
+    // while the Settings modal is open: a WebContentsView sits on top of
+    // ALL renderer DOM, so a positioned view would cover the modal
+    // (found by testing, 1.0.4). Before login no views exist at all.
+    if (idx === -1 || settingsOpen || !loggedIn || viewLoadState(acc.id).status !== 'loaded') {
       v.setBounds({ x: 0, y: 0, width: 0, height: 0 });
       try { v.webContents.setBackgroundThrottling(true); } catch {}
       continue;
@@ -428,7 +659,7 @@ function createView(acc) {
     let url = '';
     try { url = view.webContents.getURL() || ''; } catch {}
     if (url.startsWith('chrome-error://')) {
-      setViewLoad(acc.id, 'failed', `Couldn't load muse.ai (${(st.lastError && st.lastError.description) || 'the page failed to load'}). Check your internet connection and press Retry.`);
+      setViewLoad(acc.id, 'failed', loadFailureMessage(acc.id, (st.lastError && st.lastError.description) || 'the page failed to load'));
       logEvent('view-load-failed', acc.id, `Muse ${acc.id}: error page shown (${url}) — kept failed so the tile shows Retry`);
       return;
     }
@@ -446,7 +677,7 @@ function createView(acc) {
     if (!isMainFrame || errorCode === -3) return;
     const prev = viewLoadState(acc.id);
     viewLoad.set(acc.id, { ...prev, lastError: { code: errorCode, description: errorDescription || '' } });
-    setViewLoad(acc.id, 'failed', `Couldn't load muse.ai (${errorDescription || 'network error'}). Check your internet connection and press Retry.`);
+    setViewLoad(acc.id, 'failed', loadFailureMessage(acc.id, errorDescription));
     logEvent('view-load-failed', acc.id, `Muse ${acc.id}: muse.ai failed to load (${errorDescription || 'error ' + errorCode})`);
   });
   // A crashed renderer shows blank white and does NOT fire
@@ -480,23 +711,164 @@ function removeView(id) {
   views.delete(id);
 }
 
+let appEntered = false;
+// Everything that makes the app usable — Muse views, scheduler, companion
+// server, auto-updater — starts ONLY here, after a successful login.
+// Before that the window shows just the login gate: no view loads, no
+// Muse session is touched, the companion serves nothing.
+function enterApp() {
+  if (appEntered) return;
+  appEntered = true;
+  for (const acc of ACCOUNTS) createView(acc);
+  startScheduler();
+  startCompanion();
+  setupAutoUpdater();
+  layoutViews();
+  pushState();
+  if (win) {
+    win.webContents.send('companion-info', {
+      port: COMPANION_PORT, token: companionToken, url: `http://localhost:${COMPANION_PORT}`,
+    });
+  }
+}
 function createWindow() {
   loadState();
+  loadLoginRecord();
+  // firebase-config.json: userData first, then beside the .exe, then the
+  // app folder — dropping a real config in any of those turns Firebase
+  // login + profile sync on with no rebuild. The shipped placeholder has
+  // empty values and counts as not configured.
+  firebaseConfig = firebase.loadFirebaseConfig([
+    app.getPath('userData'),
+    path.dirname(app.getPath('exe')),
+    __dirname,
+  ]);
+  if (firebaseConfig) {
+    syncStatus = 'Profile sync: Firebase configured — log in to sync your profile.';
+  }
   if (!ACCOUNTS.some(a => a.id === focusedId)) focusedId = priorityOrder[0];
   win = new BrowserWindow({
     height: 900, width: 1600,
     webPreferences: { contextIsolation: true, nodeIntegration: false, preload: path.join(__dirname, 'preload-ui.js') },
   });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
-  for (const acc of ACCOUNTS) createView(acc);
   win.on('resize', layoutViews);
-  win.webContents.on('did-finish-load', layoutViews);
-  setTimeout(layoutViews, 600);
-  setTimeout(layoutViews, 1500);
+  // First state push once the renderer is up, so the login gate renders
+  // with the right mode (create vs log in, Firebase vs local) and theme.
+  win.webContents.on('did-finish-load', () => { pushState(); layoutViews(); });
   win.on('close', () => { saveState(); });
-  startScheduler();
-  startCompanion();
-  setupAutoUpdater();
+}
+
+// ------------------------------------------------------------- auth flow
+function sendAuthResult(result) {
+  if (win) win.webContents.send('auth-result', result);
+}
+function authFailed(error) {
+  authFailures += 1;
+  // Growing wait so guessing is slow; capped so the owner is never
+  // permanently locked out.
+  const waitSec = Math.min(2 ** authFailures, 30);
+  authCooldownUntil = Date.now() + waitSec * 1000;
+  sendAuthResult({ ok: false, error, cooldownSec: waitSec });
+  logEvent('auth-failed', null, `Login failed (${error}) — next attempt in ${waitSec}s`);
+}
+async function completeLogin(id, session) {
+  loggedIn = true;
+  loginId = id;
+  authFailures = 0;
+  authCooldownUntil = 0;
+  firebaseSession = session || null;
+  logEvent('auth-ok', null, `Logged in as ${id}${session ? ' (Firebase)' : ''}`);
+  if (session) await syncProfileOnLogin(); // never blocks entry on failure
+  sendAuthResult({ ok: true });
+  enterApp();
+}
+function validateNewLogin(id, password, confirm) {
+  if (!id) return 'Enter a login ID.';
+  if (firebaseConfig && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(id)) return 'Enter a valid email address.';
+  if (!password || password.length < 8) return 'Password must be at least 8 characters.';
+  if (password !== confirm) return 'Passwords do not match. Type the same password twice.';
+  return null;
+}
+function friendlyAuthError(e) {
+  switch (e && e.code) {
+    case 'EMAIL_EXISTS': return 'That email already has a login. Use "I already have a login" below.';
+    case 'INVALID_EMAIL': return 'Enter a valid email address.';
+    case 'WEAK_PASSWORD': return 'Password must be at least 8 characters.';
+    case 'TOO_MANY_ATTEMPTS_TRY_LATER': return 'Too many attempts. Wait a few minutes and try again.';
+    case 'OPERATION_NOT_ALLOWED': return 'Email/password login is not enabled in Firebase yet (Authentication → Sign-in method).';
+    default: return 'Wrong ID or password.';
+  }
+}
+async function handleCreateLogin(d) {
+  if (loggedIn) return;
+  const id = String((d && d.id) || '').trim();
+  const password = String((d && d.password) || '');
+  const confirm = String((d && d.confirm) || '');
+  const invalid = validateNewLogin(id, password, confirm);
+  if (invalid) { sendAuthResult({ ok: false, error: invalid, cooldownSec: 0 }); return; }
+  if (!firebaseConfig) {
+    if (loginRecord) { sendAuthResult({ ok: false, error: 'A login already exists on this PC. Log in with it.', cooldownSec: 0 }); return; }
+    cacheLocalCredential(id, password);
+    await completeLogin(id, null);
+    return;
+  }
+  // Firebase configured: creating the login = creating the Firebase
+  // account. On a second PC the account already exists (EMAIL_EXISTS) —
+  // fall through to sign-in with the same credentials, so the same
+  // email + password just works there and the profile downloads.
+  try {
+    let session;
+    try {
+      session = await firebase.signUp(firebaseConfig, id, password);
+    } catch (e) {
+      if (e.code !== 'EMAIL_EXISTS') throw e;
+      session = await firebase.signIn(firebaseConfig, id, password);
+    }
+    cacheLocalCredential(id, password); // offline fallback
+    await completeLogin(id, session);
+  } catch (e) {
+    if (e.code === 'NETWORK') {
+      sendAuthResult({ ok: false, error: 'Could not reach Firebase. Check your internet connection and try again.', cooldownSec: 0 });
+    } else {
+      authFailed(friendlyAuthError(e));
+    }
+  }
+}
+async function handleLogin(d) {
+  if (loggedIn) return;
+  const id = String((d && d.id) || '').trim();
+  const password = String((d && d.password) || '');
+  const waitMs = authCooldownUntil - Date.now();
+  if (waitMs > 0) {
+    sendAuthResult({ ok: false, error: `Too many wrong attempts. Wait ${Math.ceil(waitMs / 1000)}s and try again.`, cooldownSec: Math.ceil(waitMs / 1000) });
+    return;
+  }
+  if (!id || !password) { sendAuthResult({ ok: false, error: 'Enter your ID and password.', cooldownSec: 0 }); return; }
+  if (!firebaseConfig) {
+    if (localCredentialMatches(id, password)) await completeLogin(id, null);
+    else authFailed('Wrong ID or password.');
+    return;
+  }
+  try {
+    const session = await firebase.signIn(firebaseConfig, id, password);
+    cacheLocalCredential(id, password); // refresh the offline fallback
+    await completeLogin(id, session);
+  } catch (e) {
+    if (e.code === 'NETWORK') {
+      // Offline fallback ONLY when Firebase is unreachable — a definite
+      // "wrong password" from Firebase never falls back, so changing the
+      // password really does lock the old one out while online.
+      if (localCredentialMatches(id, password)) {
+        syncStatus = 'Profile sync: offline — entered with the saved login; using the local profile.';
+        await completeLogin(id, null);
+      } else {
+        sendAuthResult({ ok: false, error: 'Could not reach Firebase, and this ID + password does not match the saved login on this PC.', cooldownSec: 0 });
+      }
+    } else {
+      authFailed(friendlyAuthError(e));
+    }
+  }
 }
 
 // ------------------------------------------------------------------ accounts
@@ -1067,29 +1439,37 @@ function startCompanion() {
 }
 
 // ----------------------------------------------------------------------- IPC
-ipcMain.on('set-layout', (_e, n) => { layout = n; saveState(); layoutViews(); });
-ipcMain.on('focus-account', (_e, id) => {
+// The login gate is enforced here in the main process, not just by the
+// overlay: every app action is ignored until login succeeds. Only the two
+// auth channels are open before login. There is no skip and no backdoor.
+function onApp(channel, fn) {
+  ipcMain.on(channel, (e, ...args) => { if (loggedIn) fn(e, ...args); });
+}
+ipcMain.on('create-login', (_e, d) => { handleCreateLogin(d); });
+ipcMain.on('login', (_e, d) => { handleLogin(d); });
+onApp('set-layout', (_e, n) => { layout = n; saveState(); layoutViews(); });
+onApp('focus-account', (_e, id) => {
   focusedId = id;
   if (layout !== 1 && !visibleIds().includes(id)) layout = 1;
   layoutViews();
   clearAllow(id);
   if (win) win.webContents.send('allow-cleared', id);
 });
-ipcMain.on('set-priority', (_e, order) => { priorityOrder = order; saveState(); layoutViews(); });
-ipcMain.on('set-priority-mode', (_e, mode) => { priorityMode = mode; applyAutoPriority(); saveState(); layoutViews(); });
-ipcMain.on('toggle-auto-front', (_e, v) => { autoFront = v; saveState(); layoutViews(); });
-ipcMain.on('toggle-sound', (_e, v) => { soundOn = v; saveState(); layoutViews(); });
-ipcMain.on('toggle-sleep', (_e, v) => { sleepInactive = v; saveState(); layoutViews(); });
-ipcMain.on('toggle-always-allow', (_e, { id, value }) => {
+onApp('set-priority', (_e, order) => { priorityOrder = order; saveState(); layoutViews(); });
+onApp('set-priority-mode', (_e, mode) => { priorityMode = mode; applyAutoPriority(); saveState(); layoutViews(); });
+onApp('toggle-auto-front', (_e, v) => { autoFront = v; saveState(); layoutViews(); });
+onApp('toggle-sound', (_e, v) => { soundOn = v; saveState(); layoutViews(); });
+onApp('toggle-sleep', (_e, v) => { sleepInactive = v; saveState(); layoutViews(); });
+onApp('toggle-always-allow', (_e, { id, value }) => {
   if (value) { alwaysAllow.add(id); maybeStartPendingCountdown(id); }
   else { alwaysAllow.delete(id); cancelCountdown(id, true); }
   saveState(); layoutViews();
   if (win) win.webContents.send('always-allow-changed', { id, value });
 });
-ipcMain.on('set-always-allow-delay', (_e, { delay, id }) => {
+onApp('set-always-allow-delay', (_e, { delay, id }) => {
   if (DELAYS.includes(delay)) { delays[id] = delay; saveState(); layoutViews(); }
 });
-ipcMain.on('toggle-always-allow-all', (_e, value) => {
+onApp('toggle-always-allow-all', (_e, value) => {
   if (value) {
     ACCOUNTS.forEach(a => alwaysAllow.add(a.id));
     ACCOUNTS.forEach(a => maybeStartPendingCountdown(a.id));
@@ -1098,15 +1478,15 @@ ipcMain.on('toggle-always-allow-all', (_e, value) => {
   saveState(); layoutViews();
   logEvent('always-allow-all', null, value ? 'Always Allow turned ON for all accounts' : 'Always Allow turned OFF for all accounts');
 });
-ipcMain.on('manual-approve', (_e, id) => { manualApprove(id); });
-ipcMain.on('cancel-auto-allow', (_e, id) => {
+onApp('manual-approve', (_e, id) => { manualApprove(id); });
+onApp('cancel-auto-allow', (_e, id) => {
   if (cancelCountdown(id)) {
     const acc = ACCOUNTS.find(a => a.id === id);
     if (acc) { acc.needsAllow = true; queue.push({ at: new Date().toISOString(), id, snoozedUntil: null }); }
     layoutViews();
   }
 });
-ipcMain.on('snooze-allow', (_e, { id, minutes }) => {
+onApp('snooze-allow', (_e, { id, minutes }) => {
   const q = queue.find(x => x.id === id);
   if (q) q.snoozedUntil = new Date(Date.now() + (minutes || 10) * 60000).toISOString();
   const acc = ACCOUNTS.find(a => a.id === id);
@@ -1114,8 +1494,8 @@ ipcMain.on('snooze-allow', (_e, { id, minutes }) => {
   layoutViews();
   setTimeout(() => { if (acc) { acc.needsAllow = true; layoutViews(); } }, (minutes || 10) * 60000);
 });
-ipcMain.on('simulate-allow', (_e, id) => { handleAllow(id, true); });
-ipcMain.on('reload-account', (_e, id) => {
+onApp('simulate-allow', (_e, id) => { handleAllow(id, true); });
+onApp('reload-account', (_e, id) => {
   const view = views.get(id);
   if (!view) return;
   // Fresh load (not a plain reload): after a failed load, reload() can
@@ -1124,54 +1504,45 @@ ipcMain.on('reload-account', (_e, id) => {
   beginViewLoad(id);
   try { view.webContents.loadURL(MUSE_URL); } catch { view.webContents.reload(); }
 });
-ipcMain.on('add-account', (_e, name) => { const acc = addAccount(name); if (win && acc) win.webContents.send('account-added', { id: acc.id, name: acc.name }); });
-ipcMain.on('remove-account', (_e, id) => { const ok = removeAccount(id); if (win) win.webContents.send('account-removed', { id, ok }); });
-ipcMain.on('rename-account', (_e, d) => { renameAccount(d.id, d.name, d.color, d.group); });
-ipcMain.on('star-account', (_e, { id, value }) => { if (value) starred.add(id); else starred.delete(id); saveState(); layoutViews(); });
-ipcMain.on('save-set', (_e, { name, ids }) => { pinnedSets[name] = ids; saveState(); layoutViews(); });
-ipcMain.on('load-set', (_e, name) => {
+onApp('add-account', (_e, name) => { const acc = addAccount(name); if (win && acc) win.webContents.send('account-added', { id: acc.id, name: acc.name }); });
+onApp('remove-account', (_e, id) => { const ok = removeAccount(id); if (win) win.webContents.send('account-removed', { id, ok }); });
+onApp('rename-account', (_e, d) => { renameAccount(d.id, d.name, d.color, d.group); });
+onApp('star-account', (_e, { id, value }) => { if (value) starred.add(id); else starred.delete(id); saveState(); layoutViews(); });
+onApp('save-set', (_e, { name, ids }) => { pinnedSets[name] = ids; saveState(); layoutViews(); });
+onApp('load-set', (_e, name) => {
   const ids = pinnedSets[name];
   if (Array.isArray(ids) && ids.length) { priorityOrder = [...ids, ...priorityOrder.filter(x => !ids.includes(x))]; saveState(); layoutViews(); }
 });
-ipcMain.on('reset-priority', () => { priorityOrder = ACCOUNTS.map(a => a.id); saveState(); layoutViews(); });
-ipcMain.on('reset-layout', () => { layout = 4; focusedId = priorityOrder[0]; saveState(); layoutViews(); });
-ipcMain.on('reset-all', () => {
+onApp('reset-priority', () => { priorityOrder = ACCOUNTS.map(a => a.id); saveState(); layoutViews(); });
+onApp('reset-layout', () => { layout = 4; focusedId = priorityOrder[0]; saveState(); layoutViews(); });
+onApp('reset-all', () => {
   priorityOrder = ACCOUNTS.map(a => a.id); layout = 4; alwaysAllow.clear();
   saveState(); layoutViews();
 });
-ipcMain.on('add-template', (_e, text) => { if (text && text.trim()) { templates.push(text.trim().slice(0, 500)); saveState(); layoutViews(); } });
-ipcMain.on('remove-template', (_e, idx) => { templates.splice(idx, 1); saveState(); layoutViews(); });
-ipcMain.on('bulk-comment', async (_e, { ids, text }) => {
+onApp('add-template', (_e, text) => { if (text && text.trim()) { templates.push(text.trim().slice(0, 500)); saveState(); layoutViews(); } });
+onApp('remove-template', (_e, idx) => { templates.splice(idx, 1); saveState(); layoutViews(); });
+onApp('bulk-comment', async (_e, { ids, text }) => {
   let ok = 0;
   for (const id of ids) { if (await fillComposer(id, text)) { ok++; touchActivity(id, 'comment'); } }
   logEvent('bulk-comment', null, `Bulk comment queued into ${ok}/${ids.length} accounts`);
   saveState(); pushState();
 });
-ipcMain.on('copy-comment', async (_e, { fromId, toId, text }) => {
+onApp('copy-comment', async (_e, { fromId, toId, text }) => {
   await fillComposer(toId, text);
   logEvent('copy-comment', toId, `Comment copied from Muse ${fromId} to Muse ${toId}`);
 });
-ipcMain.on('schedule-comment', (_e, { accountId, at, text }) => {
+onApp('schedule-comment', (_e, { accountId, at, text }) => {
   scheduled.push({ accountId, at, done: false, id: Date.now(), text });
   saveState(); layoutViews();
   logEvent('scheduled', accountId, `Comment scheduled for ${new Date(at).toLocaleString()}`);
 });
-ipcMain.on('set-language', (_e, lang) => { language = lang; saveState(); layoutViews(); });
-ipcMain.on('settings-opened', () => { settingsOpen = true; layoutViews(); });
-ipcMain.on('settings-closed', () => { settingsOpen = false; layoutViews(); });
-ipcMain.on('set-theme', (_e, t) => { theme = t; saveState(); layoutViews(); });
-ipcMain.on('set-pin', (_e, pin) => {
-  pinHash = pin ? crypto.createHash('sha256').update(String(pin)).digest('hex') : null;
-  saveState(); layoutViews();
-});
-ipcMain.on('unlock', (_e, pin) => {
-  const ok = pinHash && crypto.createHash('sha256').update(String(pin)).digest('hex') === pinHash;
-  locked = !ok;
-  if (win) win.webContents.send('unlock-result', { ok });
-  layoutViews();
-});
-ipcMain.on('lock-now', () => { if (pinHash) { locked = true; layoutViews(); } });
-ipcMain.on('popout-account', (_e, id) => {
+onApp('set-language', (_e, lang) => { language = lang; saveState(); layoutViews(); });
+onApp('settings-opened', () => { settingsOpen = true; layoutViews(); });
+onApp('settings-closed', () => { settingsOpen = false; layoutViews(); });
+onApp('set-theme', (_e, t) => { theme = t; saveState(); layoutViews(); });
+// v1.0.5: the old optional PIN lock is removed — the mandatory login gate
+// is the one and only entry requirement.
+onApp('popout-account', (_e, id) => {
   const acc = ACCOUNTS.find(a => a.id === id);
   if (!acc) return;
   if (popout && !popout.isDestroyed()) popout.close();
@@ -1182,13 +1553,13 @@ ipcMain.on('popout-account', (_e, id) => {
   popout.loadURL(MUSE_URL);
   popout.on('closed', () => { popout = null; });
 });
-ipcMain.on('check-for-updates', () => checkForUpdates());
-ipcMain.on('download-update', () => downloadUpdate());
-ipcMain.on('quit-and-install', () => quitAndInstall());
-ipcMain.on('get-companion-info', () => {
+onApp('check-for-updates', () => checkForUpdates());
+onApp('download-update', () => downloadUpdate());
+onApp('quit-and-install', () => quitAndInstall());
+onApp('get-companion-info', () => {
   if (win) win.webContents.send('companion-info', { port: COMPANION_PORT, token: companionToken, url: `http://localhost:${COMPANION_PORT}` });
 });
-ipcMain.on('allow-detected', (e, d) => {
+onApp('allow-detected', (e, d) => {
   for (const [id, view] of views) {
     if (view.webContents === e.sender) {
       // Diagnostic: record which button text the page scan matched (and
@@ -1215,7 +1586,7 @@ ipcMain.on('allow-detected', (e, d) => {
 // set and no countdown is pending — otherwise this is just the approval
 // history of an old, already-handled request. Clearing also returns the
 // view to the chat (same goBack as the app-driven approve paths).
-ipcMain.on('allow-resolved', (e) => {
+onApp('allow-resolved', (e) => {
   for (const [id, view] of views) {
     if (view.webContents === e.sender) {
       const acc = ACCOUNTS.find(a => a.id === id);
@@ -1234,6 +1605,31 @@ ipcMain.on('allow-resolved', (e) => {
   }
 });
 
+// Certificate failures (v1.0.5): record WHO presented the bad certificate
+// (subject + issuer) on the tile so the interceptor can be named from a
+// screenshot or the Diagnostics table — then REJECT it, always. Accepting
+// would need event.preventDefault() + callback(true); that bypass is
+// deliberately NOT done anywhere in this app, because it would expose
+// every Muse session to whoever is intercepting the connection.
+app.on('certificate-error', (_event, webContents, url, error, certificate, callback) => {
+  for (const [id, view] of views) {
+    if (view.webContents === webContents) {
+      const prev = viewLoadState(id);
+      viewLoad.set(id, {
+        ...prev,
+        certInfo: {
+          error: String(error || ''),
+          issuer: (certificate && certificate.issuerName) || '',
+          subject: (certificate && certificate.subjectName) || '',
+          url: String(url || ''),
+        },
+      });
+      logEvent('certificate-error', id, `Muse ${id}: certificate rejected for ${url} (${error}) — issued to "${(certificate && certificate.subjectName) || '?'}" by "${(certificate && certificate.issuerName) || '?'}"`);
+      break;
+    }
+  }
+  callback(false); // reject — never accept a certificate that does not verify
+});
 app.whenReady().then(createWindow);
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
 app.on('before-quit', () => { saveState(); try { companionServer && companionServer.close(); } catch {} });

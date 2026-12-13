@@ -4,3 +4,4 @@ dist/
 muse-multi-state.json
 .DS_Store
 Thumbs.db
+firebase-config.json

@@ -1,0 +1,201 @@
+// Muse Multi — Firebase Auth + Firestore profile sync (v1.0.5).
+//
+// REST APIs only, no SDK dependency: Identity Toolkit for email/password
+// auth, Firestore REST for the profile document. The web firebaseConfig
+// (apiKey, projectId, ...) is a public project identifier, not a secret —
+// access is controlled by Firebase Auth + Firestore security rules
+// (owner-only: users/{uid} readable/writable only by that uid). No
+// password or private key ever lives in this repo or the app folder.
+//
+// Config: firebase-config.json, read at startup (see loadFirebaseConfig).
+// Dropping a real config file in activates Firebase login + profile sync
+// with no rebuild. The shipped placeholder has empty values and is
+// treated as "not configured" — the app then uses the local login gate.
+//
+// What syncs: the profile only (account list, priority, Always Allow
+// flags/delays, templates, settings — see sync.js). Muse passwords,
+// cookies and login sessions NEVER sync; each Muse account still needs a
+// one-time login per PC.
+'use strict';
+const fs = require('fs');
+const path = require('path');
+
+const AUTH_BASE = 'https://identitytoolkit.googleapis.com';
+const TOKEN_BASE = 'https://securetoken.googleapis.com';
+const FIRESTORE_BASE = 'https://firestore.googleapis.com';
+const REQUEST_TIMEOUT_MS = 10000;
+
+// Error with a machine-readable code. 'NETWORK' means Firebase could not
+// be reached at all (offline, DNS, timeout) — the login gate uses that
+// distinction for its offline fallback. Auth rejections carry the
+// Firebase error code (EMAIL_EXISTS, INVALID_LOGIN_CREDENTIALS, ...).
+class FirebaseError extends Error {
+  constructor(message, code) {
+    super(message);
+    this.code = code || 'UNKNOWN';
+  }
+}
+
+function isValidConfig(cfg) {
+  return !!cfg
+    && typeof cfg.apiKey === 'string' && cfg.apiKey.length > 0 && cfg.apiKey !== 'YOUR_API_KEY'
+    && typeof cfg.projectId === 'string' && cfg.projectId.length > 0 && cfg.projectId !== 'YOUR_PROJECT_ID';
+}
+
+// Look for firebase-config.json in each directory (first valid one wins).
+// main.js passes: userData, the folder next to the .exe, the app folder —
+// so the user can drop the file beside the portable exe or into userData
+// and sync turns on without a rebuild.
+function loadFirebaseConfig(dirs) {
+  for (const dir of dirs || []) {
+    if (!dir) continue;
+    try {
+      const cfg = JSON.parse(fs.readFileSync(path.join(dir, 'firebase-config.json'), 'utf8'));
+      if (isValidConfig(cfg)) return cfg;
+    } catch { /* not here / not valid — keep looking */ }
+  }
+  return null;
+}
+
+async function fetchJson(url, options) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
+  let res;
+  try {
+    res = await fetch(url, { ...options, signal: ctrl.signal });
+  } catch (e) {
+    throw new FirebaseError(`Could not reach Firebase (${(e && e.message) || e}).`, 'NETWORK');
+  } finally {
+    clearTimeout(timer);
+  }
+  let body = null;
+  try { body = await res.json(); } catch { /* non-JSON body */ }
+  return { status: res.status, body };
+}
+
+function authError(body, status) {
+  const msg = (body && body.error && body.error.message) || '';
+  // Firebase messages look like "INVALID_LOGIN_CREDENTIALS" or
+  // "WEAK_PASSWORD : Password should be at least 6 characters".
+  const code = msg.split(' ')[0] || `HTTP_${status}`;
+  return new FirebaseError(msg || `Firebase auth failed (HTTP ${status}).`, code);
+}
+
+async function authCall(cfg, endpoint, email, password) {
+  const base = cfg.authBaseUrl || AUTH_BASE;
+  const { status, body } = await fetchJson(`${base}/v1/accounts:${endpoint}?key=${encodeURIComponent(cfg.apiKey)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, password, returnSecureToken: true }),
+  });
+  if (status !== 200 || !body || !body.localId) throw authError(body, status);
+  return {
+    uid: body.localId,
+    email: body.email || email,
+    idToken: body.idToken,
+    refreshToken: body.refreshToken,
+    expiresAt: Date.now() + (Number(body.expiresIn) || 3600) * 1000,
+  };
+}
+
+function signUp(cfg, email, password) { return authCall(cfg, 'signUp', email, password); }
+function signIn(cfg, email, password) { return authCall(cfg, 'signInWithPassword', email, password); }
+
+async function refreshIdToken(cfg, refreshToken) {
+  const base = cfg.tokenBaseUrl || cfg.authBaseUrl || TOKEN_BASE;
+  const { status, body } = await fetchJson(`${base}/v1/token?key=${encodeURIComponent(cfg.apiKey)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ grant_type: 'refresh_token', refresh_token: refreshToken }),
+  });
+  if (status !== 200 || !body || !body.id_token) throw authError(body, status);
+  return {
+    uid: body.user_id,
+    idToken: body.id_token,
+    refreshToken: body.refresh_token || refreshToken,
+    expiresAt: Date.now() + (Number(body.expires_in) || 3600) * 1000,
+  };
+}
+
+// ---------------------------------------------------------- Firestore REST
+// The profile is one document: users/{uid}, fields = profile keys.
+// Converters between plain JSON values and Firestore's typed value format.
+function toFirestoreValue(v) {
+  if (v === null || v === undefined) return { nullValue: null };
+  if (typeof v === 'boolean') return { booleanValue: v };
+  if (typeof v === 'number') {
+    return Number.isInteger(v) ? { integerValue: String(v) } : { doubleValue: v };
+  }
+  if (typeof v === 'string') return { stringValue: v };
+  if (Array.isArray(v)) return { arrayValue: { values: v.map(toFirestoreValue) } };
+  if (typeof v === 'object') {
+    const fields = {};
+    for (const [k, val] of Object.entries(v)) fields[k] = toFirestoreValue(val);
+    return { mapValue: { fields } };
+  }
+  return { stringValue: String(v) };
+}
+function fromFirestoreValue(v) {
+  if (!v || typeof v !== 'object') return null;
+  if ('nullValue' in v) return null;
+  if ('booleanValue' in v) return !!v.booleanValue;
+  if ('integerValue' in v) return Number(v.integerValue);
+  if ('doubleValue' in v) return Number(v.doubleValue);
+  if ('stringValue' in v) return v.stringValue;
+  if ('arrayValue' in v) return ((v.arrayValue && v.arrayValue.values) || []).map(fromFirestoreValue);
+  if ('mapValue' in v) {
+    const out = {};
+    for (const [k, val] of Object.entries((v.mapValue && v.mapValue.fields) || {})) out[k] = fromFirestoreValue(val);
+    return out;
+  }
+  return null;
+}
+function profileDocUrl(cfg, uid) {
+  const base = cfg.firestoreBaseUrl || FIRESTORE_BASE;
+  return `${base}/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/(default)/documents/users/${encodeURIComponent(uid)}`;
+}
+
+// Returns the stored profile object, or null when no document exists yet
+// (first PC — the caller seeds it by uploading the local profile).
+async function downloadProfileDoc(cfg, uid, idToken) {
+  const { status, body } = await fetchJson(profileDocUrl(cfg, uid), {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${idToken}` },
+  });
+  if (status === 404) return null;
+  if (status !== 200 || !body) {
+    const msg = (body && body.error && body.error.message) || `Firestore download failed (HTTP ${status}).`;
+    throw new FirebaseError(msg, (body && body.error && body.error.status) || `HTTP_${status}`);
+  }
+  const profile = {};
+  for (const [k, val] of Object.entries(body.fields || {})) profile[k] = fromFirestoreValue(val);
+  return profile;
+}
+
+async function uploadProfileDoc(cfg, uid, idToken, profile) {
+  const fields = {};
+  for (const [k, val] of Object.entries(profile || {})) fields[k] = toFirestoreValue(val);
+  const { status, body } = await fetchJson(profileDocUrl(cfg, uid), {
+    method: 'PATCH',
+    headers: { Authorization: `Bearer ${idToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fields }),
+  });
+  if (status !== 200) {
+    const msg = (body && body.error && body.error.message) || `Firestore upload failed (HTTP ${status}).`;
+    throw new FirebaseError(msg, (body && body.error && body.error.status) || `HTTP_${status}`);
+  }
+  return true;
+}
+
+module.exports = {
+  FirebaseError,
+  isValidConfig,
+  loadFirebaseConfig,
+  signUp,
+  signIn,
+  refreshIdToken,
+  downloadProfileDoc,
+  uploadProfileDoc,
+  toFirestoreValue,
+  fromFirestoreValue,
+};

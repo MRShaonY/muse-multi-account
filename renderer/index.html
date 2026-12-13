@@ -3,22 +3,34 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Muse Multi — v1.0.4</title>
+<title>Muse Multi — v1.0.5</title>
 <link rel="stylesheet" href="styles.css" />
 </head>
 <body data-theme="dark">
-<div id="lockOverlay" class="hidden">
-  <div class="lock-box">
-    <h2 id="lockTitle">Muse Multi is locked</h2>
-    <p>Enter your PIN to unlock.</p>
-    <input id="pinInput" type="password" inputmode="numeric" maxlength="8" placeholder="PIN" />
-    <button id="unlockBtn">Unlock</button>
-    <p id="pinErr" class="err"></p>
+<!-- Mandatory login gate (v1.0.5): no way past this screen without the
+     login. The main process does not create any Muse view or start the
+     companion/scheduler until login succeeds. -->
+<div id="authOverlay">
+  <div class="auth-box">
+    <div class="brand auth-brand">Muse <span>Multi</span><small>v1.0.5 · Windows</small></div>
+    <h2 id="authTitle">Log in</h2>
+    <p id="authSub">Enter your login to open Muse Multi.</p>
+    <label id="authIdLabel" for="authId">Login ID</label>
+    <input id="authId" type="text" autocomplete="username" placeholder="Login ID" />
+    <label for="authPassword">Password</label>
+    <input id="authPassword" type="password" autocomplete="current-password" placeholder="Password" />
+    <div id="authConfirmRow" class="hidden">
+      <label for="authConfirm">Confirm password</label>
+      <input id="authConfirm" type="password" autocomplete="new-password" placeholder="Confirm password" />
+    </div>
+    <button id="authBtn">Log in</button>
+    <p id="authErr" class="err"></p>
+    <button id="authToggle" class="linklike hidden">I already have a login</button>
   </div>
 </div>
 
 <aside id="sidebar">
-  <div class="brand">Muse <span>Multi</span><small>v1.0.4 · Windows</small></div>
+  <div class="brand">Muse <span>Multi</span><small>v1.0.5 · Windows</small></div>
   <div class="search-row"><input id="searchBox" type="search" placeholder="Search accounts…" /></div>
   <div class="side-label"><span data-i18n="accounts">Accounts</span> · <span id="accCount">10</span></div>
   <div id="accountList"></div>
@@ -115,7 +127,7 @@
       </section>
       <section>
         <h3>App</h3>
-        <div class="row"><input id="pinSet" type="password" maxlength="8" placeholder="Set app PIN (optional)" /><button id="pinSaveBtn">Set PIN</button><button id="lockBtn">Lock now</button></div>
+        <div class="row"><span id="loggedInAs"></span></div>
         <div class="row"><button id="checkUpdateBtn">Check for updates</button><span id="updateStatus"></span></div>
         <div class="row"><button id="popoutBtn">Pop out current account (2nd monitor)</button></div>
         <div class="row"><button id="nextBtn">Next account →</button><span class="hint">Shortcuts: Ctrl+1…9 switch · Esc back to grid</span></div>

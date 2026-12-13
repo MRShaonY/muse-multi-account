@@ -36,9 +36,10 @@ contextBridge.exposeInMainWorld('museMulti', {
   settingsOpened: () => ipcRenderer.send('settings-opened'),
   settingsClosed: () => ipcRenderer.send('settings-closed'),
   setTheme: (t) => ipcRenderer.send('set-theme', t),
-  setPin: (pin) => ipcRenderer.send('set-pin', pin),
-  unlock: (pin) => ipcRenderer.send('unlock', pin),
-  lockNow: () => ipcRenderer.send('lock-now'),
+  // Mandatory login gate (v1.0.5) — the only channels open before login.
+  createLogin: (d) => ipcRenderer.send('create-login', d),
+  login: (d) => ipcRenderer.send('login', d),
+  onAuthResult: (cb) => ipcRenderer.on('auth-result', (_e, d) => cb(d)),
   popoutAccount: (id) => ipcRenderer.send('popout-account', id),
   checkForUpdates: () => ipcRenderer.send('check-for-updates'),
   downloadUpdate: () => ipcRenderer.send('download-update'),
@@ -57,5 +58,4 @@ contextBridge.exposeInMainWorld('museMulti', {
   onUpdateDownloaded: (cb) => ipcRenderer.on('update-downloaded', (_e, d) => cb(d)),
   onUpdateStatus: (cb) => ipcRenderer.on('update-status', (_e, d) => cb(d)),
   onCompanionInfo: (cb) => ipcRenderer.on('companion-info', (_e, d) => cb(d)),
-  onUnlockResult: (cb) => ipcRenderer.on('unlock-result', (_e, d) => cb(d)),
 });

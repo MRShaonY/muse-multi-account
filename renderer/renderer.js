@@ -1,4 +1,4 @@
-// Muse Multi v1.0.4 renderer — simple main screen, Settings panel.
+// Muse Multi v1.0.5 renderer — login gate, simple main screen, Settings panel.
 // English-first, EN / বাংলা / Mixed switcher. All state comes from
 // main.js via the 'state' event; this file only renders.
 'use strict';
@@ -29,12 +29,22 @@ const colorFor = (id) => PALETTE[(id - 1) % PALETTE.length];
 
 let state = {
   accounts: [], activity: {}, allowDebug: {}, alwaysAllow: [], autoAllowLog: [], autoFront: true, delays: {},
+  auth: { firebase: false, loginExists: false, loggedIn: false, loginId: null, syncStatus: '' },
   noButton: {},
-  focusedId: 1, history: [], language: 'en', layout: 4, locked: false, needsAllow: [],
+  focusedId: 1, history: [], language: 'en', layout: 4, needsAllow: [],
   pinnedSets: { A: null, B: null, C: null }, priorityMode: 'hybrid', priorityOrder: [],
   queue: [], scheduled: [], sleepInactive: false, soundOn: true, starred: [], templates: [], theme: 'dark',
   viewLoad: {},
 };
+// Login gate UI state: 'create' (first run) or 'login'. Null = follow the
+// main process (create when no login exists yet, login otherwise). The
+// toggle link (Firebase mode) lets the user switch explicitly — e.g. a
+// second PC where the account already exists.
+let authModeOverride = null;
+let authBusy = false;
+let authCooldownTimer = null;
+let authCooldownActive = false;
+let authStateKnown = false; // until the first state push, show a neutral gate
 let countdowns = new Map(); // id -> seconds left
 let searchTerm = '';
 let settingsOpen = false;
@@ -56,7 +66,9 @@ function loadStateFor(id) { return (state.viewLoad && state.viewLoad[id]) || { e
 function applyI18n() {
   document.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = t(el.dataset.i18n); });
   $('searchBox').placeholder = t('search');
-  $('syncNote').textContent = t('syncNote');
+  // The main process owns the sync wording (configured / synced / offline /
+  // failed); fall back to the static note before the first state push.
+  $('syncNote').textContent = (state.auth && state.auth.syncStatus) || t('syncNote');
   $('goToAllow').textContent = t('bringFront');
   $('snoozeBtn').textContent = t('snooze');
   $('nextBtn').textContent = t('next');
@@ -188,7 +200,69 @@ function renderTop() {
   $('autoFront').checked = state.autoFront;
   $('soundOn').checked = state.soundOn;
   $('sleepOn').checked = state.sleepInactive;
-  $('lockOverlay').classList.toggle('hidden', !state.locked);
+  $('loggedInAs').textContent = state.auth && state.auth.loginId
+    ? `Logged in as ${state.auth.loginId}${state.auth.firebase ? ' (Firebase)' : ''}`
+    : '';
+}
+
+// Mandatory login gate (v1.0.5). The overlay is the whole screen until
+// login succeeds; the main process creates no Muse views and ignores
+// every app action before that, so there is no way around it. First run
+// creates the one login (ID + password, confirmed); later launches ask
+// for it. With Firebase configured the ID is an email and the same
+// credentials work on another PC, where the profile downloads.
+function authMode() {
+  if (authModeOverride) return authModeOverride;
+  return state.auth && state.auth.loginExists ? 'login' : 'create';
+}
+function renderAuth() {
+  const auth = state.auth || {};
+  $('authOverlay').classList.toggle('hidden', !!auth.loggedIn);
+  if (auth.loggedIn) return;
+  if (!authStateKnown) {
+    $('authTitle').textContent = 'Muse Multi';
+    $('authSub').textContent = 'Loading…';
+    $('authBtn').disabled = true;
+    return;
+  }
+  const mode = authMode();
+  const create = mode === 'create';
+  $('authTitle').textContent = create ? 'Create your login' : 'Log in';
+  $('authSub').textContent = create
+    ? (auth.firebase
+      ? 'One login for Muse Multi. The same email + password on another PC opens your profile there.'
+      : 'One login for Muse Multi. You will need it every time you open the app.')
+    : 'Enter your login to open Muse Multi.';
+  $('authIdLabel').textContent = auth.firebase ? 'Email' : 'Login ID';
+  $('authId').placeholder = auth.firebase ? 'Email' : 'Login ID';
+  $('authConfirmRow').classList.toggle('hidden', !create);
+  // Enabled unless an attempt is in flight or a cooldown is counting
+  // down (during cooldown the button shows the wait instead).
+  $('authBtn').disabled = authBusy || authCooldownActive;
+  if (!authCooldownActive) $('authBtn').textContent = create ? 'Create login' : 'Log in';
+  const toggle = $('authToggle');
+  toggle.classList.toggle('hidden', !auth.firebase);
+  toggle.textContent = create ? 'I already have a login' : 'Create a new login';
+}
+function setAuthError(msg) { $('authErr').textContent = msg || ''; }
+function submitAuth() {
+  if (authBusy) return;
+  const id = $('authId').value.trim();
+  const password = $('authPassword').value;
+  const mode = authMode();
+  // Instant feedback for the obvious mistakes; the main process
+  // validates again and is the authority.
+  if (!id) { setAuthError(state.auth.firebase ? 'Enter your email.' : 'Enter a login ID.'); return; }
+  if (mode === 'create') {
+    if (password.length < 8) { setAuthError('Password must be at least 8 characters.'); return; }
+    if (password !== $('authConfirm').value) { setAuthError('Passwords do not match. Type the same password twice.'); return; }
+  } else if (!password) { setAuthError('Enter your password.'); return; }
+  setAuthError('');
+  authBusy = true;
+  $('authBtn').disabled = true;
+  $('authBtn').textContent = mode === 'create' ? 'Creating…' : 'Logging in…';
+  if (mode === 'create') window.museMulti.createLogin({ id, password, confirm: $('authConfirm').value });
+  else window.museMulti.login({ id, password });
 }
 
 // Slim Allow queue strip on the main screen (hidden when nobody waits).
@@ -205,6 +279,13 @@ function renderQueueStrip() {
 // can actually be diagnosed from a screenshot or a copied report instead
 // of guessed at. URL, load state, whether content was verified (with the
 // probe numbers), and the last load error, per account.
+function certText(vl) {
+  // v1.0.5: name the interceptor — who the bad certificate was issued to
+  // and by. Empty when no certificate error was captured for this tile.
+  const ci = vl.certInfo;
+  if (!ci || (!ci.subject && !ci.issuer)) return '';
+  return `Certificate: issued to ${ci.subject || '(unknown)'} by ${ci.issuer || '(unknown)'}`;
+}
 function renderDiagnostics() {
   const box = $('diagBox');
   if (!box) return;
@@ -212,11 +293,13 @@ function renderDiagnostics() {
     const vl = loadStateFor(a.id);
     const probe = vl.probe || {};
     const err = vl.lastError ? `${vl.lastError.code ?? ''} ${vl.lastError.description || ''}`.trim() : '—';
+    const cert = certText(vl);
     const verified = vl.contentVerified ? 'yes' : 'no';
     const probeTxt = probe.textLen !== undefined ? ` (${probe.textLen} chars, ${probe.visible} visible, root ${probe.childCount} children)` : '';
-    return `<div class="diag-row"><b>${a.name}</b><span>${vl.url || '—'}</span><span>${vl.status}</span><span>${verified}${probeTxt}</span><span>${err}</span></div>`;
+    return `<div class="diag-row"><b>${a.name}</b><span>${vl.url || '—'}</span><span>${vl.status}</span><span>${verified}${probeTxt}</span><span>${err}${cert ? '<br>' + cert : ''}</span></div>`;
   }).join('');
-  box.innerHTML = `<div class="diag-head"><span>Account</span><span>URL</span><span>Load state</span><span>Content verified</span><span>Last error</span></div>` + rows;
+  const sync = state.auth && state.auth.syncStatus ? `<div class="diag-sync">${state.auth.syncStatus}</div>` : '';
+  box.innerHTML = sync + `<div class="diag-head"><span>Account</span><span>URL</span><span>Load state</span><span>Content verified</span><span>Last error</span></div>` + rows;
 }
 
 // Everything that used to fill the main screen now lives in the Settings
@@ -275,7 +358,7 @@ function renderSettings() {
     `<div>${new Date(h.at).toLocaleTimeString()} — ${h.type}${h.id ? ' · ' + nameFor(h.id) : ''} ${h.text || ''}</div>`).join('') || 'No activity yet.';
 }
 
-function render() { applyI18n(); renderSidebar(); renderGrid(); renderTop(); renderQueueStrip(); renderSettings(); }
+function render() { applyI18n(); renderAuth(); renderSidebar(); renderGrid(); renderTop(); renderQueueStrip(); renderSettings(); }
 
 function openSettings() {
   settingsOpen = true; $('settingsModal').classList.remove('hidden'); renderSettings();
@@ -308,9 +391,10 @@ $('sleepOn').onchange = (e) => window.museMulti.toggleSleep(e.target.checked);
 $('copyDiagBtn').onclick = async () => {
   const lines = state.accounts.map(a => {
     const vl = loadStateFor(a.id);
-    return `${a.name}: url=${vl.url || '—'} state=${vl.status} verified=${vl.contentVerified ? 'yes' : 'no'} probe=${vl.probe ? JSON.stringify(vl.probe) : '—'} lastError=${vl.lastError ? JSON.stringify(vl.lastError) : '—'} error=${vl.error || '—'}`;
+    return `${a.name}: url=${vl.url || '—'} state=${vl.status} verified=${vl.contentVerified ? 'yes' : 'no'} probe=${vl.probe ? JSON.stringify(vl.probe) : '—'} lastError=${vl.lastError ? JSON.stringify(vl.lastError) : '—'} cert=${vl.certInfo ? JSON.stringify(vl.certInfo) : '—'} error=${vl.error || '—'}`;
   });
-  const text = `Muse Multi v${state.version || ''} diagnostics — ${new Date().toISOString()}\n` + lines.join('\n');
+  const sync = state.auth && state.auth.syncStatus ? `\n${state.auth.syncStatus}` : '';
+  const text = `Muse Multi v${state.version || ''} diagnostics — ${new Date().toISOString()}${sync}\n` + lines.join('\n');
   let done = false;
   try { await navigator.clipboard.writeText(text); done = true; } catch {}
   if (!done) {
@@ -362,10 +446,17 @@ $('nextBtn').onclick = () => {
 };
 document.querySelectorAll('.lang-switch button').forEach(b => b.onclick = () => window.museMulti.setLanguage(b.dataset.lang));
 $('themeBtn').onclick = () => window.museMulti.setTheme(state.theme === 'dark' ? 'light' : 'dark');
-$('pinSaveBtn').onclick = () => { window.museMulti.setPin($('pinSet').value); $('pinSet').value = ''; alert('PIN saved. Use "Lock now" to test it.'); };
-$('lockBtn').onclick = () => window.museMulti.lockNow();
-$('unlockBtn').onclick = () => window.museMulti.unlock($('pinInput').value);
-$('pinInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') window.museMulti.unlock($('pinInput').value); });
+// Login gate (v1.0.5): submit on button or Enter in any field; the
+// toggle switches between create and log-in (Firebase mode).
+$('authBtn').onclick = () => submitAuth();
+for (const fid of ['authId', 'authPassword', 'authConfirm']) {
+  $(fid).addEventListener('keydown', (e) => { if (e.key === 'Enter') submitAuth(); });
+}
+$('authToggle').onclick = () => {
+  authModeOverride = authMode() === 'create' ? 'login' : 'create';
+  setAuthError('');
+  renderAuth();
+};
 $('popoutBtn').onclick = () => window.museMulti.popoutAccount(state.focusedId);
 $('checkUpdateBtn').onclick = () => { $('updateStatus').textContent = 'Checking…'; window.museMulti.checkForUpdates(); };
 $('updateBtn').onclick = () => { window.museMulti.downloadUpdate(); $('updateBtn').textContent = 'Downloading update…'; };
@@ -381,6 +472,7 @@ document.addEventListener('keydown', (e) => {
 // ------------------------------------------------------------ events (main)
 window.museMulti.onState((d) => {
   const langChanged = d.language !== state.language;
+  authStateKnown = true;
   state = { ...state, ...d };
   state.alwaysAllow = d.alwaysAllow || state.alwaysAllow;
   if (langChanged) applyI18n();
@@ -462,9 +554,40 @@ window.museMulti.onUpdateStatus((d) => {
 window.museMulti.onCompanionInfo((d) => {
   $('companionBox').innerHTML = `Open on any phone/laptop on this network: <b>${d.url}</b><br>Token (paste it there): <code>${d.token}</code><br><span class="hint">Work runs on this PC — the companion only shows and controls it. From outside home, use Tailscale or a Cloudflare Tunnel to this port (${d.port}). Firebase cloud sync is separate and optional.</span>`;
 });
-window.museMulti.onUnlockResult((d) => {
-  if (!d.ok) $('pinErr').textContent = 'Wrong PIN.';
-  else { $('pinInput').value = ''; $('pinErr').textContent = ''; }
+window.museMulti.onAuthResult((d) => {
+  authBusy = false;
+  if (d.ok) {
+    $('authPassword').value = '';
+    $('authConfirm').value = '';
+    setAuthError('');
+    return; // the state push that follows hides the gate
+  }
+  setAuthError(d.error || 'Login failed.');
+  const btn = $('authBtn');
+  const cooldown = Number(d.cooldownSec) || 0;
+  if (cooldown > 0) {
+    // Growing wait after wrong attempts (enforced in main too): count
+    // down on the button so guessing is slow, never a permanent lockout.
+    let left = cooldown;
+    authCooldownActive = true;
+    btn.disabled = true;
+    const tick = () => {
+      if (left <= 0) {
+        authCooldownActive = false;
+        btn.disabled = false;
+        renderAuth();
+        return;
+      }
+      btn.textContent = `Wait ${left}s…`;
+      left -= 1;
+      authCooldownTimer = setTimeout(tick, 1000);
+    };
+    if (authCooldownTimer) clearTimeout(authCooldownTimer);
+    tick();
+  } else {
+    btn.disabled = false;
+    renderAuth();
+  }
 });
 
 window.museMulti.getCompanionInfo();

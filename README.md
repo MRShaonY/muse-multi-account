@@ -1,6 +1,14 @@
-# Muse Multi — v1.0.4 (Windows, final)
+# Muse Multi — v1.0.5 (Windows, final)
 
-10+ Muse accounts in one Windows window. Split grid 1 / 4 / 6 / 9, priority, Allow brings to front, per-account Always Allow with 3/4/5-second delay, Always Allow All button, cloud profile sync (optional), Chrome + Mobile Live Companions, auto-update.
+10+ Muse accounts in one Windows window, behind one mandatory login. Split grid 1 / 4 / 6 / 9, priority, Allow brings to front, per-account Always Allow with 3/4/5-second delay, Always Allow All button, Firebase login + cloud profile sync (optional), Chrome + Mobile Live Companions, auto-update.
+
+## Login (mandatory — one ID, one password)
+
+- **First run:** create your one login (ID + password, at least 8 characters, typed twice). **Every later launch** asks for it. There is no skip and no backdoor: no Muse view loads and nothing in the app works until you log in. Wrong attempts get a growing wait (2s, 4s, 8s… up to 30s) so guessing is slow, but you are never permanently locked out.
+- The password is stored only as a salted scrypt hash in the app's userData folder (`muse-multi-login.json`) — never plain text, never in this repo.
+- **With Firebase configured** (see Profile sync below), the login is your email + password verified by Firebase Authentication, and your profile syncs. The same email + password on another PC opens the app there with the same profile. A hashed copy is cached locally after a successful Firebase login so you can still enter when offline — same ID, same password, never two passwords to remember.
+- **Without Firebase**, the login is local to this PC. The same ID + password works on another PC, but the profile there starts fresh until Firebase sync is set up.
+- This login replaces the old optional PIN lock — there is exactly one gate now.
 
 ## How it works
 
@@ -28,9 +36,9 @@
 
 ## Install (Windows)
 
-1. Download `Muse-Multi-Setup-1.0.4.exe` from the GitHub Releases page (or use the installer file given to you).
+1. Download `Muse-Multi-Setup-1.0.5.exe` from the GitHub Releases page (or use the installer file given to you).
 2. Run it. If Windows SmartScreen appears (unsigned build): **More info → Run anyway** — normal for a self-built app. A code-signing certificate (~$200–400/year) would remove this warning; it is optional.
-3. First run: log in once per tile in Muse. After that the logins persist.
+3. First run: create your Muse Multi login (see Login above), then log in once per tile in Muse. After that the Muse logins persist, and each launch asks only for your Muse Multi login.
 
 Or run from source (needs Node.js 20 LTS):
 ```powershell
@@ -57,9 +65,21 @@ The user asked how to give the GitHub link. Steps (do this once, on github.com, 
 
 ## Profile sync (optional — Firebase)
 
-- The app works fully offline/local without Firebase.
-- To sync the account list, priority, Always Allow flags and templates to another PC: create a Firebase project (free tier is enough), copy `firebase-config.example.json` to `firebase-config.json` and fill in your keys. NEVER commit `firebase-config.json` — it is in `.gitignore`. See `sync.js` for the wiring points (`uploadProfile` / `downloadProfile`).
-- What NEVER syncs: Muse passwords, cookies, login sessions. Each Muse account needs a one-time login per new PC.
+- The app works fully offline/local without Firebase: the login gate is then a local ID + password on this PC only.
+- With Firebase, the login is your email + password (Firebase Authentication) and your profile — account list, names/colors/groups, priority, Always Allow flags/delays, templates, settings — syncs through Firestore (`users/{uid}`), change-only and debounced (free-tier friendly). Same login on another PC → same profile. If sync fails (offline, rules, quota) the app still opens with the local profile and says so in Settings → Diagnostics; entry is never blocked on sync.
+- Setup (once, in your own Google account): create a Firebase project (free tier is enough), enable **Authentication → Email/Password**, create **Firestore** in production mode, register a **Web app**, and set owner-only Firestore rules:
+  ```
+  rules_version = '2';
+  service cloud.firestore {
+    match /databases/{database}/documents {
+      match /users/{uid} {
+        allow read, write: if request.auth != null && request.auth.uid == uid;
+      }
+    }
+  }
+  ```
+- Then put the Web app's `firebaseConfig` values into `firebase-config.json` — beside `Muse Multi.exe`, in the app folder, or in `%APPDATA%\Muse Multi` — and restart the app. Dropping the file in activates Firebase login + sync with no rebuild. The shipped `firebase-config.json` is an empty placeholder (sync off). The web config is a public project identifier, not a secret — but never put a password or private key in it, and never commit a filled-in copy (it is in `.gitignore`).
+- What NEVER syncs: Muse passwords, cookies, login sessions, and your Muse Multi password. Each Muse account needs a one-time login per new PC.
 
 ## Chrome + Mobile Live Companions (local network, no Firebase needed)
 
@@ -72,7 +92,7 @@ The user asked how to give the GitHub link. Steps (do this once, on github.com, 
 - Top bar: 1 / 4 / 6 / 9 grid buttons, Always Allow All, Update available, language EN / বাংলা / Mixed, Dark / Light, Panels.
 - Left list: click an account to open it, drag to reorder priority, double-click to rename, ★ to star. Per-account Always Allow switch + 3/4/5s delay selector on every row (when you have more than 10 accounts it shrinks to a colour-only switch: green = ON, grey = OFF).
 - Click a tile for fullscreen, Esc for grid. Ctrl+1…9 to switch accounts.
-- Panels (bottom): Auto-Allow log + Allow queue (with Snooze), comment templates, bulk comment, comment scheduler, activity dashboard, daily summary, history, companion info, Settings (app PIN lock, Check for updates, pop-out to second monitor).
+- Settings (gear icon): priority/Sets/resets, behaviour toggles, Simulate Allow, comment templates, bulk comment, comment scheduler, Auto-Allow log, activity dashboard, daily summary, history, Diagnostics, companion info, logged-in-as, Check for updates, pop-out to second monitor.
 - Sets A/B/C: save the current account order as a set, click a set letter to load it. Priority / Layout / Full Reset buttons in the sidebar.
 
 ## Limits (honest)
@@ -83,6 +103,13 @@ The user asked how to give the GitHub link. Steps (do this once, on github.com, 
 - Unsigned installer shows SmartScreen on first run (see Install).
 - Auto-update needs the GitHub repo + a published release (see GitHub setup). Without it, the app works but cannot auto-update.
 - Firebase sync and remote companions need the setup steps above; without them the app is local-only, which is the default.
+
+## What's new in v1.0.5
+
+- **Mandatory login gate.** One single login (ID + password) now guards the app: first run creates it, every launch requires it, and nothing loads before it — no Muse views, no companion, no way around it. Wrong attempts wait longer each time. The password is stored only as a salted hash. This replaces the old optional PIN lock.
+- **Firebase login + profile sync (when configured).** With a real `firebase-config.json` in place, the login is verified by Firebase Authentication (email + password) and your profile syncs through Firestore, so the same login on another PC opens the same profile. A hashed local copy lets you still enter offline with the same password. Without a config, the login is local-only. See Profile sync above.
+- **Certificate errors now say what they are.** If muse.ai's security certificate doesn't match (something on the PC/network intercepting the connection, or a wrong PC clock), the tile says exactly that, lists the checks (date/time, VPN/antivirus, phone hotspot, try Chrome), and names the bad certificate — "issued to X by Y" — in the tile and in Settings → Diagnostics. The app never accepts a certificate that doesn't verify; there is no bypass.
+- The simple look, Always Allow, the Review → Approve flow, and your logins/settings are unchanged.
 
 ## What's new in v1.0.4
 
@@ -96,9 +123,11 @@ The user asked how to give the GitHub link. Steps (do this once, on github.com, 
 - `preload-allow.js` — inside each Muse view, watches for Allow/Approve buttons
 - `preload-ui.js` — safe IPC bridge for the UI window
 - `renderer/` — sidebar, topbar, tiles, panels, i18n (EN default, বাংলা, Mixed), dark/light
-- `companion.js` — local HTTP companion server (port 4780, token-gated)
-- `sync.js` — cloud profile sync shape (Firebase stub — no keys, no network until configured)
+- `companion.js` — local HTTP companion server (port 4780, token-gated; starts after login)
+- `firebase.js` — Firebase Auth + Firestore REST (login + profile sync; inactive without a config)
+- `sync.js` — profile shape: what syncs, sanitising, applying a downloaded profile
 - `accounts.json` — account names/colors/groups/partitions only (NO passwords, NO cookies)
-- `firebase-config.example.json` — example Firebase config (copy to `firebase-config.json`, never commit)
+- `firebase-config.json` — shipped empty placeholder; fill in your Web config to turn Firebase on (never commit a filled-in copy)
+- `firebase-config.example.json` — example Firebase config shape
 - `package.json` — Electron 32, electron-builder, electron-updater, `npm start` / `npm run build:win`
 - `run.bat` — Windows double-click runner
