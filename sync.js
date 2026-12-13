@@ -26,7 +26,7 @@ const ALLOWED_PROFILE_KEYS = [
   'version', 'updatedAt', 'userId',
   'accounts', 'priorityOrder', 'pinnedSets', 'layout',
   'alwaysAllow', 'delays', 'templates', 'autoFront', 'soundOn',
-  'sleepInactive', 'language', 'theme', 'priorityMode',
+  'sleepInactive', 'language', 'theme', 'priorityMode', 'starred',
 ];
 
 function buildProfile(state) {
@@ -49,6 +49,7 @@ function buildProfile(state) {
     language: state.language || 'en',
     theme: state.theme || 'dark',
     priorityMode: state.priorityMode || 'hybrid',
+    starred: [...(state.starred || [])],
   };
 }
 
@@ -75,6 +76,7 @@ function sanitizeProfile(profile) {
     }));
   if (!Array.isArray(clean.priorityOrder)) clean.priorityOrder = clean.accounts.map(a => a.id);
   if (!Array.isArray(clean.alwaysAllow)) clean.alwaysAllow = [];
+  if (!Array.isArray(clean.starred)) clean.starred = [];
   if (!clean.delays || typeof clean.delays !== 'object' || Array.isArray(clean.delays)) clean.delays = {};
   return clean;
 }

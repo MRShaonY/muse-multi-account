@@ -3,16 +3,16 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Muse Multi — v1.0.5</title>
+<title>Muse Multi — v1.0.6</title>
 <link rel="stylesheet" href="styles.css" />
 </head>
 <body data-theme="dark">
-<!-- Mandatory login gate (v1.0.5): no way past this screen without the
+<!-- Mandatory login gate (v1.0.6): no way past this screen without the
      login. The main process does not create any Muse view or start the
      companion/scheduler until login succeeds. -->
 <div id="authOverlay">
   <div class="auth-box">
-    <div class="brand auth-brand">Muse <span>Multi</span><small>v1.0.5 · Windows</small></div>
+    <div class="brand auth-brand">Muse <span>Multi</span><small>v1.0.6 · Windows</small></div>
     <h2 id="authTitle">Log in</h2>
     <p id="authSub">Enter your login to open Muse Multi.</p>
     <label id="authIdLabel" for="authId">Login ID</label>
@@ -30,7 +30,7 @@
 </div>
 
 <aside id="sidebar">
-  <div class="brand">Muse <span>Multi</span><small>v1.0.5 · Windows</small></div>
+  <div class="brand">Muse <span>Multi</span><small>v1.0.6 · Windows</small></div>
   <div class="search-row"><input id="searchBox" type="search" placeholder="Search accounts…" /></div>
   <div class="side-label"><span data-i18n="accounts">Accounts</span> · <span id="accCount">10</span></div>
   <div id="accountList"></div>
@@ -50,11 +50,11 @@
     </div>
     <button id="aaAllBtn" class="aa-all off" title="One click: Always Allow for ALL accounts">Always Allow All · OFF · 0/10</button>
     <div id="status">—</div>
-    <button id="updateBtn" class="hidden" title="A new version is available">Update available</button>
     <div class="lang-switch">
       <button data-lang="en" class="active">EN</button><button data-lang="bn">বাংলা</button><button data-lang="mixed">Mixed</button>
     </div>
     <button id="themeBtn" title="Dark / Light">☀ Light</button>
+    <button id="updateBtn" class="hidden" title="A new version is available — click to update inside the app">⬆ Update available</button>
     <button id="settingsBtn" title="Settings">⚙</button>
   </header>
   <div id="alertBanner" class="hidden">⚠ <span id="alertText"></span>
@@ -119,6 +119,8 @@
         <h3>Diagnostics</h3>
         <div class="row"><button id="copyDiagBtn">Copy diagnostics</button><span class="hint">Copy the load state of every tile — send it to AiSolution if a tile stays blank.</span></div>
         <div id="diagBox">Loading…</div>
+        <h4>App log</h4>
+        <div id="logBox">Loading…</div>
         <div id="debugBox">No detection events yet.</div>
       </section>
       <section>

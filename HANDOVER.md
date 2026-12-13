@@ -1,6 +1,6 @@
-# Muse Multi — Handover for any Muse agent (v1.0.5, Windows final)
+# Muse Multi — Handover for any Muse agent (v1.0.6, Windows)
 
-Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.5. 10+ Muse accounts in one window behind one mandatory login, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
+Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.6. 10+ Muse accounts in one window behind one mandatory login, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
 
 ## Single source of truth
 - GitHub private repo (user chose GitHub, 2026-12-09). Proposed name: **`muse-multi-account`**. Repo does NOT exist yet — see README "GitHub setup" for the exact steps. This folder is the repo root.
@@ -182,6 +182,38 @@ User said the current build "isn't running properly" and asked for one final ver
 - **Unit checks:** Firestore value conversion round-trips (accounts/alwaysAllow/delays); sanitize strips password/cookie keys; placeholder config = not configured. `node --check` passes on all JS.
 - **Bugs found by testing and fixed:** (1) login button stayed disabled from the initial loading state (`renderAuth` never re-enabled it); (2) confirm-password row + toggle link never hid (no CSS rule for bare `.hidden` on those elements — screenshots caught it); (3) profile upload could be starved forever because every `saveState()` reset the debounce timer (Allow detections fire constantly) — a pending timer is now left alone and reads the latest profile when it fires.
 - **Known pre-existing bug, still NOT fixed:** `starred` is a `Set` serialized to `{}` so stars don't survive restart.
+
+
+## Version 1.0.6 (2026-12-13) — simple instant loading restored + top-right in-app update
+
+User report (2026-12-13 23:12–23:15, Lenovo, 893 MB free RAM): v1.0.5 login worked, Always Allow All ON 10/10, but after 3–4 minutes NOT ONE tile had loaded (Muse 2 Failed/timeout, Muse 1/3/4 spinning). Network fine, muse.ai loads in Chrome — app-side. First plan was sequential one-by-one loading; the user explicitly REJECTED it (23:22): v1.0.0/v1.0.1/v1.0.2 opened instantly, all tiles together, login pages instant, completely simple. He wants that back, then login on top, then features one by one, dropping any feature that causes problems. A sequential-loading build was tested (worked) and then discarded per his direction — do not reintroduce a queue/stagger.
+
+### Loading model (v1.0.2 restored)
+- WebContentsView positioned IMMEDIATELY when shown; page visible as it loads; all shown tiles load together. The v1.0.3/v1.0.4 verified-content gating (view hidden until probes confirm rendered content, verify watchdogs) is REMOVED — prime suspect for the spinning tiles. No queue, no stagger.
+- Statuses: sleeping (not shown yet) → loading → loaded (did-finish-load) | failed. Pill in tile header. Dark view background until first paint.
+- Error overlay ONLY on real failure: did-fail-load (main frame), render-process-gone, unresponsive while loading, chrome-error page, or page never finishes loading within 60s (single watchdog; never hides a loading page). Certificate message with issuer/subject kept; still NO bypass.
+- Background accounts load when first shown (lazy view creation), then stay loaded (background-throttled). No new sleep machinery.
+- File logging: userData/muse-multi.log, timestamped load/auth/update events with timings, rotates ~1MB. Settings → Diagnostics shows log path + recent entries; Copy diagnostics includes them.
+
+### Top-right Update button + in-app update (user requirement 2026-12-13 23:13, locked 23:24)
+- Checks GitHub Releases (MRShaonY/muse-multi-account, releases/latest) on entry, every 6h, and Settings "Check for updates". Semver compare.
+- Newer release → prominent "⬆ Update available — vX.Y.Z · Click to update" button at the TOP-RIGHT. **Installs ONLY when he clicks it — never auto-download/install/restart.**
+- Click: download asset `Muse-Multi-Setup-<version>.zip` with progress on the button, verify byte size, extract to temp, detached `updater-apply.js` (exe run as Node via ELECTRON_RUN_AS_NODE; `process.noAsar=true` or copying app.asar fails) waits for app exit, backs up replaced files to `.update-backup-<version>/`, copies over install folder (locked files renamed `.update-old` aside), rolls back on failure, relaunches. userData untouched; existing `firebase-config.json` + `accounts.json` beside exe preserved.
+- electron-updater no longer used (cannot self-update a portable folder); dependency left in package.json, unused.
+- **Release publishing — connector cannot do it:** GitHub connector has get_latest_release/list_releases (read) but NO create-release/upload-asset tool. Also the repo is PRIVATE: unauthenticated API returns 404 (verified live), so the app reports "no-release" honestly and stays quiet until either (a) repo made public (no secrets in it; real firebase-config.json never committed) or (b) zip hosted at a public URL. Publishing steps for user/Hermes are in README "Publishing an update release": tag v<version>, attach asset named exactly Muse-Multi-Setup-<version>.zip, publish. v1.0.6 itself is still one manual zip install; in-app updates work from the first published release after that.
+
+### Stars bug fixed
+`saveState` wrote the `starred` Set directly → JSON `{}` → stars lost on restart. Now `[...starred]`; also added to synced profile (sync.js allowed keys + build/sanitize + apply).
+
+### Testing (VM Xvfb + CDP, fake-Muse + mock release servers; muse.ai proxy-blocked on VM, NOT proven — user confirms on PC)
+- Instant loading: 4 shown tiles start within 0.02s of each other, all Loaded in 4.4s with first response delayed 4s; background 6 made zero requests until shown; shown background account loads. Zero loads before login.
+- Streaming page: content present in tile while pill still "Loading…" (no gating). Blank-shell self-reloading page: Loaded immediately (gating gone).
+- Real failure: socket-destroy → plain-words error + Retry (ERR_EMPTY_RESPONSE). Hang: all 4 start together, all Failed + Retry by 5s test cap.
+- Login gate + Always Allow Review→Approve regression: 4/4 clicked, no stuck flags.
+- Update vs mock release v1.0.7: button top-right (x=1237/1600), click → download/apply/relaunch; new exe installed, real firebase-config + accounts.json preserved, backup kept, new file present. Rollback proven when apply was forced to fail (old version restored). Check cases: up-to-date / 404 no-release / missing asset / offline / real private-repo GitHub → all honest statuses.
+- Stars + Always Allow survive restart; version 1.0.6. node --check all JS.
+- Bugs found by testing and fixed: temp copy of exe cannot run (DLLs beside original) → run exe in place + rename locked files; Electron asar-aware fs rejects copying app.asar → process.noAsar in apply script.
+- NOT proven: real muse.ai load on his PC (if v1.0.2 also fails there now, suspect PC/network change since Dec 10 cert error), live Firebase (unchanged from 1.0.5), Windows-side update apply (tested with Linux Electron + fake install dir; rename-aside is the Windows mechanism), NSIS installer (still CI-only).
 
 ## Never do
 - Never store passwords, cookies, or tokens in the repo. `.gitignore` blocks `node_modules/`, `dist/`, state files, and `firebase-config.json`.

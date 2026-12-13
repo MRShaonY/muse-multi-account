@@ -1,4 +1,4 @@
-# Muse Multi — v1.0.5 (Windows, final)
+# Muse Multi — v1.0.6 (Windows)
 
 10+ Muse accounts in one Windows window, behind one mandatory login. Split grid 1 / 4 / 6 / 9, priority, Allow brings to front, per-account Always Allow with 3/4/5-second delay, Always Allow All button, Firebase login + cloud profile sync (optional), Chrome + Mobile Live Companions, auto-update.
 
@@ -36,7 +36,7 @@
 
 ## Install (Windows)
 
-1. Download `Muse-Multi-Setup-1.0.5.exe` from the GitHub Releases page (or use the installer file given to you).
+1. Download `Muse-Multi-Setup-1.0.6.zip` (portable — unzip and run `Muse Multi.exe`) from the GitHub Releases page (or use the installer file given to you).
 2. Run it. If Windows SmartScreen appears (unsigned build): **More info → Run anyway** — normal for a self-built app. A code-signing certificate (~$200–400/year) would remove this warning; it is optional.
 3. First run: create your Muse Multi login (see Login above), then log in once per tile in Muse. After that the Muse logins persist, and each launch asks only for your Muse Multi login.
 
@@ -50,18 +50,21 @@ npm start
 ## Updating — your data is safe
 
 - Your data (Muse logins in the partitions, account list, settings, Always Allow flags, templates) lives in Electron **userData** (`%APPDATA%\Muse Multi`), separate from the app folder. Installing a newer version over the old one does NOT log you out and does NOT erase settings.
-- **Auto-update:** the app checks GitHub Releases on startup. When a new version is out, an **"Update available"** button appears in the top bar — click it and it downloads, then restarts into the new version. Settings → "Check for updates" checks on demand.
-- **Manual update:** download the new installer and run it over the old install. Same result.
+- **In-app update (v1.0.6):** the app checks GitHub Releases automatically (on startup, every 6 hours, and Settings → "Check for updates"). When a new version is out, an **"⬆ Update available"** button appears at the **top-right**. Nothing downloads or installs until **you click it** — then it downloads inside the app (progress shown), installs, and reopens by itself. No manual zip download. Your logins/settings and your `firebase-config.json` are preserved; if anything fails mid-install it rolls back to the previous version.
+- **Manual update:** unzip the new portable zip over the old folder (app closed first). Same result.
 - The ONLY ways to lose data: a full uninstall with "delete user data" ticked, or deleting `%APPDATA%\Muse Multi` by hand. Never change `persist:muse-<id>` partition names in an update — that would log that account out.
 
-## GitHub setup (for auto-update + source of truth)
+## Publishing an update release (for the in-app Update button)
 
-The user asked how to give the GitHub link. Steps (do this once, on github.com, signed in as the user):
-1. Create a **private** repo named **`muse-multi-account`** (New → Private → name `muse-multi-account`).
-2. In this folder: `git init` (if needed), `git add .`, `git commit -m "Muse Multi v1.0"`, `git remote add origin https://github.com/<YOUR-USERNAME>/muse-multi-account.git`, `git push -u origin main`.
-3. In `package.json`, change `"publish": { "owner": "YOUR_GITHUB_USERNAME", ... }` to your real GitHub username, then rebuild. Without this, auto-update cannot find releases — the app still works fully, it just cannot check for updates.
-4. To release an update: bump `version` in `package.json`, run `npm run build:win`, then upload the `dist/Muse-Multi-Setup-<version>.exe` (and the `latest.yml` in `dist/`) to a new GitHub Release. The app's auto-updater reads that release.
-5. Give the repo link to any agent that should update the app later — that repo is the single source of truth. Never keep two live copies.
+The repo is `MRShaonY/muse-multi-account`. The app checks its **GitHub Releases** (`releases/latest`) and downloads the asset named exactly **`Muse-Multi-Setup-<version>.zip`**.
+
+**Important:** the app checks without signing in, and GitHub hides private repos from signed-out requests (the API answers 404). So for the Update button to work, either make the repo **public** (it contains no secrets — `firebase-config.json` with real values is never committed) or host the zip at another public URL and point the checker there. Until then the app honestly reports "No update release found yet" in Settings and stays quiet — it never fakes "up to date".
+
+To publish a release (github.com, signed in as the owner, or via his Hermes agent):
+1. Bump `version` everywhere, build the portable zip (`npm run pack`, zip `dist/win-unpacked/` contents as `Muse-Multi-Setup-<version>.zip`).
+2. Repo → **Releases → Draft a new release** → tag `v<version>` (e.g. `v1.0.7`) → title `Muse Multi v<version>`.
+3. Attach `Muse-Multi-Setup-<version>.zip` as a release asset (exact name — the app looks for it).
+4. **Publish release.** Installed apps see it on their next check; the Update button appears top-right and installs only when clicked.
 
 ## Profile sync (optional — Firebase)
 
@@ -101,8 +104,16 @@ The user asked how to give the GitHub link. Steps (do this once, on github.com, 
 - 10 WebViews at once use real RAM; 16GB recommended. "Sleep inactive tiles" in the sidebar throttles background views.
 - Very fast activity across many accounts from one device can occasionally trigger Muse verification.
 - Unsigned installer shows SmartScreen on first run (see Install).
-- Auto-update needs the GitHub repo + a published release (see GitHub setup). Without it, the app works but cannot auto-update.
+- In-app update needs a published GitHub Release the app can see signed-out (public repo — see Publishing above). Without it, the app works fully and reports the check honestly in Settings.
 - Firebase sync and remote companions need the setup steps above; without them the app is local-only, which is the default.
+
+## What's new in v1.0.6
+
+- **Simple instant loading is back (like v1.0.0–v1.0.2).** Shown tiles load together and the page is visible as it loads — no waiting, no one-by-one queue, no content-verification gating (that v1.0.3/v1.0.4 layer was removed at the user's direction; it is the prime suspect for tiles spinning for minutes without showing). Background accounts load when first shown. Only a real failure (network error, crash, certificate mismatch, or a page that never finishes loading within 60 seconds) shows the plain-words error + Retry overlay.
+- **Top-right Update button + in-app update.** The app checks GitHub Releases automatically; when a newer version exists, "⬆ Update available" appears at the top-right. It installs ONLY when you click it — never auto-installs or auto-restarts. Download progress shows on the button; the app closes, installs with rollback safety, and reopens. Logins, settings and `firebase-config.json` are preserved.
+- **App log + better Diagnostics.** Every load (with timings), failure, login and update check is written to `%APPDATA%\Muse Multi\muse-multi.log`. Settings → Diagnostics shows the log path and recent entries; Copy diagnostics includes them.
+- **Stars fixed.** Starred accounts now survive restart (they were silently lost before) and sync with the profile.
+- Login gate, Firebase sync, Always Allow + Review → Approve, certificate message, simple UI: unchanged.
 
 ## What's new in v1.0.5
 
@@ -119,7 +130,8 @@ The user asked how to give the GitHub link. Steps (do this once, on github.com, 
 
 ## Files
 
-- `main.js` — window, views, grid layout, Allow engine, Always Allow + delay, queue, scheduler, companion server, auto-updater
+- `main.js` — window, views, grid layout, Allow engine, Always Allow + delay, queue, scheduler, companion server, in-app updater
+- `updater.js` / `updater-apply.js` — GitHub-Releases update check/download and the detached install step (backup + rollback)
 - `preload-allow.js` — inside each Muse view, watches for Allow/Approve buttons
 - `preload-ui.js` — safe IPC bridge for the UI window
 - `renderer/` — sidebar, topbar, tiles, panels, i18n (EN default, বাংলা, Mixed), dark/light
@@ -129,5 +141,5 @@ The user asked how to give the GitHub link. Steps (do this once, on github.com, 
 - `accounts.json` — account names/colors/groups/partitions only (NO passwords, NO cookies)
 - `firebase-config.json` — shipped empty placeholder; fill in your Web config to turn Firebase on (never commit a filled-in copy)
 - `firebase-config.example.json` — example Firebase config shape
-- `package.json` — Electron 32, electron-builder, electron-updater, `npm start` / `npm run build:win`
+- `package.json` — Electron 32, electron-builder, `npm start` / `npm run build:win`
 - `run.bat` — Windows double-click runner

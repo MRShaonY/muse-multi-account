@@ -1,0 +1,154 @@
+// Muse Multi — update apply step (v1.0.6). Plain Node, no Electron APIs:
+// main.js copies this file to a temp folder and spawns the app exe with
+// ELECTRON_RUN_AS_NODE=1 to run it, then quits. The exe itself is still
+// running (as this script), so replacing it relies on Windows allowing
+// a running exe/DLL to be RENAMED: locked files are renamed aside
+// (.update-old) before the new file is copied in.
+//
+// Steps: wait for the app process to exit → back up every file that will
+// be replaced into <install>/.update-backup-<version>/ → copy the staged
+// new files over the install folder → relaunch. Any failure mid-copy
+// restores the backup, so the app is never left half-updated.
+// Preserved (never overwritten when they already exist beside the exe):
+//   firebase-config.json — the user's real Firebase config; the release
+//                          zip ships an empty placeholder
+//   accounts.json        — account names/colors the user edited
+// userData (Muse logins, settings, login gate) lives elsewhere and is
+// never touched.
+'use strict';
+process.noAsar = true; // copying resources/app.asar must be a plain file copy,
+// not Electron's asar-archive-aware fs (which rejects it as 'Invalid package')
+const fs = require('fs');
+const path = require('path');
+const { spawn } = require('child_process');
+
+const args = {};
+for (let i = 2; i < process.argv.length; i += 2) {
+  args[process.argv[i].replace(/^--/, '')] = process.argv[i + 1];
+}
+const PID = Number(args.pid) || 0;
+const STAGING = args.staging;
+const INSTALL = args.install;
+const VERSION = args.version || 'new';
+const LOG = args.log;
+const PRESERVE = new Set(['firebase-config.json', 'accounts.json']);
+
+function log(msg) {
+  const line = `${new Date().toISOString()} [updater] ${msg}\n`;
+  try { if (LOG) fs.appendFileSync(LOG, line); } catch {}
+  try { process.stdout.write(line); } catch {}
+}
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+function pidAlive(pid) {
+  if (!pid) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+}
+function walk(dir, base, out) {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, e.name);
+    const rel = path.relative(base, full);
+    if (e.isDirectory()) walk(full, base, out);
+    else if (e.isFile()) out.push(rel);
+  }
+  return out;
+}
+function copyFileEnsured(src, dest) {
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.copyFileSync(src, dest);
+}
+
+function main() {
+  log(`apply start: version=${VERSION} staging=${STAGING} install=${INSTALL} pid=${PID}`);
+  if (!STAGING || !INSTALL || !fs.existsSync(STAGING) || !fs.existsSync(INSTALL)) {
+    log('ERROR: staging or install folder missing — nothing changed.');
+    process.exit(1);
+  }
+  // Wait for the app to exit (max ~60s) so its files unlock.
+  const deadline = Date.now() + 60000;
+  while (pidAlive(PID) && Date.now() < deadline) sleepSync(400);
+  if (pidAlive(PID)) {
+    log('ERROR: app did not exit within 60s — update not applied, nothing changed.');
+    process.exit(1);
+  }
+  sleepSync(600); // let Windows release file handles
+
+  const files = walk(STAGING, STAGING, []);
+  if (!files.length) {
+    log('ERROR: staging folder is empty — nothing changed.');
+    process.exit(1);
+  }
+  const backupDir = path.join(INSTALL, `.update-backup-${VERSION}`);
+  const replaced = []; // { rel, existed }
+  try {
+    // 1) Back up everything we are about to replace.
+    fs.rmSync(backupDir, { force: true, recursive: true });
+    for (const rel of files) {
+      const dest = path.join(INSTALL, rel);
+      const existed = fs.existsSync(dest);
+      if (existed) copyFileEnsured(dest, path.join(backupDir, rel));
+      replaced.push({ existed, rel });
+    }
+    log(`backed up ${replaced.filter(r => r.existed).length} existing files to ${backupDir}`);
+    // 2) Copy the new files over (preserving user config files).
+    let copied = 0;
+    let preserved = 0;
+    for (const rel of files) {
+      const dest = path.join(INSTALL, rel);
+      if (PRESERVE.has(path.basename(rel)) && path.dirname(rel) === '.' && fs.existsSync(dest)) {
+        preserved += 1;
+        continue;
+      }
+      // A locked file (the running exe/DLLs, antivirus scan) is renamed
+      // aside first — Windows allows renaming a running exe — then the
+      // new file copies in. Retries cover slow handle release.
+      let lastErr = null;
+      for (let attempt = 0; attempt < 10; attempt++) {
+        try { copyFileEnsured(path.join(STAGING, rel), dest); lastErr = null; break; } catch (e) {
+          lastErr = e;
+          try {
+            const aside = dest + '.update-old';
+            fs.rmSync(aside, { force: true });
+            fs.renameSync(dest, aside);
+            log(`renamed locked file aside: ${rel}`);
+          } catch {}
+          sleepSync(500);
+        }
+      }
+      if (lastErr) throw lastErr;
+      copied += 1;
+    }
+    log(`copied ${copied} files, preserved ${preserved} user config file(s)`);
+  } catch (e) {
+    log(`ERROR during copy: ${(e && e.message) || e} — rolling back from backup`);
+    for (const { existed, rel } of replaced) {
+      const dest = path.join(INSTALL, rel);
+      try {
+        if (existed) copyFileEnsured(path.join(backupDir, rel), dest);
+        else fs.rmSync(dest, { force: true });
+      } catch (e2) { log(`rollback could not restore ${rel}: ${(e2 && e2.message) || e2}`); }
+    }
+    log('rollback done — previous version restored');
+    relaunch();
+    process.exit(1);
+  }
+  log(`update to v${VERSION} applied OK (backup kept at ${backupDir})`);
+  relaunch();
+}
+
+function relaunch() {
+  try {
+    if (args['relaunch-cmd']) {
+      spawn(args['relaunch-cmd'], { detached: true, shell: true, stdio: 'ignore' }).unref();
+      log(`relaunched via command: ${args['relaunch-cmd']}`);
+    } else if (args.relaunch) {
+      spawn(args.relaunch, [], { cwd: INSTALL, detached: true, stdio: 'ignore' }).unref();
+      log(`relaunched ${args.relaunch}`);
+    }
+  } catch (e) {
+    log(`relaunch failed: ${(e && e.message) || e} — start Muse Multi manually`);
+  }
+}
+
+main();

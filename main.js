@@ -1,4 +1,4 @@
-// Muse Multi v1.0.5 — Windows Electron app (final).
+// Muse Multi v1.0.6 — Windows Electron app.
 // One isolated WebContentsView per Muse account, each with its own session
 // partition persist:muse-<id>. Logins live in the partition (Electron
 // userData), NOT in the app folder, so updating the app never logs anyone out.
@@ -11,8 +11,14 @@ const fs = require('fs');
 const crypto = require('crypto');
 const firebase = require('./firebase'); // Auth + Firestore REST (v1.0.5)
 const { buildProfile, sanitizeProfile } = require('./sync'); // profile shape
+const updater = require('./updater'); // in-app update via GitHub Releases (v1.0.6)
 
-const MUSE_URL = 'https://muse.ai';
+// Test hook (VM fake-Muse server); unset in normal use.
+const MUSE_URL = process.env.MUSE_MULTI_URL || 'https://muse.ai';
+// v1.0.6: one honest watchdog (env override only so VM tests can use a
+// short cap): a page that NEVER finishes loading within 60s shows Retry
+// instead of spinning forever. It never hides a loading page.
+const LOAD_CAP_MS = Number(process.env.MUSE_MULTI_LOAD_CAP_MS) || 60000;
 const SIDEBAR_W = 260;
 const TOPBAR_H = 52;
 const TILE_HEADER_H = 38;
@@ -133,7 +139,11 @@ let autoFocusedForAllow = {}; // id -> { layout } — the layout the app itself
 // tile they opened themselves.
 let companionToken = crypto.randomBytes(12).toString('hex');
 let companionServer = null;
-let autoUpdater = null;
+// v1.0.6 in-app update state, shown as the top-right Update button when
+// an update exists and honestly in Settings otherwise.
+let updateState = { lastCheckedAt: null, message: 'Not checked yet.', progress: null, status: 'idle', version: null };
+let updateNotifiedVersion = null;
+let updateCheckTimer = null;
 let settingsOpen = false; // v1.0.4: while the Settings modal is open,
 // the views must be hidden — a WebContentsView is a native overlay that
 // sits ON TOP of all renderer DOM, so a positioned view would cover the
@@ -197,7 +207,7 @@ function currentProfile() {
   return buildProfile({
     accounts: ACCOUNTS, alwaysAllow: [...alwaysAllow], autoFront, delays,
     language, layout, pinnedSets, priorityMode, priorityOrder,
-    sleepInactive, soundOn, templates, theme,
+    sleepInactive, soundOn, starred: [...starred], templates, theme,
     userId: firebaseSession ? firebaseSession.uid : loginId,
   });
 }
@@ -226,6 +236,7 @@ function applyDownloadedProfile(profile) {
   if (clean.language) language = clean.language;
   if (clean.theme) theme = clean.theme;
   if (clean.priorityMode) priorityMode = clean.priorityMode;
+  if (Array.isArray(clean.starred)) starred = new Set(clean.starred.filter(id => known.has(id)));
   // Local now equals remote: mark it uploaded so saveState() below does
   // not immediately send the same profile back (change-only uploads).
   lastUploadedProfileJson = profileJson(currentProfile());
@@ -297,50 +308,35 @@ async function syncProfileOnLogin() {
 }
 
 // ------------------------------------------------------------------ view load
-// ROUND 7 (v1.0.4) — blank-tile fix, second attempt. v1.0.3 did NOT solve
-// it on the user's PC (photo 2026-12-10 15:25: all four tiles still blank
-// white, no spinner, no error, no Retry — even though v1.0.3 hides the
-// view until it loads and shows an error on failure). Diagnosis from the
-// code + that photo:
-//   * The photo can only be status 'loaded' with the view positioned:
-//     'loading' would show the DOM spinner and 'failed' would show the
-//     DOM error + Retry — neither is visible, so the view IS on screen
-//     and its page is blank.
-//   * v1.0.3 positioned the view on did-finish-load, i.e. as soon as the
-//     HTML arrived — before the app had rendered anything. A JS-heavy
-//     SPA shell can sit blank for seconds (or forever, if a chunk stalls
-//     or the app never hydrates), and did-finish-load fires anyway.
-//   * The 4s blank check only measured body.innerText length (< 20).
-//     A shell can carry >= 20 chars of text (loading line, noscript,
-//     hidden text) while showing nothing, so the check passed and the
-//     view stayed positioned, blank, forever. The check also ran once
-//     only, silently returned when executeJavaScript threw, and silently
-//     skipped non-muse.ai URLs.
-//   * A crashed renderer shows blank white too, and fires
-//     'render-process-gone' — NOT did-fail-load. There was no handler
-//     for it at all.
-// So a view is NEVER positioned until its content is VERIFIED:
-//   status: 'loading'    — spinner visible, view hidden (0x0 bounds)
-//   status: 'verifying'  — page HTML arrived, still checking it has
-//                          rendered content; spinner visible, view hidden
-//   status: 'loaded'     — content verified, view positioned over tile
-//   status: 'failed'     — view hidden, tile shows the error + Retry
-// Verification runs at 2s, 5s and 10s after did-finish-load and checks
-// RENDERED content, not text alone: visible elements with non-zero size
-// (and real text or controls), body text length, and the app root having
-// children. Still blank at 10s, or unreadable at 10s, = FAILED with a
-// plain-words error + Retry. A renderer crash, a hung page, or a load
-// that never finishes is also a failure now, never a silent white tile.
-// Every timer is guarded by a load generation counter (loadGen): a new
-// load or a new did-finish-load bumps it, so stale timers from an older
-// round can never mark a newer page failed.
-let viewLoad = new Map(); // id -> { status, error, everLoaded, url, lastError, certInfo, probe, probeError, contentVerified, loadGen }
+// v1.0.6 — back to the SIMPLE instant loading of v1.0.0–v1.0.2, at the
+// user's explicit direction (2026-12-13): those versions opened
+// instantly, all tiles together, Muse login pages instant. The
+// v1.0.3/v1.0.4 "verified content" layer (view hidden until probes
+// confirmed rendered content) is REMOVED — it is the prime suspect for
+// tiles spinning 3–4 minutes on his Lenovo without ever showing, even
+// though muse.ai loaded fine in Chrome. A successfully loading page is
+// NEVER hidden by verification logic again.
+//
+// Model (v1.0.2): the WebContentsView is positioned IMMEDIATELY and the
+// page is visible as it loads; all shown tiles load together. The tile
+// header pill says "Loading…" until did-finish-load, then "✓ Loaded".
+// Only a REAL failure (did-fail-load, renderer crash/hang, or a page
+// that never finishes loading within 60s) hides the view and shows the
+// plain-words error + Retry overlay — including the certificate
+// issuer/subject message (v1.0.5). Background accounts load when first
+// shown; once loaded they stay loaded (background-throttled).
+// Statuses: 'sleeping' (not shown yet) → 'loading' → 'loaded' | 'failed'.
+let viewLoad = new Map(); // id -> { status, error, everLoaded, url, lastError, certInfo, loadGen, loadStartedAt }
 function viewLoadState(id) {
-  return viewLoad.get(id) || { certInfo: null, contentVerified: false, error: null, everLoaded: false, lastError: null, loadGen: 0, probe: null, probeError: null, status: 'loading', url: '' };
+  return viewLoad.get(id) || { certInfo: null, error: null, everLoaded: false, lastError: null, loadGen: 0, loadStartedAt: null, status: 'sleeping', url: '' };
 }
 function setViewLoad(id, status, error) {
   const prev = viewLoadState(id);
   viewLoad.set(id, { ...prev, error: error || null, everLoaded: prev.everLoaded || status === 'loaded', status });
+  if ((status === 'loaded' || status === 'failed') && prev.loadStartedAt) {
+    const secs = ((Date.now() - prev.loadStartedAt) / 1000).toFixed(1);
+    logEvent('view-load-settled', id, `load ${status} after ${secs}s${error ? ` — ${error}` : ''}`);
+  }
   pushState();
   layoutViews();
 }
@@ -348,13 +344,9 @@ function setViewLoad(id, status, error) {
 // user's PC every tile failed with ERR_CERT_COMMON_NAME_INVALID: the
 // certificate presented for muse.ai did not match muse.ai, which means
 // something on that PC or network is intercepting the connection (or the
-// PC clock is wrong). Telling him to "check your internet connection" was
-// wrong — the connection works, the certificate does not verify. The
-// bad certificate's subject/issuer (captured by the certificate-error
-// handler below) are shown so the interceptor can be named from a
-// screenshot. There is deliberately NO certificate bypass anywhere in
-// this app: accepting a mismatched certificate would expose every Muse
-// session to whoever is intercepting.
+// PC clock is wrong). The bad certificate's subject/issuer (captured by
+// the certificate-error handler) are shown so the interceptor can be
+// named from a screenshot. There is deliberately NO certificate bypass.
 function isCertError(description) {
   return typeof description === 'string' && description.startsWith('ERR_CERT_');
 }
@@ -371,102 +363,69 @@ function loadFailureMessage(id, description) {
   if (isCertError(description)) return certErrorMessage(id);
   return `Couldn't load muse.ai (${description || 'network error'}). Check your internet connection and press Retry.`;
 }
-// Start (or restart) a load for one view: fresh generation, spinner
-// visible, view hidden, old probes/errors forgotten. A load watchdog
-// marks the tile failed if the page never finishes loading at all.
-function beginViewLoad(id) {
-  const prev = viewLoadState(id);
-  const gen = (prev.loadGen || 0) + 1;
-  viewLoad.set(id, { certInfo: null, contentVerified: false, error: null, everLoaded: prev.everLoaded, lastError: null, loadGen: gen, probe: null, probeError: null, status: 'loading', url: '' });
+// Start (or restart) loading one tile NOW — all shown tiles together,
+// no queue, no gating. The view is positioned immediately (layoutViews)
+// and the page shows as it loads, exactly like v1.0.2. One honest
+// watchdog remains: a page that NEVER finishes loading within 60s is a
+// real failure and shows Retry instead of spinning forever. It never
+// hides or blocks a page that is loading successfully.
+function startLoad(id, force) {
+  const acc = ACCOUNTS.find(a => a.id === id);
+  if (!acc || !loggedIn) return;
+  const st = viewLoadState(id);
+  if (!force && ['loaded', 'loading', 'failed'].includes(st.status)) return;
+  const view = ensureView(acc);
+  const gen = (st.loadGen || 0) + 1;
+  viewLoad.set(id, { certInfo: null, error: null, everLoaded: st.everLoaded, lastError: null, loadGen: gen, loadStartedAt: Date.now(), status: 'loading', url: '' });
+  logEvent('view-load-start', id, 'load started (shown immediately, all tiles together)');
   pushState();
   layoutViews();
   setTimeout(() => {
-    const st = viewLoadState(id);
-    if (st.loadGen === gen && st.status === 'loading') {
-      setViewLoad(id, 'failed', 'Muse is taking too long to load (the page never finished loading). Check your internet connection and press Retry.');
-      logEvent('view-load-timeout', id, `Muse ${id}: page never finished loading within 20s — marked failed so the tile shows Retry`);
-    }
-  }, 20000);
-}
-// Probe the page for RENDERED content. Returns null when the page cannot
-// be read at all (renderer gone/hung). ok requires real visible content:
-// at least 3 visible elements carrying text or being controls, some body
-// text, and the app root actually having children. A loading shell (one
-// "Loading…" line, an empty React root) fails all three — the old
-// innerText-only check could be fooled by shell text, this cannot.
-const VERIFY_PROBE_JS = `(() => {
-  const body = document.body;
-  if (!body) return null;
-  let root = document.getElementById('__next') || document.querySelector('#root') || document.querySelector('main') || body;
-  if (root !== body && root.children.length === 0) root = body; // empty app root: scan the whole body instead
-  const text = (body.innerText || '').trim();
-  let visible = 0;
-  const els = root.querySelectorAll('button, a, input, select, textarea, img, h1, h2, h3, h4, p, li, span, div');
-  for (const el of els) {
-    const r = el.getBoundingClientRect();
-    if (r.width <= 2 || r.height <= 2) continue;
-    const t = (el.innerText || '').trim();
-    if (t.length > 0 || el.tagName === 'BUTTON' || el.tagName === 'A' || el.tagName === 'INPUT' || el.tagName === 'IMG') visible++;
-    if (visible >= 10) break;
-  }
-  return { childCount: root.children.length, ok: text.length >= 20 && visible >= 3 && root.children.length > 0, scrollH: body.scrollHeight, textLen: text.length, url: location.href, visible };
-})()`;
-const VERIFY_DELAYS = [2000, 5000, 10000]; // ms after did-finish-load
-function scheduleContentVerification(id) {
-  const st = viewLoadState(id);
-  const gen = (st.loadGen || 0) + 1; // new verification round
-  viewLoad.set(id, { ...st, loadGen: gen });
-  for (const delay of VERIFY_DELAYS) setTimeout(() => verifyContent(id, delay, gen), delay);
-  // Watchdog: if a probe itself hangs (renderer stuck mid-check), the
-  // 10s check never completes — fail the tile at 15s instead of leaving
-  // it on the spinner forever.
-  setTimeout(() => {
     const cur = viewLoadState(id);
-    if (cur.loadGen === gen && cur.status === 'verifying') {
-      setViewLoad(id, 'failed', 'Muse stopped responding while loading. Press Retry to reload it.');
-      logEvent('view-verify-timeout', id, `Muse ${id}: still verifying 15s after load — marked failed so the tile shows Retry`);
+    if (cur.loadGen === gen && cur.status === 'loading') {
+      logEvent('view-load-timeout', id, `page never finished loading within ${Math.round(LOAD_CAP_MS / 1000)}s — marked failed so the tile shows Retry`);
+      setViewLoad(id, 'failed', 'Muse is taking too long to load (the page never finished loading). Check your internet connection and press Retry.');
     }
-  }, 15000);
-}
-async function verifyContent(id, delayMs, gen) {
-  const view = views.get(id);
-  if (!view) return;
-  const st = viewLoadState(id);
-  if (st.status !== 'verifying' || st.loadGen !== gen) return; // stale round / already decided
-  let probe = null;
-  let probeError = null;
-  try {
-    probe = await view.webContents.executeJavaScript(VERIFY_PROBE_JS);
-  } catch (e) { probeError = String((e && e.message) || e); }
-  if (!views.get(id)) return;
-  const st2 = viewLoadState(id);
-  if (st2.status !== 'verifying' || st2.loadGen !== gen) return;
-  let url = st2.url;
-  try { url = view.webContents.getURL() || url; } catch {}
-  if (probe && probe.ok) {
-    viewLoad.set(id, { ...st2, contentVerified: true, error: null, everLoaded: true, probe: { ...probe, at: new Date().toISOString() }, probeError: null, status: 'loaded', url });
-    logEvent('view-content-verified', id, `Muse ${id}: content verified (${probe.visible} visible elements, ${probe.textLen} chars) — showing tile`);
-    pushState();
-    layoutViews();
-    return;
+  }, LOAD_CAP_MS);
+  try { view.webContents.loadURL(MUSE_URL); } catch (e) {
+    logEvent('view-load-failed', id, `loadURL threw: ${(e && e.message) || e}`);
+    setViewLoad(id, 'failed', 'Could not start loading Muse. Press Retry.');
   }
-  // Not verified yet — record the probe for Diagnostics and keep waiting
-  // until the 10s deadline. A probe that cannot run at all is also
-  // recorded (it usually means the renderer is gone or hung).
-  viewLoad.set(id, { ...st2, probe: probe ? { ...probe, at: new Date().toISOString() } : st2.probe, probeError: probeError || null, url });
+}
+// Wake every shown tile that has not loaded yet — all together, instantly.
+function syncTileLoading() {
+  if (!loggedIn) return;
+  for (const id of visibleIds()) {
+    if (viewLoadState(id).status === 'sleeping') startLoad(id);
+  }
   pushState();
-  if (delayMs >= 10000) {
-    const reason = probeError
-      ? 'Muse did not answer when checked (the page may have stopped). Press Retry to reload it.'
-      : `Muse loaded but the page is still empty after 10 seconds${probe ? ` (${probe.textLen} chars of text, ${probe.visible} visible elements)` : ''}. Check your internet connection and press Retry.`;
-    setViewLoad(id, 'failed', reason);
-    logEvent('view-blank', id, `Muse ${id}: no visible content 10s after load — marked failed so the tile shows Retry`);
-  }
+  layoutViews();
 }
+
 function defaultDelay(id) { return delays[id] || 5; }
+// v1.0.6 file logging: every event (load queue, failures with timings,
+// update checks, auth, allows) is appended with a timestamp to
+// userData/muse-multi.log so "check the logs, where is it stuck?" can
+// actually be answered. Rotates at ~1 MB. Settings → Diagnostics shows
+// the path + recent entries; Copy diagnostics includes them.
+let recentLogLines = []; // ring buffer for Diagnostics (last 60)
+function logFilePath() { return path.join(app.getPath('userData'), 'muse-multi.log'); }
+function writeLogLine(line) {
+  recentLogLines.push(line);
+  if (recentLogLines.length > 60) recentLogLines = recentLogLines.slice(-60);
+  try {
+    const p = logFilePath();
+    try {
+      if (fs.statSync(p).size > 1024 * 1024) fs.renameSync(p, p + '.old');
+    } catch {}
+    fs.appendFileSync(p, line + '\n');
+  } catch {}
+}
 function logEvent(type, id, text) {
-  history.unshift({ at: new Date().toISOString(), id: id || null, text: text || '', type });
+  const at = new Date().toISOString();
+  history.unshift({ at, id: id || null, text: text || '', type });
   if (history.length > 200) history = history.slice(0, 200);
+  writeLogLine(`${at} [${type}]${id ? ` Muse ${id}:` : ''} ${text || ''}`);
 }
 function applyStateObject(s) {
   const known = new Set(ACCOUNTS.map(a => a.id));
@@ -520,7 +479,7 @@ function saveState() {
     const data = JSON.stringify({
       activity, alwaysAllow: [...alwaysAllow], autoFront, delays, history,
       language, layout, pinnedSets, priorityMode, priorityOrder,
-      scheduled, sleepInactive, soundOn, starred, templates, theme,
+      scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
     }, null, 2);
     const tmp = statePath() + '.tmp';
     fs.writeFileSync(tmp, data);
@@ -568,7 +527,7 @@ function statePayload() {
       auth: authPayload(), delays: {}, focusedId, history: [], language, layout,
       needsAllow: [], noButton: {}, pinnedSets: { A: null, B: null, C: null },
       priorityMode, priorityOrder: [], queue: [], scheduled: [], sleepInactive,
-      soundOn, starred: [], templates: [], theme, version: app.getVersion(), viewLoad: {},
+      soundOn, starred: [], templates: [], theme, update: updateState, version: app.getVersion(), viewLoad: {}, diagnostics: { logPath: '', recentLog: [] },
     };
   }
   return {
@@ -580,8 +539,10 @@ function statePayload() {
     noButton,
     pinnedSets, priorityMode, priorityOrder, queue: queue.map(q => ({ at: q.at, id: q.id, snoozedUntil: q.snoozedUntil })),
     scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
+    update: updateState,
     version: app.getVersion(),
-    viewLoad: Object.fromEntries([...viewLoad.entries()].map(([id, v]) => [id, { certInfo: v.certInfo, contentVerified: v.contentVerified, error: v.error, lastError: v.lastError, probe: v.probe, status: v.status, url: v.url }])),
+    diagnostics: { logPath: logFilePath(), recentLog: recentLogLines.slice(-30) },
+    viewLoad: Object.fromEntries([...viewLoad.entries()].map(([id, v]) => [id, { certInfo: v.certInfo, error: v.error, lastError: v.lastError, status: v.status, url: v.url }])),
   };
 }
 function pushState() { if (win) win.webContents.send('state', statePayload()); }
@@ -599,16 +560,15 @@ function layoutViews() {
     const v = views.get(acc.id);
     if (!v) continue;
     const idx = ids.indexOf(acc.id);
-    // Only a view whose content has been VERIFIED is positioned on
-    // screen. Anything else (loading, verifying, failed, or not visible)
-    // stays hidden (0x0 bounds) so the tile shows its spinner / error +
-    // Retry instead of a blank white page. See viewLoad above (v1.0.4):
-    // 'loaded' now means verified-loaded — a blank shell can never be
-    // positioned, however far its load events got. Views are also hidden
-    // while the Settings modal is open: a WebContentsView sits on top of
-    // ALL renderer DOM, so a positioned view would cover the modal
-    // (found by testing, 1.0.4). Before login no views exist at all.
-    if (idx === -1 || settingsOpen || !loggedIn || viewLoadState(acc.id).status !== 'loaded') {
+    // v1.0.2 instant model (restored in v1.0.6): a shown tile's view is
+    // positioned IMMEDIATELY, loading or loaded — the page is visible as
+    // it loads, never gated by verification. Only a failed tile hides
+    // its view so the error + Retry overlay shows, and views hide while
+    // the Settings modal is open (a WebContentsView sits on top of ALL
+    // renderer DOM and would cover the modal). Before login no views
+    // exist at all.
+    const st = viewLoadState(acc.id).status;
+    if (idx === -1 || settingsOpen || !loggedIn || st === 'failed' || st === 'sleeping') {
       v.setBounds({ x: 0, y: 0, width: 0, height: 0 });
       try { v.webContents.setBackgroundThrottling(true); } catch {}
       continue;
@@ -626,48 +586,34 @@ function layoutViews() {
   pushState();
 }
 
-function createView(acc) {
+// Views are created when an account is first shown (background accounts
+// load when shown); startLoad owns loading. Shown tiles all load
+// together, instantly, like v1.0.2.
+function ensureView(acc) {
+  const existing = views.get(acc.id);
+  if (existing) return existing;
   const ses = session.fromPartition(acc.partition);
   ses.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36');
   const view = new WebContentsView({
     webPreferences: { contextIsolation: true, partition: acc.partition, preload: path.join(__dirname, 'preload-allow.js') },
   });
-  beginViewLoad(acc.id);
-  view.webContents.loadURL(MUSE_URL);
-  // Loading state tracking (v1.0.4 blank-tile fix). did-start-loading
-  // only re-shows the spinner when the view has never loaded or is
-  // recovering from a failure — a normal in-page navigation must not
-  // flash the spinner over a working page.
-  view.webContents.on('did-start-loading', () => {
-    const st = viewLoadState(acc.id);
-    if (!st.everLoaded || st.status === 'failed') setViewLoad(acc.id, 'loading');
-  });
+  try { view.setBackgroundColor('#0f1115'); } catch {} // dark until first paint, no white flash
+  // Simple load tracking (v1.0.2 model): the view is already on screen;
+  // did-finish-load just flips the pill to Loaded. A failed tile stays
+  // failed until Retry (did-start-loading never resurrects it).
   view.webContents.on('did-finish-load', () => {
-    // Do NOT show the view yet — the HTML has arrived but the app may
-    // not have rendered anything (v1.0.3 positioned it here and a blank
-    // shell stayed on screen forever). Verify real content first; the
-    // view stays hidden and the tile shows its spinner until then.
-    // Two guards (found by testing, v1.0.4): (1) when a navigation
-    // FAILS, Chromium shows an internal error page
-    // (chrome-error://chromewebdata/) and fires did-finish-load for it
-    // AFTER did-fail-load — without this guard the error page would
-    // overwrite the failure with 'verifying' and the tile would sit on
-    // the spinner for 10s before failing with the wrong message. (2) If
-    // this navigation already failed (did-fail-load ran), stay failed.
     const st = viewLoadState(acc.id);
-    if (st.status === 'failed') return;
+    if (st.status === 'failed') return; // error page finishing after did-fail-load
     let url = '';
     try { url = view.webContents.getURL() || ''; } catch {}
     if (url.startsWith('chrome-error://')) {
       setViewLoad(acc.id, 'failed', loadFailureMessage(acc.id, (st.lastError && st.lastError.description) || 'the page failed to load'));
-      logEvent('view-load-failed', acc.id, `Muse ${acc.id}: error page shown (${url}) — kept failed so the tile shows Retry`);
+      logEvent('view-load-failed', acc.id, `error page shown (${url}) — kept failed so the tile shows Retry`);
       return;
     }
-    setViewLoad(acc.id, 'verifying');
-    try { viewLoad.set(acc.id, { ...viewLoadState(acc.id), url }); } catch {}
-    pushState();
+    viewLoad.set(acc.id, { ...viewLoadState(acc.id), url });
+    setViewLoad(acc.id, 'loaded');
     flushOfflineQueue(acc.id);
-    scheduleContentVerification(acc.id);
   });
   // A failed load used to stay blank white forever with no error at all.
   // Now the tile shows a plain-words error + Retry. Only the main frame
@@ -689,11 +635,11 @@ function createView(acc) {
     logEvent('view-crashed', acc.id, `Muse ${acc.id}: renderer gone (${(details && details.reason) || 'unknown reason'})`);
   });
   // A hung renderer: fail the tile (with Retry) while it is still
-  // loading/verifying. A verified page that hangs later keeps showing
-  // (frozen, but visible) — the user can press the tile reload button.
+  // loading. A loaded page that hangs later keeps showing (frozen, but
+  // visible) — the user can press the tile reload button.
   view.webContents.on('unresponsive', () => {
     const st = viewLoadState(acc.id);
-    if (st.status === 'loading' || st.status === 'verifying') {
+    if (st.status === 'loading') {
       setViewLoad(acc.id, 'failed', 'Muse stopped responding while loading. Press Retry to reload it.');
       logEvent('view-unresponsive', acc.id, `Muse ${acc.id}: renderer unresponsive during load — marked failed so the tile shows Retry`);
     } else {
@@ -719,10 +665,13 @@ let appEntered = false;
 function enterApp() {
   if (appEntered) return;
   appEntered = true;
-  for (const acc of ACCOUNTS) createView(acc);
+  // v1.0.6: shown tiles load together, instantly, like v1.0.2;
+  // background accounts load when first shown.
+  logEvent('app-entered', null, `entered app v${app.getVersion()} — ${visibleIds().length} tiles shown and loading together; ${ACCOUNTS.length - visibleIds().length} accounts load when shown`);
+  syncTileLoading();
   startScheduler();
   startCompanion();
-  setupAutoUpdater();
+  startUpdateChecker();
   layoutViews();
   pushState();
   if (win) {
@@ -883,7 +832,7 @@ function addAccount(name) {
   ACCOUNTS.push(acc);
   priorityOrder.push(id);
   saveAccounts(); saveState();
-  if (win) createView(acc);
+  syncTileLoading(); // sleeps until shown (v1.0.6)
   layoutViews();
   logEvent('account-added', id, `${acc.name} added`);
   return acc;
@@ -894,6 +843,7 @@ function removeAccount(id) {
   if (idx === -1) return false;
   const acc = ACCOUNTS[idx];
   removeView(id);
+  viewLoad.delete(id);
   ACCOUNTS.splice(idx, 1);
   priorityOrder = priorityOrder.filter(x => x !== id);
   alwaysAllow.delete(id);
@@ -1119,6 +1069,7 @@ async function returnToChatAfterApprove(id, via) {
     returnedToGrid = true;
   }
   logEvent('approve-returned', id, `${acc ? acc.name : 'Muse ' + id} approved (${via}) — ${wentBack ? 'went back to the chat' : 'no history to go back to, page left as-is'}${returnedToGrid ? '; returned to grid view' : ''}`);
+  syncTileLoading();
   layoutViews();
 }
 
@@ -1299,6 +1250,7 @@ async function handleAllow(id, simulated) {
     if (!(layout === 1 && focusedId === id)) autoFocusedForAllow[id] = { layout };
     focusedId = id; layout = 1;
   }
+  syncTileLoading();
   layoutViews();
   if (win) win.webContents.send('allow-needed', { id, simulated });
   notify(`${acc.name} needs Allow`, `${acc.name} is asking for Allow.`);
@@ -1362,45 +1314,95 @@ function startScheduler() {
 }
 
 // ------------------------------------------------------------- auto-update
-// electron-updater, GitHub Releases as the source. It only works once the
-// GitHub repo exists and a release is published (see README "GitHub setup").
-// Until then every check fails quietly and the app keeps working offline.
-function setupAutoUpdater() {
-  try {
-    const { autoUpdater } = require('electron-updater');
-    autoUpdater.autoDownload = false;
-    autoUpdater.autoInstallOnAppQuit = true;
-    autoUpdater.on('update-available', (info) => {
-      if (win) win.webContents.send('update-available', { version: info.version });
-      notify('Update available', `Muse Multi ${info.version} is available. Click Update in the top bar.`);
-    });
-    autoUpdater.on('update-downloaded', () => {
-      if (win) win.webContents.send('update-downloaded', {});
-    });
-    autoUpdater.on('error', () => { /* no repo yet / offline — silent */ });
-    autoUpdater.checkForUpdates().catch(() => {});
-    autoUpdater.on('update-not-available', () => {});
-    global.__autoUpdater = autoUpdater;
-  } catch (e) {
-    console.error('auto-updater unavailable:', e.message);
+// v1.0.6 in-app update (user requirement 2026-12-13: no manual zip
+// downloads; an Update option appears at the TOP-RIGHT when an update
+// exists; one click updates inside the app). The portable build cannot
+// use electron-updater, so updater.js checks GitHub Releases, downloads
+// the Muse-Multi-Setup-<version>.zip asset with progress, verifies its
+// size, extracts it, and hands over to updater-apply.js (detached, from
+// temp copies) which waits for this app to exit, backs up, copies over
+// the install folder, rolls back on failure, and relaunches. userData
+// and an existing firebase-config.json/accounts.json are preserved.
+// Checked on entry, every 6 hours, and from Settings. No release yet /
+// offline / private repo (GitHub API 404s unauthenticated) stays quiet
+// in the main UI and is stated honestly in Settings — never "up to date"
+// when the check did not actually succeed.
+function setUpdateState(patch) {
+  updateState = { ...updateState, ...patch };
+  pushState();
+}
+async function checkUpdates(manual) {
+  if (updateState.status === 'downloading' || updateState.status === 'applying') return;
+  setUpdateState({ status: 'checking' });
+  const res = await updater.checkForUpdate(app.getVersion());
+  const at = new Date().toISOString();
+  if (res.status === 'available') {
+    setUpdateState({ lastCheckedAt: at, message: `Version ${res.version} is available. Click "Update available" at the top-right to update inside the app.`, progress: null, status: 'available', version: res.version, asset: res.asset });
+    logEvent('update-available', null, `v${res.version} available (${res.asset.name}, ${res.asset.size} bytes)`);
+    if (updateNotifiedVersion !== res.version) {
+      updateNotifiedVersion = res.version;
+      notify('Update available', `Muse Multi v${res.version} is available. Click Update at the top-right of the app.`);
+    }
+  } else if (res.status === 'up-to-date') {
+    setUpdateState({ lastCheckedAt: at, message: `You are up to date (v${app.getVersion()}).`, progress: null, status: 'up-to-date', version: null });
+    logEvent('update-check', null, `up to date (latest release v${res.version})`);
+  } else if (res.status === 'no-release') {
+    setUpdateState({ lastCheckedAt: at, message: 'No update release found yet. (If a release was published, the GitHub repo must be public for the app to see it without sign-in — see HANDOVER.)', progress: null, status: 'no-release', version: null });
+    logEvent('update-check', null, 'no release found (none published yet, or repo is private so the API returns 404)');
+  } else {
+    setUpdateState({ lastCheckedAt: at, message: `Update check failed: ${res.message || 'unknown error'}`, progress: null, status: 'error', version: null });
+    logEvent('update-check-failed', null, res.message || 'unknown error');
   }
+  if (manual) logEvent('update-check', null, 'manual check from Settings');
 }
-function checkForUpdates() {
-  const au = global.__autoUpdater;
-  if (!au) { if (win) win.webContents.send('update-status', { status: 'unavailable' }); return; }
-  au.checkForUpdates().then(r => {
-    if (!r || !r.updateInfo) { if (win) win.webContents.send('update-status', { status: 'up-to-date' }); return; }
-    if (win) win.webContents.send('update-status', { status: 'available', version: r.updateInfo.version });
-  }).catch(() => { if (win) win.webContents.send('update-status', { status: 'unavailable' }); });
+function startUpdateChecker() {
+  setTimeout(() => checkUpdates(false), 5000);
+  if (updateCheckTimer) clearInterval(updateCheckTimer);
+  updateCheckTimer = setInterval(() => checkUpdates(false), 6 * 60 * 60 * 1000);
 }
-function downloadUpdate() {
-  const au = global.__autoUpdater;
-  if (!au) return;
-  au.downloadUpdate().catch(() => {});
-}
-function quitAndInstall() {
-  const au = global.__autoUpdater;
-  if (au) au.quitAndInstall(false, true);
+async function installUpdate() {
+  if (updateState.status !== 'available' || !updateState.asset) return;
+  const version = updateState.version;
+  const asset = updateState.asset;
+  const installDir = process.env.MUSE_MULTI_INSTALL_DIR || path.dirname(app.getPath('exe'));
+  if (!app.isPackaged && !process.env.MUSE_MULTI_INSTALL_DIR) {
+    setUpdateState({ message: 'In-app update works in the packaged app (the zip build), not in this dev run.', status: 'error' });
+    return;
+  }
+  const tmp = fs.mkdtempSync(path.join(require('os').tmpdir(), 'muse-multi-dl-'));
+  const zipPath = path.join(tmp, asset.name);
+  const stagingDir = path.join(tmp, 'staging');
+  try {
+    setUpdateState({ message: `Downloading v${version}…`, progress: 0, status: 'downloading' });
+    logEvent('update-download', null, `downloading ${asset.name} (${asset.size} bytes)`);
+    let lastPct = -1;
+    await updater.downloadAsset(asset, zipPath, (received, total) => {
+      const pct = total ? Math.floor((received / total) * 100) : null;
+      if (pct !== null && pct !== lastPct) { lastPct = pct; setUpdateState({ progress: pct }); }
+    });
+    logEvent('update-download', null, 'download complete, size verified — extracting');
+    setUpdateState({ message: `Extracting v${version}…`, progress: 100, status: 'downloading' });
+    await updater.extractZip(zipPath, stagingDir);
+    const root = updater.findStagingRoot(stagingDir);
+    setUpdateState({ message: `Installing v${version} — the app will close and reopen by itself…`, progress: null, status: 'applying' });
+    logEvent('update-apply', null, `handing over to updater-apply (install=${installDir}) and quitting`);
+    updater.spawnApply({
+      exePath: app.getPath('exe'),
+      installDir,
+      logPath: logFilePath(),
+      pid: process.pid,
+      relaunchCmd: process.env.MUSE_MULTI_RELAUNCH_CMD || null,
+      stagingDir: root,
+      version,
+    });
+    saveState();
+    setTimeout(() => app.quit(), 600);
+  } catch (e) {
+    const msg = `Update failed: ${(e && e.message) || e} Nothing was changed — click Update to try again.`;
+    setUpdateState({ message: msg, progress: null, status: 'available' });
+    logEvent('update-failed', null, msg);
+    notify('Update failed', msg);
+  }
 }
 
 // ------------------------------------------------- companion (local server)
@@ -1447,19 +1449,20 @@ function onApp(channel, fn) {
 }
 ipcMain.on('create-login', (_e, d) => { handleCreateLogin(d); });
 ipcMain.on('login', (_e, d) => { handleLogin(d); });
-onApp('set-layout', (_e, n) => { layout = n; saveState(); layoutViews(); });
+onApp('set-layout', (_e, n) => { layout = n; saveState(); syncTileLoading(); layoutViews(); });
 onApp('focus-account', (_e, id) => {
   focusedId = id;
   if (layout !== 1 && !visibleIds().includes(id)) layout = 1;
+  syncTileLoading(); // wake it if it was sleeping (v1.0.6)
   layoutViews();
   clearAllow(id);
   if (win) win.webContents.send('allow-cleared', id);
 });
-onApp('set-priority', (_e, order) => { priorityOrder = order; saveState(); layoutViews(); });
+onApp('set-priority', (_e, order) => { priorityOrder = order; saveState(); syncTileLoading(); layoutViews(); });
 onApp('set-priority-mode', (_e, mode) => { priorityMode = mode; applyAutoPriority(); saveState(); layoutViews(); });
 onApp('toggle-auto-front', (_e, v) => { autoFront = v; saveState(); layoutViews(); });
 onApp('toggle-sound', (_e, v) => { soundOn = v; saveState(); layoutViews(); });
-onApp('toggle-sleep', (_e, v) => { sleepInactive = v; saveState(); layoutViews(); });
+onApp('toggle-sleep', (_e, v) => { sleepInactive = v; saveState(); syncTileLoading(); layoutViews(); });
 onApp('toggle-always-allow', (_e, { id, value }) => {
   if (value) { alwaysAllow.add(id); maybeStartPendingCountdown(id); }
   else { alwaysAllow.delete(id); cancelCountdown(id, true); }
@@ -1496,13 +1499,8 @@ onApp('snooze-allow', (_e, { id, minutes }) => {
 });
 onApp('simulate-allow', (_e, id) => { handleAllow(id, true); });
 onApp('reload-account', (_e, id) => {
-  const view = views.get(id);
-  if (!view) return;
-  // Fresh load (not a plain reload): after a failed load, reload() can
-  // just re-show the error page. Show the spinner while it loads, and
-  // verify the content before showing the tile (v1.0.4).
-  beginViewLoad(id);
-  try { view.webContents.loadURL(MUSE_URL); } catch { view.webContents.reload(); }
+  logEvent('view-reload-requested', id, 'Retry/reload pressed');
+  startLoad(id, true);
 });
 onApp('add-account', (_e, name) => { const acc = addAccount(name); if (win && acc) win.webContents.send('account-added', { id: acc.id, name: acc.name }); });
 onApp('remove-account', (_e, id) => { const ok = removeAccount(id); if (win) win.webContents.send('account-removed', { id, ok }); });
@@ -1511,13 +1509,13 @@ onApp('star-account', (_e, { id, value }) => { if (value) starred.add(id); else 
 onApp('save-set', (_e, { name, ids }) => { pinnedSets[name] = ids; saveState(); layoutViews(); });
 onApp('load-set', (_e, name) => {
   const ids = pinnedSets[name];
-  if (Array.isArray(ids) && ids.length) { priorityOrder = [...ids, ...priorityOrder.filter(x => !ids.includes(x))]; saveState(); layoutViews(); }
+  if (Array.isArray(ids) && ids.length) { priorityOrder = [...ids, ...priorityOrder.filter(x => !ids.includes(x))]; saveState(); syncTileLoading(); layoutViews(); }
 });
-onApp('reset-priority', () => { priorityOrder = ACCOUNTS.map(a => a.id); saveState(); layoutViews(); });
-onApp('reset-layout', () => { layout = 4; focusedId = priorityOrder[0]; saveState(); layoutViews(); });
+onApp('reset-priority', () => { priorityOrder = ACCOUNTS.map(a => a.id); saveState(); syncTileLoading(); layoutViews(); });
+onApp('reset-layout', () => { layout = 4; focusedId = priorityOrder[0]; saveState(); syncTileLoading(); layoutViews(); });
 onApp('reset-all', () => {
   priorityOrder = ACCOUNTS.map(a => a.id); layout = 4; alwaysAllow.clear();
-  saveState(); layoutViews();
+  saveState(); syncTileLoading(); layoutViews();
 });
 onApp('add-template', (_e, text) => { if (text && text.trim()) { templates.push(text.trim().slice(0, 500)); saveState(); layoutViews(); } });
 onApp('remove-template', (_e, idx) => { templates.splice(idx, 1); saveState(); layoutViews(); });
@@ -1553,9 +1551,10 @@ onApp('popout-account', (_e, id) => {
   popout.loadURL(MUSE_URL);
   popout.on('closed', () => { popout = null; });
 });
-onApp('check-for-updates', () => checkForUpdates());
-onApp('download-update', () => downloadUpdate());
-onApp('quit-and-install', () => quitAndInstall());
+onApp('check-for-updates', () => checkUpdates(true));
+onApp('install-update', () => installUpdate());
+onApp('download-update', () => installUpdate()); // legacy channel name
+onApp('quit-and-install', () => installUpdate()); // legacy channel name
 onApp('get-companion-info', () => {
   if (win) win.webContents.send('companion-info', { port: COMPANION_PORT, token: companionToken, url: `http://localhost:${COMPANION_PORT}` });
 });

@@ -98,7 +98,7 @@ body[data-theme="light"] .tile-head button { background: #fff; color: #1a1d23; b
    WebContentsView never covers, so the user can always see what the app
    thinks is happening with this tile. */
 .tile-head span.tile-status { flex: 0 0 auto; min-width: 0; font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 20px; white-space: nowrap; }
-.tile-status.loading, .tile-status.verifying { background: #33270d; color: #fbbf24; }
+.tile-status.loading { background: #33270d; color: #fbbf24; }
 .tile-status.loaded { background: #0f2e1a; color: #4ade80; }
 .tile-status.failed { background: #3f1010; color: #f87171; }
 .q-approve { background: var(--green); color: #fff; border: 0; padding: 4px 12px; border-radius: 7px; cursor: pointer; font-weight: 700; font-size: 12px; }
@@ -142,7 +142,7 @@ body[data-theme="light"] #autoLog, body[data-theme="light"] #debugBox, body[data
 /* Diagnostics table (v1.0.4): one row per account — URL, load state,
    content-verified + probe numbers, last error. */
 #diagBox { font-size: 12px; }
-.diag-head, .diag-row { display: grid; grid-template-columns: 64px 1fr 76px 150px 1fr; gap: 8px; padding: 4px 0; border-bottom: 1px solid #1e2230; word-break: break-all; }
+.diag-head, .diag-row { display: grid; grid-template-columns: 64px 1fr 76px 1fr; gap: 8px; padding: 4px 0; border-bottom: 1px solid #1e2230; word-break: break-all; }
 .diag-head { font-weight: 700; color: #8b93a5; }
 #autoLog > div, #debugBox > div, #activityBox > div, #historyBox > div, #schedList > div { padding: 3px 0; border-bottom: 1px solid #1e2230; }
 body[data-theme="light"] #autoLog > div, body[data-theme="light"] #debugBox > div, body[data-theme="light"] #activityBox > div, body[data-theme="light"] #historyBox > div, body[data-theme="light"] #schedList > div { border-color: #eceef2; }
@@ -166,3 +166,7 @@ body[data-theme="light"] .auth-box { background: #ffffff; border-color: #e2e5ec;
 .auth-box .linklike { background: none; border: 0; color: var(--accent); cursor: pointer; font-size: 13px; margin-top: 8px; padding: 4px; }
 .auth-box .linklike:hover { text-decoration: underline; }
 .diag-sync { font-size: 12px; padding: 4px 0 8px; opacity: 0.9; }
+.tile-status.sleeping { background: #23262e; color: #9aa3b2; }
+#updateBtn:disabled { opacity: 0.75; cursor: default; }
+#logBox { font-family: ui-monospace, Consolas, monospace; font-size: 11px; max-height: 220px; overflow: auto; }
+.log-line { padding: 1px 0; border-bottom: 1px solid #1a1e28; word-break: break-all; }

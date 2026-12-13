@@ -1,4 +1,4 @@
-// Muse Multi v1.0.5 renderer — login gate, simple main screen, Settings panel.
+// Muse Multi v1.0.6 renderer — login gate, simple main screen, Settings panel.
 // English-first, EN / বাংলা / Mixed switcher. All state comes from
 // main.js via the 'state' event; this file only renders.
 'use strict';
@@ -34,7 +34,8 @@ let state = {
   focusedId: 1, history: [], language: 'en', layout: 4, needsAllow: [],
   pinnedSets: { A: null, B: null, C: null }, priorityMode: 'hybrid', priorityOrder: [],
   queue: [], scheduled: [], sleepInactive: false, soundOn: true, starred: [], templates: [], theme: 'dark',
-  viewLoad: {},
+  viewLoad: {}, update: { status: 'idle', version: null, progress: null, message: '', lastCheckedAt: null },
+  diagnostics: { logPath: '', recentLog: [] },
 };
 // Login gate UI state: 'create' (first run) or 'login'. Null = follow the
 // main process (create when no login exists yet, login otherwise). The
@@ -126,7 +127,7 @@ function tileStatusText(vl) {
   // happening with this tile — v1.0.4.
   if (vl.status === 'loaded') return '✓ Loaded';
   if (vl.status === 'failed') return '✗ Failed';
-  if (vl.status === 'verifying') return 'Checking page…';
+  if (vl.status === 'sleeping') return 'Sleeping';
   return 'Loading…';
 }
 
@@ -144,7 +145,7 @@ function tileBodyHtml(id) {
       <button data-act="retry">↻ Retry</button></div>`;
   }
   if (vl.status === 'loaded') return `<div>Muse is running in this tile.</div>`;
-  if (vl.status === 'verifying') return `<div class="spinner"></div><div>Page loaded — checking it shows content…</div>`;
+  if (vl.status === 'sleeping') return `<div>Sleeping — loads when shown.</div>`;
   return `<div class="spinner"></div><div>Loading Muse…</div>`;
 }
 
@@ -160,7 +161,7 @@ function renderGrid() {
     const tEl = document.createElement('div');
     tEl.className = 'tile' + (need ? ' needs-allow' : '');
     tEl.innerHTML = `<div class="tile-head"><span class="dot" style="background:${colorForId(id)}"></span><b>${nameFor(id)}</b>
-      <span class="tile-status ${vl.status}" title="${vl.status === 'failed' ? (vl.error || '').replace(/"/g, '&quot;') : vl.status === 'loaded' ? 'Content verified' : ''}">${tileStatusText(vl)}</span>
+      <span class="tile-status ${vl.status}" title="${vl.status === 'failed' ? (vl.error || '').replace(/"/g, '&quot;') : ''}">${tileStatusText(vl)}</span>
       <span>${cd !== undefined ? `Auto-allow in ${cd}s… ` : state.noButton && state.noButton[id] ? (state.noButton[id].message || 'No Allow button found — reply in the chat') : need ? 'Allow needed — approve it' : 'muse.ai — separate login'}</span>
       ${cd !== undefined ? '<button data-act="cancel">Cancel auto-allow</button>' : need ? '<button data-act="approve" class="approve">Approve</button>' : ''}
       <label class="aa-wrap tile-aa" title="Always Allow"><input type="checkbox" class="aa-check" ${aa ? 'checked' : ''} /><span class="aa-label">Always Allow</span></label>
@@ -185,6 +186,24 @@ function renderGrid() {
   });
 }
 
+// Top-right Update button (v1.0.6): appears only when an update exists
+// (or is downloading/installing). One click updates inside the app —
+// no manual zip download. Settings shows the honest check result.
+function renderUpdate() {
+  const u = state.update || {};
+  const btn = $('updateBtn');
+  const show = ['available', 'downloading', 'applying'].includes(u.status);
+  btn.classList.toggle('hidden', !show);
+  btn.disabled = u.status === 'downloading' || u.status === 'applying';
+  if (u.status === 'available') btn.textContent = `⬆ Update available — v${u.version} · Click to update`;
+  else if (u.status === 'downloading') btn.textContent = `Downloading update… ${u.progress ?? 0}%`;
+  else if (u.status === 'applying') btn.textContent = 'Installing update — app will reopen…';
+  const st = $('updateStatus');
+  if (st) {
+    const checked = u.lastCheckedAt ? ` (checked ${new Date(u.lastCheckedAt).toLocaleTimeString()})` : '';
+    st.textContent = u.status === 'checking' ? 'Checking…' : `${u.message || ''}${checked}`;
+  }
+}
 function renderTop() {
   const btn = $('aaAllBtn');
   const st = aaState();
@@ -200,6 +219,7 @@ function renderTop() {
   $('autoFront').checked = state.autoFront;
   $('soundOn').checked = state.soundOn;
   $('sleepOn').checked = state.sleepInactive;
+  renderUpdate();
   $('loggedInAs').textContent = state.auth && state.auth.loginId
     ? `Logged in as ${state.auth.loginId}${state.auth.firebase ? ' (Firebase)' : ''}`
     : '';
@@ -291,15 +311,19 @@ function renderDiagnostics() {
   if (!box) return;
   const rows = state.accounts.map(a => {
     const vl = loadStateFor(a.id);
-    const probe = vl.probe || {};
     const err = vl.lastError ? `${vl.lastError.code ?? ''} ${vl.lastError.description || ''}`.trim() : '—';
     const cert = certText(vl);
-    const verified = vl.contentVerified ? 'yes' : 'no';
-    const probeTxt = probe.textLen !== undefined ? ` (${probe.textLen} chars, ${probe.visible} visible, root ${probe.childCount} children)` : '';
-    return `<div class="diag-row"><b>${a.name}</b><span>${vl.url || '—'}</span><span>${vl.status}</span><span>${verified}${probeTxt}</span><span>${err}${cert ? '<br>' + cert : ''}</span></div>`;
+    return `<div class="diag-row"><b>${a.name}</b><span>${vl.url || '—'}</span><span>${vl.status}</span><span>${err}${cert ? '<br>' + cert : ''}</span></div>`;
   }).join('');
   const sync = state.auth && state.auth.syncStatus ? `<div class="diag-sync">${state.auth.syncStatus}</div>` : '';
-  box.innerHTML = sync + `<div class="diag-head"><span>Account</span><span>URL</span><span>Load state</span><span>Content verified</span><span>Last error</span></div>` + rows;
+  box.innerHTML = sync + `<div class="diag-head"><span>Account</span><span>URL</span><span>Load state</span><span>Last error</span></div>` + rows;
+  const logBox = $('logBox');
+  if (logBox) {
+    const d = state.diagnostics || {};
+    const lines = (d.recentLog || []).slice(-30);
+    logBox.innerHTML = `<div class="hint">Log file: ${d.logPath || '—'}</div>` +
+      (lines.length ? lines.map(l => `<div class="log-line">${l.replace(/</g, '&lt;')}</div>`).join('') : '<div>No log entries yet.</div>');
+  }
 }
 
 // Everything that used to fill the main screen now lives in the Settings
@@ -391,10 +415,12 @@ $('sleepOn').onchange = (e) => window.museMulti.toggleSleep(e.target.checked);
 $('copyDiagBtn').onclick = async () => {
   const lines = state.accounts.map(a => {
     const vl = loadStateFor(a.id);
-    return `${a.name}: url=${vl.url || '—'} state=${vl.status} verified=${vl.contentVerified ? 'yes' : 'no'} probe=${vl.probe ? JSON.stringify(vl.probe) : '—'} lastError=${vl.lastError ? JSON.stringify(vl.lastError) : '—'} cert=${vl.certInfo ? JSON.stringify(vl.certInfo) : '—'} error=${vl.error || '—'}`;
+    return `${a.name}: url=${vl.url || '—'} state=${vl.status} lastError=${vl.lastError ? JSON.stringify(vl.lastError) : '—'} cert=${vl.certInfo ? JSON.stringify(vl.certInfo) : '—'} error=${vl.error || '—'}`;
   });
   const sync = state.auth && state.auth.syncStatus ? `\n${state.auth.syncStatus}` : '';
-  const text = `Muse Multi v${state.version || ''} diagnostics — ${new Date().toISOString()}${sync}\n` + lines.join('\n');
+  const d = state.diagnostics || {};
+  const logTxt = `\nLog file: ${d.logPath || '—'}\nRecent log:\n${(d.recentLog || []).join('\n')}`;
+  const text = `Muse Multi v${state.version || ''} diagnostics — ${new Date().toISOString()}${sync}\n` + lines.join('\n') + logTxt;
   let done = false;
   try { await navigator.clipboard.writeText(text); done = true; } catch {}
   if (!done) {
@@ -459,7 +485,7 @@ $('authToggle').onclick = () => {
 };
 $('popoutBtn').onclick = () => window.museMulti.popoutAccount(state.focusedId);
 $('checkUpdateBtn').onclick = () => { $('updateStatus').textContent = 'Checking…'; window.museMulti.checkForUpdates(); };
-$('updateBtn').onclick = () => { window.museMulti.downloadUpdate(); $('updateBtn').textContent = 'Downloading update…'; };
+$('updateBtn').onclick = () => { window.museMulti.installUpdate(); };
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && settingsOpen) { closeSettings(); return; }
   if (e.key === 'Escape' && state.layout === 1) window.museMulti.setLayout(4);
@@ -539,18 +565,8 @@ window.museMulti.onAlwaysAllowChanged((d) => {
   if (!d.value) state.alwaysAllow = state.alwaysAllow.filter(x => x !== d.id);
   render();
 });
-window.museMulti.onUpdateAvailable((d) => {
-  $('updateBtn').classList.remove('hidden');
-  $('updateBtn').textContent = `Update available — v${d.version} · Click to update`;
-});
-window.museMulti.onUpdateDownloaded(() => {
-  $('updateBtn').textContent = 'Update downloaded — Restart to install';
-  $('updateBtn').onclick = () => window.museMulti.quitAndInstall();
-});
-window.museMulti.onUpdateStatus((d) => {
-  $('updateStatus').textContent = d.status === 'up-to-date' ? 'You are up to date.' : d.status === 'available' ? `Version ${d.version} available.` : 'Update check unavailable — GitHub repo not set up yet (see README).';
-  if (d.status === 'available') $('updateBtn').classList.remove('hidden');
-});
+// Update state arrives with every state push (state.update); the old
+// one-off update events are no longer sent by main.
 window.museMulti.onCompanionInfo((d) => {
   $('companionBox').innerHTML = `Open on any phone/laptop on this network: <b>${d.url}</b><br>Token (paste it there): <code>${d.token}</code><br><span class="hint">Work runs on this PC — the companion only shows and controls it. From outside home, use Tailscale or a Cloudflare Tunnel to this port (${d.port}). Firebase cloud sync is separate and optional.</span>`;
 });
