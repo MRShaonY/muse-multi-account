@@ -1,6 +1,6 @@
-# Muse Multi — Handover for any Muse agent (v1.0.7, Windows)
+# Muse Multi — Handover for any Muse agent (v1.0.8, Windows)
 
-Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.7. 10+ Muse accounts in one window behind one mandatory login, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
+Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.8. 10+ Muse accounts in one window behind one mandatory login, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
 
 ## Single source of truth
 - GitHub private repo (user chose GitHub, 2026-12-09). Proposed name: **`muse-multi-account`**. Repo does NOT exist yet — see README "GitHub setup" for the exact steps. This folder is the repo root.
@@ -245,3 +245,28 @@ Live test on the user's PC (2026-12-14 00:21–00:22): two real approval cards a
 - Route mode (permission = separate route): two cycles, return via [history.back#1, stale-card-refresh]; cycle 2 approved ~8.6s after cycle 1.
 - Login gate created via UI in both runs; 4 tiles loaded together (loadSettled 6 panel / 10 route incl. return navigations). node --check all JS.
 - Deliverables: Muse-Multi-Setup-1.0.7-firebase.zip (real config beside exe, verified inside), Muse-Multi-Setup-1.0.7.zip (PLAIN release asset, placeholder config — user/Hermes publishes as GitHub release v1.0.7; connector cannot create releases), source zip. This is the first version meant to arrive via the in-app Update button once the release is published.
+
+
+## Version 1.0.8 (2026-12-14) — prefer "Always allow" when Muse offers it (one improvement)
+
+User requirement (2026-12-14 00:46): approval cards often show an Always allow toggle/option beside Allow; the app clicked plain Allow every time, so the same approval kept coming back. Required: if an Always Allow option exists use it, otherwise plain Allow.
+
+### Implementation (`clickApproval()` in main.js; both paths + manual Approve)
+- One approval clicker used by direct-Allow and Review → permission page, and by the manual Approve button (same `tryAutoAllow`).
+- Strict own-label matching as before (innerText / aria-label / title / input value, plus aria-labelledby target and associated/wrapping `<label>` for toggles): a toggle/button matches only when its label contains BOTH "always" and "allow" (< 60 chars). "Always" alone or "allow" alone never matches the toggle. Shadow DOMs + same-origin iframes pierced.
+- Toggle/switch/checkbox OFF -> click it ON, verify state changed (checked / aria-checked / aria-pressed / data-state) with up to ~1s polling and one retry, re-find Allow (card may re-render), then click Allow/Approve. If it still will not turn ON, nothing is approved (no silent plain approve) and the failure is logged.
+- Toggle already ON -> approve only, toggle never touched. Toggle state unreadable -> not clicked (it might already be ON), plain approve.
+- Separate "Always allow" button -> clicked instead of plain Allow. A button carrying toggle state (aria-checked/aria-pressed/role switch/checkbox) is treated as a toggle, never as an action button.
+- No Always allow control -> plain Allow/Approve exactly as before. Toggle alone with no Allow/Approve action is not an approval.
+- Path logged per approval in `muse-multi.log`: `[allow-path: always-allow-toggle-on | always-allow-button | plain-allow]`, also stored in the auto-allow log entries. Return-to-chat (v1.0.7), fingerprint suppression, instant loading, login + Firebase, Update button: unchanged.
+- Preload detection unchanged: an "Always allow" button already matches the approve kind, and a toggle beside Allow is flagged via the Allow button.
+
+### Testing (VM Xvfb + CDP, fake-Muse variants; muse.ai proxy-blocked on VM, NOT proven — user confirms on PC)
+- Login gate + instant loading regression: 0 page loads before login; after creating login via UI, 4 tiles loaded at 569/620/626/635 ms after the click (66 ms spread — together, no queue).
+- (a) Direct Allow + Always allow toggle OFF: toggle clicked ON (stateAfter true), then Allow clicked with toggleState true, back on chat. Log: `[allow-path: always-allow-toggle-on]`.
+- (b) Separate Always allow button: that button clicked, plain Allow never clicked, back on chat. Log: `[allow-path: always-allow-button]`.
+- (c) Allow only: plain Allow clicked, back on chat. Log: `[allow-path: plain-allow]`.
+- (d) Review -> permission page with Always allow toggle: two consecutive cycles, each Review -> toggle ON -> Approve (toggleState true), tile back on chat after each (return via history.back steps + Escape + loadURL of remembered chat). Log: two `review-then-approve` + `[allow-path: always-allow-toggle-on]` lines.
+- (e) Toggle already ON: zero toggle clicks, Allow clicked with toggleState true — never turned off.
+- node --check all JS; fresh asar verified (1.0.8, clickApproval markers, placeholder config). Sign step fails on VM after pack as before; portable zip is the deliverable.
+- Deliverables: Muse-Multi-Setup-1.0.8-firebase.zip (real config beside exe, verified inside), Muse-Multi-Setup-1.0.8.zip (PLAIN release asset, placeholder config — parent publishes release v1.0.8 via the custom.github-releases connector), source zip.

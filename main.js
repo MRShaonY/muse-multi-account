@@ -1,4 +1,4 @@
-// Muse Multi v1.0.7 — Windows Electron app.
+// Muse Multi v1.0.8 — Windows Electron app.
 // One isolated WebContentsView per Muse account, each with its own session
 // partition persist:muse-<id>. Logins live in the partition (Electron
 // userData), NOT in the app folder, so updating the app never logs anyone out.
@@ -907,18 +907,16 @@ function notify(title, body) {
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
 // Click ONE approval control inside one account's Muse page.
-// kind 'approve' matches a control whose OWN label (innerText, aria-label,
-// title, or input value) *contains* "allow" or "approve" (label < 60
-// chars). kind 'review' matches a control whose OWN label is exactly
-// "review" — the Review control is a text link, so <a> is a candidate for
-// review only. STRICT matcher (keep in sync with preload-allow.js): no
-// bare <a> links for approve, no textContent of wrapping elements, no
-// "confirm" / "waiting for approval" phrase match. The scan pierces open
-// shadow DOMs and same-origin iframes, because the permission card may be
-// rendered inside either. The click dispatches a full pointer sequence
-// (not just el.click()) so frameworks that gate on pointerdown also
-// react. Returns the clicked control's label, or null when no matching
-// control was found.
+// kind 'review' matches a control whose OWN label is exactly "review" —
+// the Review control is a text link, so <a> is a candidate for review
+// only. STRICT matcher (keep in sync with preload-allow.js): no bare
+// <a> links for approve, no textContent of wrapping elements, no
+// "confirm" / "waiting for approval" phrase match. The scan pierces
+// open shadow DOMs and same-origin iframes, because the permission
+// card may be rendered inside either. The click dispatches a full
+// pointer sequence (not just el.click()) so frameworks that gate on
+// pointerdown also react. Returns the clicked control's label, or null
+// when no matching control was found.
 async function clickControl(id, kind) {
   const view = views.get(id);
   if (!view) return null;
@@ -966,31 +964,205 @@ async function clickControl(id, kind) {
   } catch { return null; }
 }
 
+// Click the approval action, preferring "Always allow" when Muse
+// offers it (v1.0.8, user requirement 2026-12-14): approval cards
+// often show an Always allow toggle/option beside plain Allow, and
+// clicking plain Allow every time makes the same request come back.
+//   - Always allow toggle/switch/checkbox OFF -> turn it ON, verify
+//     the state changed when readable, then click Allow/Approve.
+//   - Toggle already ON -> click Allow/Approve only. NEVER toggle it
+//     off. A toggle whose state cannot be read is not clicked either,
+//     for the same reason.
+//   - Separate "Always allow" button -> click that instead of plain
+//     Allow.
+//   - No Always allow control -> plain Allow/Approve, exactly as
+//     before.
+// Matching stays strict: the control's OWN label (innerText,
+// aria-label, title, input value, aria-labelledby target, or its
+// associated/wrapping <label>) must contain BOTH "always" and
+// "allow" (< 60 chars). "Always" alone or "allow" alone never matches
+// the toggle. Shadow DOMs and same-origin iframes are pierced, as in
+// clickControl. Returns { clicked, path, label, ... } where path is
+// 'always-allow-toggle-on' | 'always-allow-button' | 'plain-allow',
+// or null when no approval action exists on the page.
+async function clickApproval(id) {
+  const view = views.get(id);
+  if (!view) return null;
+  try {
+    return await view.webContents.executeJavaScript(`(async () => {
+      const BUTTON_SEL = 'button, [role="button"], input[type="button"], input[type="submit"]';
+      const TOGGLE_SEL = '[role="switch"], [role="checkbox"], input[type="checkbox"], ' +
+        'button[aria-checked], button[aria-pressed], [role="button"][aria-checked], [role="button"][aria-pressed]';
+      const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+      function visible(el) {
+        if (!el || !el.getClientRects || el.getClientRects().length === 0) return false;
+        try {
+          const cs = (el.ownerDocument.defaultView || window).getComputedStyle(el);
+          if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+        } catch {}
+        return true;
+      }
+      function labelsOf(el) {
+        const out = [el.innerText, el.getAttribute('aria-label'), el.getAttribute('title'), el.value];
+        const labelledBy = el.getAttribute('aria-labelledby');
+        if (labelledBy) {
+          for (const ref of labelledBy.split(/\\s+/)) {
+            const target = el.ownerDocument.getElementById(ref);
+            if (target) out.push(target.innerText);
+          }
+        }
+        if (el.labels) for (const lab of el.labels) out.push(lab.innerText);
+        const wrap = el.closest ? el.closest('label') : null;
+        if (wrap) out.push(wrap.innerText);
+        return out;
+      }
+      function ownLabel(el, test) {
+        if (!visible(el)) return '';
+        for (const v of labelsOf(el)) {
+          const s = (v || '').trim().replace(/\\s+/g, ' ').toLowerCase();
+          if (s.length > 0 && s.length < 60 && test(s)) return s;
+        }
+        return '';
+      }
+      const isAlwaysAllow = (s) => s.includes('always') && s.includes('allow');
+      const isPlainApprove = (s) => (s.includes('allow') || s.includes('approve')) && !isAlwaysAllow(s);
+      function stateOf(el) {
+        if (typeof el.checked === 'boolean' && (el.type === 'checkbox' || el.getAttribute('role') === 'checkbox' || el.getAttribute('role') === 'switch')) return el.checked;
+        for (const attr of ['aria-checked', 'aria-pressed', 'aria-selected']) {
+          const v = el.getAttribute(attr);
+          if (v === 'true') return true;
+          if (v === 'false') return false;
+        }
+        for (const attr of ['data-state', 'data-checked', 'data-selected']) {
+          const v = (el.getAttribute(attr) || '').toLowerCase();
+          if (['checked', 'true', 'on', 'selected', 'active'].includes(v)) return true;
+          if (['unchecked', 'false', 'off', 'unselected', 'inactive'].includes(v)) return false;
+        }
+        return null; // unreadable — never click, it might already be ON
+      }
+      function collect(root, found) {
+        if (!root || !root.querySelectorAll) return;
+        for (const el of root.querySelectorAll(TOGGLE_SEL)) {
+          const label = ownLabel(el, isAlwaysAllow);
+          if (label && !found.toggle) found.toggle = { el, label };
+        }
+        for (const el of root.querySelectorAll(BUTTON_SEL)) {
+          // A button carrying toggle state is handled as a toggle above,
+          // never as a plain action button.
+          const isToggle = el.hasAttribute('aria-checked') || el.hasAttribute('aria-pressed') ||
+            el.getAttribute('role') === 'switch' || el.getAttribute('role') === 'checkbox';
+          if (isToggle) continue;
+          if (!found.alwaysButton) {
+            const label = ownLabel(el, isAlwaysAllow);
+            if (label) { found.alwaysButton = { el, label }; continue; }
+          }
+          if (!found.plain) {
+            const label = ownLabel(el, isPlainApprove);
+            if (label) found.plain = { el, label };
+          }
+        }
+        for (const el of root.querySelectorAll('*')) {
+          if (el.shadowRoot) collect(el.shadowRoot, found);
+        }
+      }
+      function scan() {
+        const found = { toggle: null, alwaysButton: null, plain: null };
+        collect(document, found);
+        if (!found.toggle && !found.alwaysButton && !found.plain) {
+          for (const f of document.querySelectorAll('iframe')) {
+            try { if (f.contentDocument) collect(f.contentDocument, found); } catch {}
+            if (found.toggle || found.alwaysButton || found.plain) break;
+          }
+        }
+        return found;
+      }
+      function clickEl(el) {
+        try { el.focus(); } catch {}
+        for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+          try { el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window })); } catch {}
+        }
+        try { el.click(); } catch {}
+      }
+      const found = scan();
+      // Separate Always allow button: that IS the approval action.
+      if (found.alwaysButton) {
+        clickEl(found.alwaysButton.el);
+        return { clicked: true, path: 'always-allow-button', label: found.alwaysButton.label };
+      }
+      if (!found.plain) return null; // toggle alone is not an approval action
+      if (found.toggle) {
+        const before = stateOf(found.toggle.el);
+        if (before === false) {
+          clickEl(found.toggle.el);
+          let after = stateOf(found.toggle.el);
+          for (let i = 0; i < 10 && after !== true; i++) { await sleep(100); after = stateOf(found.toggle.el); }
+          if (after !== true) {
+            // Still readable as OFF: one retry, then give up rather than
+            // silently plain-approving against the user's preference.
+            clickEl(found.toggle.el);
+            for (let i = 0; i < 10 && after !== true; i++) { await sleep(100); after = stateOf(found.toggle.el); }
+          }
+          if (after !== true) {
+            return { clicked: false, path: 'always-allow-toggle-on', label: found.plain.label,
+              toggleLabel: found.toggle.label, toggleStateBefore: before, toggleStateAfter: after, toggleFailed: true };
+          }
+          // The toggle click may have re-rendered the card; re-find Allow.
+          const again = scan();
+          const target = again.plain || found.plain;
+          clickEl(target.el);
+          return { clicked: true, path: 'always-allow-toggle-on', label: target.label,
+            toggleLabel: found.toggle.label, toggleStateBefore: before, toggleStateAfter: after };
+        }
+        // Already ON (or unreadable): approve only, never touch the toggle.
+        clickEl(found.plain.el);
+        return { clicked: true, path: before === true ? 'always-allow-toggle-on' : 'plain-allow',
+          label: found.plain.label, toggleLabel: found.toggle.label,
+          toggleStateBefore: before, toggleStateAfter: before };
+      }
+      clickEl(found.plain.el);
+      return { clicked: true, path: 'plain-allow', label: found.plain.label };
+    })()`);
+  } catch { return null; }
+}
+
 // Two-stage auto-allow. Muse's approval UI is "A task needs review" +
 // a "Review" link: clicking Review opens the approval detail, which then
 // shows Approve/Decline buttons (proven by user photos, 2026-12-10 —
 // the old matcher only knew "allow"/"approve", so it never saw Review
 // and the app said "No Allow waiting" while the user approved manually).
-//   Stage 1: click an Allow/Approve button directly if one is visible.
+//   Stage 1: approve directly if a control is visible, preferring
+//            Always allow (v1.0.8 clickApproval).
 //   Stage 2: otherwise click "Review", then poll up to ~5s (first check
-//   after ~1.5s so the detail has time to render) for an Approve button
-//   and click it.
-// Returns { clicked, stage, label, reviewLabel? } where stage is
-// 'approve' | 'review-then-approve' | 'review-opened' | 'none'.
-// 'review-opened' means Review was clicked but no Approve button
-// appeared within 5s — the request stays flagged, it is NOT cleared.
+//            after ~1.5s so the detail has time to render) and approve
+//            the same way.
+// Returns { clicked, stage, label, allowPath, reviewLabel? } where stage
+// is 'approve' | 'review-then-approve' | 'review-opened' | 'none' and
+// allowPath is 'always-allow-toggle-on' | 'always-allow-button' |
+// 'plain-allow'. 'review-opened' means Review was clicked but no
+// Approve button appeared within 5s — the request stays flagged, it
+// is NOT cleared.
 async function tryAutoAllow(id) {
   await waitForReturnToFinish(id); // approve -> return -> next request, in order
   await captureChatReturnState(id); // remember the chat BEFORE clicking Review
-  const approveLabel = await clickControl(id, 'approve');
-  if (approveLabel) return { clicked: true, label: approveLabel, stage: 'approve' };
+  const direct = await clickApproval(id);
+  if (direct && direct.clicked) {
+    return { clicked: true, label: direct.label, stage: 'approve', allowPath: direct.path, toggleLabel: direct.toggleLabel || null };
+  }
+  if (direct && direct.toggleFailed) {
+    return { clicked: false, label: direct.label, stage: 'none', allowPath: direct.path, toggleFailed: true };
+  }
   const reviewLabel = await clickControl(id, 'review');
   if (!reviewLabel) return { clicked: false, label: null, stage: 'none' };
   const deadline = Date.now() + 5000;
   await sleep(1500);
   while (Date.now() < deadline) {
-    const label = await clickControl(id, 'approve');
-    if (label) return { clicked: true, label, reviewLabel, stage: 'review-then-approve' };
+    const res = await clickApproval(id);
+    if (res && res.clicked) {
+      return { clicked: true, label: res.label, reviewLabel, stage: 'review-then-approve', allowPath: res.path, toggleLabel: res.toggleLabel || null };
+    }
+    if (res && res.toggleFailed) {
+      return { clicked: false, label: res.label, reviewLabel, stage: 'review-opened', allowPath: res.path, toggleFailed: true };
+    }
     await sleep(500);
   }
   return { clicked: false, label: reviewLabel, reviewClicked: true, stage: 'review-opened' };
@@ -1329,7 +1501,7 @@ async function manualApprove(id) {
   const res = await tryAutoAllow(id);
   const clicked = res.clicked;
   const acc = ACCOUNTS.find(a => a.id === id);
-  autoAllowLog.push({ at: new Date().toISOString(), clicked, delay: 0, id, label: res.label || null, manual: true, stage: res.stage });
+  autoAllowLog.push({ allowPath: res.allowPath || null, at: new Date().toISOString(), clicked, delay: 0, id, label: res.label || null, manual: true, stage: res.stage });
   if (autoAllowLog.length > 50) autoAllowLog = autoAllowLog.slice(-50);
   if (clicked) {
     if (acc) acc.needsAllow = false;
@@ -1340,7 +1512,7 @@ async function manualApprove(id) {
     delete pendingAllowFingerprint[id];
     cancelCountdown(id, true);
     touchActivity(id, 'allow');
-    logEvent('manual-approved', id, `${acc ? acc.name : 'Muse ' + id} approved manually${res.stage === 'review-then-approve' ? ' (Review clicked, then Approve clicked)' : ' (button clicked)'}`);
+    logEvent('manual-approved', id, `${acc ? acc.name : 'Muse ' + id} approved manually${res.stage === 'review-then-approve' ? ' (Review clicked, then Approve clicked)' : ' (button clicked)'} [allow-path: ${res.allowPath || 'plain-allow'}]`);
     saveState();
     if (win) win.webContents.send('manual-approve-result', { clicked: true, id, label: res.label, stage: res.stage });
     layoutViews();
@@ -1361,7 +1533,7 @@ async function manualApprove(id) {
       ? 'Review opened — no Approve button appeared yet; approve it in the chat'
       : null;
     noButton[id] = { at: new Date().toISOString(), buttons, message };
-    logEvent('manual-approve-failed', id, `${acc ? acc.name : 'Muse ' + id} — Approve pressed but ${res.stage === 'review-opened' ? 'Review was clicked and no Approve button appeared within 5s' : 'no Allow/Review button was found in the Muse page'}. Visible buttons: ${buttons.length ? buttons.join(' | ') : '(none found)'}`);
+    logEvent('manual-approve-failed', id, `${acc ? acc.name : 'Muse ' + id} — Approve pressed but ${res.toggleFailed ? 'the Always allow toggle would not turn on, so nothing was approved' : res.stage === 'review-opened' ? 'Review was clicked and no Approve button appeared within 5s' : 'no Allow/Review button was found in the Muse page'} [allow-path: ${res.allowPath || 'none'}]. Visible buttons: ${buttons.length ? buttons.join(' | ') : '(none found)'}`);
     saveState();
     if (win) win.webContents.send('manual-approve-result', { buttons, clicked: false, id, message, stage: res.stage });
     if (win) win.webContents.send('auto-allow-failed', { buttons, id, message, stage: res.stage });
@@ -1410,7 +1582,7 @@ function cancelCountdown(id, silent) {
 async function finishAutoAllow(id, delaySec) {
   const res = await tryAutoAllow(id);
   const clicked = res.clicked;
-  autoAllowLog.push({ at: new Date().toISOString(), clicked, delay: delaySec, id, label: res.label || null, stage: res.stage });
+  autoAllowLog.push({ allowPath: res.allowPath || null, at: new Date().toISOString(), clicked, delay: delaySec, id, label: res.label || null, stage: res.stage });
   if (autoAllowLog.length > 50) autoAllowLog = autoAllowLog.slice(-50);
   const acc = ACCOUNTS.find(a => a.id === id);
   if (clicked) {
@@ -1421,7 +1593,7 @@ async function finishAutoAllow(id, delaySec) {
     if (pendingAllowFingerprint[id]) lastApprovedFingerprint[id] = pendingAllowFingerprint[id];
     delete pendingAllowFingerprint[id];
     touchActivity(id, 'allow');
-    logEvent('auto-allowed', id, `${acc ? acc.name : 'Muse ' + id} auto-allowed after ${delaySec}s${res.stage === 'review-then-approve' ? ' (Review clicked, then Approve clicked)' : ''}`);
+    logEvent('auto-allowed', id, `${acc ? acc.name : 'Muse ' + id} auto-allowed after ${delaySec}s${res.stage === 'review-then-approve' ? ' (Review clicked, then Approve clicked)' : ''} [allow-path: ${res.allowPath || 'plain-allow'}]`);
     saveState();
     if (win) win.webContents.send('auto-allowed', { at: autoAllowLog[autoAllowLog.length - 1].at, clicked, delay: delaySec, id, label: res.label, stage: res.stage });
     layoutViews();
@@ -1445,7 +1617,7 @@ async function finishAutoAllow(id, delaySec) {
     ? 'Review opened — no Approve button appeared yet; approve it in the chat'
     : null;
   noButton[id] = { at: new Date().toISOString(), buttons, message };
-  logEvent('auto-allow-no-button', id, `${acc ? acc.name : 'Muse ' + id} — auto-allow found no button${res.stage === 'review-opened' ? ' (Review was clicked, no Approve appeared within 5s)' : ''}. Visible buttons: ${buttons.length ? buttons.join(' | ') : '(none found)'}`);
+  logEvent('auto-allow-no-button', id, `${acc ? acc.name : 'Muse ' + id} — auto-allow ${res.toggleFailed ? 'found the Always allow toggle but it would not turn on, so nothing was approved' : 'found no button'}${res.stage === 'review-opened' && !res.toggleFailed ? ' (Review was clicked, no Approve appeared within 5s)' : ''} [allow-path: ${res.allowPath || 'none'}]. Visible buttons: ${buttons.length ? buttons.join(' | ') : '(none found)'}`);
   // Make the failure visible in the app, not just in the log: show the
   // banner with the Approve button so the user can approve manually.
   if (win) win.webContents.send('auto-allow-failed', { buttons, id, message, stage: res.stage });

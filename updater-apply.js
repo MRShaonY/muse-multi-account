@@ -1,4 +1,4 @@
-// Muse Multi — update apply step (v1.0.7). Plain Node, no Electron APIs:
+// Muse Multi — update apply step (v1.0.6). Plain Node, no Electron APIs:
 // main.js copies this file to a temp folder and spawns the app exe with
 // ELECTRON_RUN_AS_NODE=1 to run it, then quits. The exe itself is still
 // running (as this script), so replacing it relies on Windows allowing

@@ -1,4 +1,4 @@
-# Muse Multi — v1.0.7 (Windows)
+# Muse Multi — v1.0.8 (Windows)
 
 10+ Muse accounts in one Windows window, behind one mandatory login. Split grid 1 / 4 / 6 / 9, priority, Allow brings to front, per-account Always Allow with 3/4/5-second delay, Always Allow All button, Firebase login + cloud profile sync (optional), Chrome + Mobile Live Companions, auto-update.
 
@@ -19,6 +19,7 @@
 ## Always Allow (the main feature)
 
 - Per-account toggle, default OFF. Turn it ON once for an account and every time that account asks Allow, the app waits the chosen delay (3, 4 or 5 seconds, default 5s) and clicks the Allow button automatically — **only when Muse actually shows a real Allow/Approve button**. A countdown shows in the tile and you can Cancel that one auto-allow.
+- **"Always allow" is preferred when Muse offers it (v1.0.8):** approval cards often show an Always allow toggle/option beside plain Allow. The app now uses it: an OFF Always allow toggle is turned ON first (and verified), then Allow is clicked; a separate "Always allow" button is clicked instead of plain Allow; with no Always allow option it clicks plain Allow exactly as before. A toggle that is already ON is never touched. This stops the same approval coming back again and again. Which path was taken is logged (`allow-path: always-allow-toggle-on / always-allow-button / plain-allow` in `muse-multi.log`). The manual Approve button follows the same preference.
 - **What auto-allow CANNOT do:** answer a question Muse asks in plain text. If Muse writes "Was this you? ... I won't do anything until your answer comes" and waits for a typed reply, there is no button to click — nothing can be auto-approved, and the app now says so plainly on the tile and in the queue ("No Allow button found — reply in the chat") instead of leaving "needs Allow" hanging. The same applies to the manual Approve button: it reports "no button found" instead of failing silently.
 - Big **Always Allow All** button in the top toolbar: one click turns Always Allow ON for ALL accounts (green, ON · 10/10), click again to turn all OFF (grey, OFF · 0/10). If only some are ON it shows PARTIAL (amber).
 - Every auto-allow is logged with time and delay (Auto-Allow log panel). If the button is not found (Muse changed its UI), it falls back to the manual Allow flow and notifies you.
@@ -36,7 +37,7 @@
 
 ## Install (Windows)
 
-1. Download `Muse-Multi-Setup-1.0.7.zip` (portable — unzip and run `Muse Multi.exe`) from the GitHub Releases page (or use the installer file given to you).
+1. Download `Muse-Multi-Setup-1.0.8.zip` (portable — unzip and run `Muse Multi.exe`) from the GitHub Releases page (or use the installer file given to you).
 2. Run it. If Windows SmartScreen appears (unsigned build): **More info → Run anyway** — normal for a self-built app. A code-signing certificate (~$200–400/year) would remove this warning; it is optional.
 3. First run: create your Muse Multi login (see Login above), then log in once per tile in Muse. After that the Muse logins persist, and each launch asks only for your Muse Multi login.
 
@@ -106,6 +107,11 @@ To publish a release (github.com, signed in as the owner, or via his Hermes agen
 - Unsigned installer shows SmartScreen on first run (see Install).
 - In-app update needs a published GitHub Release the app can see signed-out (public repo — see Publishing above). Without it, the app works fully and reports the check honestly in Settings.
 - Firebase sync and remote companions need the setup steps above; without them the app is local-only, which is the default.
+
+## What's new in v1.0.8
+
+- **Always allow is preferred when Muse offers it (the one improvement).** If an approval card shows an Always allow toggle, the app turns it ON (verified) and then clicks Allow; if it shows a separate "Always allow" button, that is clicked instead of plain Allow; if there is no Always allow option, plain Allow is clicked exactly as before. An already-ON toggle is never switched off. Works in both approval paths (direct Allow in chat and Review → permission page) and for the manual Approve button. The path taken is logged per approval. Return-to-chat after approve (v1.0.7) is unchanged.
+- Everything else unchanged: instant loading, login + Firebase, Always Allow per-account toggles/delay, top-right Update button (installs only on click), simple UI.
 
 ## What's new in v1.0.7
 
