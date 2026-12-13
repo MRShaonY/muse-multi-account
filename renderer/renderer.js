@@ -1,4 +1,4 @@
-// Muse Multi v1.0.6 renderer — login gate, simple main screen, Settings panel.
+// Muse Multi v1.0.7 renderer — login gate, simple main screen, Settings panel.
 // English-first, EN / বাংলা / Mixed switcher. All state comes from
 // main.js via the 'state' event; this file only renders.
 'use strict';
@@ -186,7 +186,7 @@ function renderGrid() {
   });
 }
 
-// Top-right Update button (v1.0.6): appears only when an update exists
+// Top-right Update button (v1.0.7): appears only when an update exists
 // (or is downloading/installing). One click updates inside the app —
 // no manual zip download. Settings shows the honest check result.
 function renderUpdate() {

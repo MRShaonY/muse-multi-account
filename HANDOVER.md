@@ -1,6 +1,6 @@
-# Muse Multi — Handover for any Muse agent (v1.0.6, Windows)
+# Muse Multi — Handover for any Muse agent (v1.0.7, Windows)
 
-Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.6. 10+ Muse accounts in one window behind one mandatory login, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
+Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.7. 10+ Muse accounts in one window behind one mandatory login, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
 
 ## Single source of truth
 - GitHub private repo (user chose GitHub, 2026-12-09). Proposed name: **`muse-multi-account`**. Repo does NOT exist yet — see README "GitHub setup" for the exact steps. This folder is the repo root.
@@ -228,3 +228,20 @@ User report (2026-12-13 23:12–23:15, Lenovo, 893 MB free RAM): v1.0.5 login wo
 - Core-first rule (user 2026-12-13 23:51): multiple Muse accounts + auto allow first; extras only what he asks, one by one, drop any that break core. v1.0.6 scope = exactly four: instant multi-account loading, auto allow, password/login + Firebase, top-right Update button.
 - This commit doubles as a live auto-approval test: approval card raised by this push should be auto-approved by the app (Review → Approve) with no user clicks.
 - Live test 1 (2026-12-14 00:21): push approved in ~11s. User reports tile then sat on the permission/detail page instead of returning to chat, and predicts a second approval will NOT auto-approve from that state. Test 2 follows immediately to verify.
+
+## Version 1.0.7 (2026-12-14) — return to chat after auto-approve (one fix only)
+
+Live test on the user's PC (2026-12-14 00:21–00:22): two real approval cards auto-approved in ~11s and ~9s with no user clicks — auto-approval works. BUT the tile stayed on Muse's permission/activity page ("Allowed · just now" list, screenshot) instead of returning to chat. Root cause: the round-5 return fired `history.back()` once and never verified; Muse's permission UI is an in-page panel/route where Back is a no-op or steps only to the activity list. User's required loop: request -> auto approve -> return to chat -> next request -> auto approve -> return to chat.
+
+### Fix
+- Remember chat URL/state BEFORE clicking Review (`captureChatReturnState`, at detection and again in `tryAutoAllow`); a permission page never overwrites the remembered chat.
+- After Approve (auto, manual, or resolved in-page): verified return — `pageState()` probe (composer visible + not permission-only + URL matches remembered chat). Escalate: history.back() up to 3x verified after each step (early exit when a step changes nothing), in-page Back/Close/Done control (exact labels only), Escape, finally `loadURL(remembered chat URL)` with normal load tracking. Stale-card refresh: if a Review card is still visible 3s after a non-loadURL return (cached chat DOM), reload remembered chat once.
+- Same-request suppression is now fingerprint-based (preload hashes card text around the control, status/time words stripped): same fingerprint suppressed 30s; a genuinely new request triggers immediately inside the window. `tryAutoAllow` waits for an in-progress return before clicking, so back-to-back approvals stay in order.
+- Every attempt/result logged (`approve-return-start/-returned/-failed/-stale`) to `muse-multi.log`.
+- Unchanged: instant loading (no gating), login + Firebase, Always Allow + Review flow, top-right Update button (install only on click), simple UI, partitions. No new features (core-first).
+
+### Testing (VM Xvfb + CDP, fake-Muse; muse.ai proxy-blocked on VM, NOT proven — user confirms on PC)
+- Panel mode (permission = in-page panel, pushState, no popstate handler so history.back() does not restore chat): two consecutive cycles auto-approved AND back on chat after each; return via [history.back#1, history.back#2, history.back-noop, escape, loadURL], ~2.5s; final tile composer + "All done". Cycle 2 approved ~8s after cycle 1 (inside 30s window, different fingerprint).
+- Route mode (permission = separate route): two cycles, return via [history.back#1, stale-card-refresh]; cycle 2 approved ~8.6s after cycle 1.
+- Login gate created via UI in both runs; 4 tiles loaded together (loadSettled 6 panel / 10 route incl. return navigations). node --check all JS.
+- Deliverables: Muse-Multi-Setup-1.0.7-firebase.zip (real config beside exe, verified inside), Muse-Multi-Setup-1.0.7.zip (PLAIN release asset, placeholder config — user/Hermes publishes as GitHub release v1.0.7; connector cannot create releases), source zip. This is the first version meant to arrive via the in-app Update button once the release is published.

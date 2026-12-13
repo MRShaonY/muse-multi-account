@@ -75,39 +75,65 @@ function matchesKind(el, kind) {
   return '';
 }
 
+// Fingerprint of one approval request (v1.0.7): hash of the card text
+// around the control, with status/time words stripped, so main.js can
+// tell the SAME already-approved request (still visible on the
+// permission page — suppress re-detection for 30s) from a genuinely
+// NEW request (different action text — auto-approve immediately, even
+// inside the 30s window). The loop must be: request -> approve ->
+// return to chat -> next request -> approve -> return.
+function fingerprintOf(el, label) {
+  let best = '';
+  let node = el;
+  for (let depth = 0; depth < 7 && node; depth++, node = node.parentElement) {
+    const t = ((node.innerText || node.textContent || '') + '').replace(/\s+/g, ' ').trim();
+    if (t.length >= 30 && t.length <= 500) best = t;
+    if (t.length > 500) break;
+  }
+  const core = (best || label || '')
+    .toLowerCase()
+    .replace(/allowed|declined|review|approve|decline|allow|just now|\d+\s*(m|min|h|hr|s|sec)\s*ago|a task needs/g, ' ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  let h = 5381;
+  for (let i = 0; i < core.length; i++) h = (((h << 5) + h) + core.charCodeAt(i)) >>> 0;
+  return h.toString(36) + ':' + core.length;
+}
+
 // Scan one root (document, shadow root or iframe document) for a matching
-// control of the given kind, piercing open shadow DOMs. Returns the
-// matched label or ''.
+// control of the given kind, piercing open shadow DOMs. Returns
+// { label, fingerprint } or null.
 function scanRoot(root, kind) {
-  if (!root || !root.querySelectorAll) return '';
+  if (!root || !root.querySelectorAll) return null;
   const sel = kind === 'review' ? REVIEW_SELECTOR : APPROVE_SELECTOR;
   const els = root.querySelectorAll(sel);
   for (const el of els) {
     const m = matchesKind(el, kind);
-    if (m) return m;
+    if (m) return { label: m, fingerprint: fingerprintOf(el, m) };
   }
   // Open shadow DOMs: the permission card may live inside a web component.
   const all = root.querySelectorAll('*');
   for (const el of all) {
     if (el.shadowRoot) {
-      const m = scanRoot(el.shadowRoot, kind);
-      if (m) return m;
+      const hit = scanRoot(el.shadowRoot, kind);
+      if (hit) return hit;
     }
   }
-  return '';
+  return null;
 }
 
 function scanKind(kind) {
-  let label = scanRoot(document, kind);
-  if (!label) {
+  let hit = scanRoot(document, kind);
+  if (!hit) {
     // Same-origin iframes: cross-origin ones throw and are skipped.
     for (const f of document.querySelectorAll('iframe')) {
       try {
-        if (f.contentDocument) { label = scanRoot(f.contentDocument, kind); if (label) break; }
+        if (f.contentDocument) { hit = scanRoot(f.contentDocument, kind); if (hit) break; }
       } catch {}
     }
   }
-  return label;
+  return hit;
 }
 
 function scan() {
@@ -115,15 +141,15 @@ function scan() {
   if (now - lastSent < 5000) return; // throttle: max 1 alert per 5s per view
   // Approve first: if an Approve button is already visible, go straight
   // to it instead of opening the Review detail.
-  let label = scanKind('approve');
+  let hit = scanKind('approve');
   let kind = 'approve';
-  if (!label) {
-    label = scanKind('review');
+  if (!hit) {
+    hit = scanKind('review');
     kind = 'review';
   }
-  if (label) {
+  if (hit) {
     lastSent = now;
-    ipcRenderer.send('allow-detected', { kind, text: label });
+    ipcRenderer.send('allow-detected', { kind, text: hit.label, fingerprint: hit.fingerprint });
     return;
   }
   // ROUND 5 — defensive cleanup: after an approval is granted, the

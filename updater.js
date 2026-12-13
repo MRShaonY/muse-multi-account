@@ -1,4 +1,4 @@
-// Muse Multi — in-app updater (v1.0.6).
+// Muse Multi — in-app updater (v1.0.7).
 //
 // User requirement (2026-12-13): no more manual zip downloads. When an
 // update exists, an "Update available" button appears at the top-right of

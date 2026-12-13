@@ -1,4 +1,4 @@
-// Muse Multi v1.0.6 — Windows Electron app.
+// Muse Multi v1.0.7 — Windows Electron app.
 // One isolated WebContentsView per Muse account, each with its own session
 // partition persist:muse-<id>. Logins live in the partition (Electron
 // userData), NOT in the app folder, so updating the app never logs anyone out.
@@ -11,7 +11,7 @@ const fs = require('fs');
 const crypto = require('crypto');
 const firebase = require('./firebase'); // Auth + Firestore REST (v1.0.5)
 const { buildProfile, sanitizeProfile } = require('./sync'); // profile shape
-const updater = require('./updater'); // in-app update via GitHub Releases (v1.0.6)
+const updater = require('./updater'); // in-app update via GitHub Releases (v1.0.6+)
 
 // Test hook (VM fake-Muse server); unset in normal use.
 const MUSE_URL = process.env.MUSE_MULTI_URL || 'https://muse.ai';
@@ -132,6 +132,10 @@ let lastApprovedAt = {}; // id -> timestamp of the last SUCCESSFUL approve
 // Detections within 30s of a successful approve are ignored — a genuinely
 // new request is re-detected by the next scan after the window expires.
 let suppressedLogAt = {}; // id -> timestamp of the last "ignored re-detection" log (avoid history spam)
+let pendingAllowFingerprint = {}; // id -> fingerprint of the request currently being handled
+let lastApprovedFingerprint = {}; // id -> fingerprint of the last approved request (same-request suppression)
+let chatReturnState = {}; // id -> { href, historyLength, capturedAt } remembered BEFORE clicking Review
+let returnInProgress = new Set(); // ids currently returning to chat after an approve
 let autoFocusedForAllow = {}; // id -> { layout } — the layout the app itself
 // replaced when it auto-brought this tile to the front for an Allow
 // (handleAllow + autoFront). Only an app-triggered focus is recorded, so
@@ -976,6 +980,8 @@ async function clickControl(id, kind) {
 // 'review-opened' means Review was clicked but no Approve button
 // appeared within 5s — the request stays flagged, it is NOT cleared.
 async function tryAutoAllow(id) {
+  await waitForReturnToFinish(id); // approve -> return -> next request, in order
+  await captureChatReturnState(id); // remember the chat BEFORE clicking Review
   const approveLabel = await clickControl(id, 'approve');
   if (approveLabel) return { clicked: true, label: approveLabel, stage: 'approve' };
   const reviewLabel = await clickControl(id, 'review');
@@ -1032,35 +1038,267 @@ async function listVisibleButtons(id) {
   } catch { return []; }
 }
 
-// ROUND 5 (2026-12-10) — post-approve return. After an approval succeeds,
-// Muse leaves the view on the approval detail page ("Allowed · just now"),
-// so the tile looks stuck there instead of returning to the chat (user
-// photo 2026-12-10 07:16). Wait ~1s, then go back in that view's history:
-// the Review click pushed a history entry, so Back returns to the chat.
-// If there is no history to go back to, the page is left exactly as-is —
-// NEVER reload (a reload could lose state). If the app itself brought this
-// tile to the front for this Allow (autoFront), restore the grid layout it
-// replaced; a tile the user opened themselves is never yanked away.
-// Fire-and-forget: callers do not await this.
-async function returnToChatAfterApprove(id, via) {
-  const acc = ACCOUNTS.find(a => a.id === id);
-  await sleep(1000);
+// ------------------------------------------------- return to chat (v1.0.7)
+// ROUND 5 (2026-12-10) added a post-approve return, but it fired
+// history.back() ONCE and never checked the result. Live test
+// 2026-12-14 00:21 proved approvals work (two cards auto-approved in
+// ~11s and ~9s, no user clicks) yet the tile STAYED on Muse's
+// permission/activity page ("Allowed · just now" list) instead of
+// returning to the chat. The permission UI is an in-page panel/route:
+// history.back() is a no-op there, or steps back only to the activity
+// list. Required loop (user, verbatim intent): approval request comes
+// -> auto approve -> return to chat -> next request -> auto approve ->
+// return to chat again.
+//
+// Robust return: remember the chat URL/state BEFORE clicking Review,
+// then after Approve verify the tile actually reached the chat,
+// escalating only as needed:
+//   1. history.back() (up to 3x, verified after each step)
+//   2. an identifiable in-page Back/Close/Done control
+//   3. Escape (closes in-page panels)
+//   4. loadURL(remembered chat URL) — reloads that chat route; the
+//      Muse session lives in the partition, so login/history persist.
+// Every attempt and the final result go to muse-multi.log.
+
+// Snapshot of what one tile is showing right now. "Chat" means a
+// composer is visible and this is not the permission-only page;
+// "permissionOnly" means permission/activity markers with no composer.
+async function pageState(id) {
   const view = views.get(id);
-  if (!view) return;
-  // ROUND 5 fix, corrected 2026-12-10 (v1.0.3 testing): Electron's
-  // webContents.goBack() / canGoBack() do NOT work for these views —
-  // probed live: after the Review click navigated to the detail page,
-  // history.length is 2 and the active index is 1, yet both
-  // canGoBack() and navigationHistory.canGoBack() return false and an
-  // unconditional goBack() leaves the URL unchanged. The page's OWN
-  // history.back() DOES work (same probe), so go back through the page.
-  // If there is no history to go back to, the page is left exactly
-  // as-is — NEVER reload (a reload could lose state).
-  let wentBack = false;
+  if (!view) return null;
   try {
-    const canGo = await view.webContents.executeJavaScript('history.length > 1');
-    if (canGo) { await view.webContents.executeJavaScript('history.back()'); wentBack = true; }
-  } catch {}
+    return await view.webContents.executeJavaScript(`(() => {
+      const visible = (el) => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && el.offsetParent !== null;
+      };
+      const text = ((document.body && document.body.innerText) || '').replace(/\\s+/g, ' ').trim();
+      const composers = [...document.querySelectorAll('textarea, [contenteditable="true"]')].filter(visible);
+      const msgInputs = [...document.querySelectorAll('input[type="text"], input:not([type])')]
+        .filter(el => visible(el) && /message|chat|ask/i.test(el.placeholder || el.getAttribute('aria-label') || ''));
+      const hasComposer = composers.length > 0 || msgInputs.length > 0;
+      const labels = [...document.querySelectorAll('button, [role="button"], a, input[type="button"], input[type="submit"]')]
+        .filter(visible)
+        .map(el => (el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || el.value || '').trim().toLowerCase());
+      const permissionMarkers = /perform this action on your|web access for this task|allowed for this task|allowed\\s*·/i.test(text);
+      return {
+        href: location.href,
+        historyLength: history.length,
+        title: document.title || '',
+        hasComposer,
+        hasReview: labels.some(l => l === 'review'),
+        hasApprove: labels.some(l => l.length > 0 && l.length < 60 && (l.includes('allow') || l.includes('approve'))),
+        permissionMarkers,
+        permissionOnly: permissionMarkers && !hasComposer,
+        textLength: text.length,
+      };
+    })()`);
+  } catch { return null; }
+}
+
+function normalizeUrl(u) {
+  try { const x = new URL(u); x.hash = ''; return x.toString(); } catch { return String(u || ''); }
+}
+
+// Is this state the chat we remembered (or any chat when nothing was
+// remembered)? A composer must be visible and the permission-only
+// page must be gone; when a chat URL was remembered, the URL must
+// match it (hash aside) so stepping back to a different page does
+// not count as returned.
+function isChatState(state, remembered) {
+  if (!state || !state.hasComposer || state.permissionOnly) return false;
+  if (!remembered || !remembered.href) return true;
+  return normalizeUrl(state.href) === normalizeUrl(remembered.href);
+}
+
+// Remember the chat this tile is on, BEFORE Review is clicked. Only a
+// chat-looking page is remembered — a permission page never overwrites
+// the remembered chat, so a second approval handled from the
+// permission page still returns to the original chat.
+async function captureChatReturnState(id) {
+  const state = await pageState(id);
+  if (state && state.hasComposer && !state.permissionOnly && state.href) {
+    chatReturnState[id] = { href: state.href, historyLength: state.historyLength, capturedAt: Date.now() };
+    return chatReturnState[id];
+  }
+  return chatReturnState[id] || null;
+}
+
+async function waitForChatReturn(id, remembered, timeoutMs, settleMs) {
+  const deadline = Date.now() + timeoutMs;
+  let state = await pageState(id);
+  let lastSignature = stateSignature(state);
+  let signatureSince = Date.now();
+  while (!isChatState(state, remembered) && Date.now() < deadline) {
+    await sleep(200);
+    state = await pageState(id);
+    const sig = stateSignature(state);
+    if (sig !== lastSignature) { lastSignature = sig; signatureSince = Date.now(); }
+    // Early exit: the attempt changed nothing and the page has
+    // settled — escalate instead of burning the full timeout.
+    if (settleMs && Date.now() - signatureSince >= settleMs) break;
+  }
+  return state;
+}
+
+function stateSignature(state) {
+  if (!state) return 'none';
+  return [state.href, state.hasComposer, state.permissionOnly, state.textLength].join('|');
+}
+
+// Click an identifiable in-page Back/Close/Done control, if one
+// exists. Exact labels only — never guess at icon buttons.
+async function clickReturnControl(id) {
+  const view = views.get(id);
+  if (!view) return null;
+  try {
+    return await view.webContents.executeJavaScript(`(() => {
+      const WANT = ['back', 'go back', 'back to chat', 'return to chat', 'close', 'done', '×'];
+      const visible = (el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && el.offsetParent !== null;
+      };
+      for (const el of document.querySelectorAll('button, [role="button"], a, input[type="button"], input[type="submit"]')) {
+        if (!visible(el)) continue;
+        const vals = [el.innerText, el.getAttribute('aria-label'), el.getAttribute('title'), el.value];
+        for (const v of vals) {
+          const s = (v || '').trim().toLowerCase();
+          if (WANT.includes(s)) {
+            try { el.focus(); } catch {}
+            for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+              try { el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window })); } catch {}
+            }
+            try { el.click(); } catch {}
+            return s;
+          }
+        }
+      }
+      return null;
+    })()`);
+  } catch { return null; }
+}
+
+// Navigate one tile to a URL with the same honest load tracking as
+// startLoad (pill Loading… -> Loaded, 60s watchdog). Used only as the
+// last return-to-chat fallback.
+function navigateTileTo(id, url) {
+  const view = views.get(id);
+  if (!view) return false;
+  const st = viewLoadState(id);
+  const gen = (st.loadGen || 0) + 1;
+  viewLoad.set(id, { certInfo: null, error: null, everLoaded: st.everLoaded, lastError: null, loadGen: gen, loadStartedAt: Date.now(), status: 'loading', url: '' });
+  pushState();
+  layoutViews();
+  setTimeout(() => {
+    const cur = viewLoadState(id);
+    if (cur.loadGen === gen && cur.status === 'loading') {
+      logEvent('view-load-timeout', id, `return-to-chat navigation never finished loading within ${Math.round(LOAD_CAP_MS / 1000)}s — marked failed so the tile shows Retry`);
+      setViewLoad(id, 'failed', 'Muse is taking too long to load (the page never finished loading). Check your internet connection and press Retry.');
+    }
+  }, LOAD_CAP_MS);
+  try { view.webContents.loadURL(url); return true; } catch (e) {
+    logEvent('approve-return-failed', id, `loadURL(${url}) threw: ${(e && e.message) || e}`);
+    return false;
+  }
+}
+
+// After a successful approve (auto, manual, or resolved in-page),
+// bring the tile back to the chat and VERIFY it arrived. If the app
+// itself brought this tile to the front for this Allow (autoFront),
+// restore the grid layout it replaced; a tile the user opened
+// themselves is never yanked away. Fire-and-forget for callers, but
+// finishAutoAllow/manualApprove wait for an in-progress return before
+// clicking anything, so a new approval never races the return.
+async function returnToChatAfterApprove(id, via) {
+  if (returnInProgress.has(id)) return;
+  returnInProgress.add(id);
+  const acc = ACCOUNTS.find(a => a.id === id);
+  const name = acc ? acc.name : 'Muse ' + id;
+  const attempts = [];
+  let returned = false;
+  try {
+    await sleep(1000); // let the approval settle before navigating
+    const view = views.get(id);
+    if (!view) return;
+    const remembered = chatReturnState[id] || null;
+    const targetUrl = (remembered && remembered.href) || MUSE_URL;
+    let state = await pageState(id);
+    logEvent('approve-return-start', id, `${name} approved (${via}) — returning to chat; now at ${state ? state.href : '(unknown)'} (composer: ${state ? state.hasComposer : '?'}, permission page: ${state ? state.permissionOnly : '?'}), target ${targetUrl}`);
+    if (isChatState(state, remembered)) {
+      attempts.push('already-on-chat');
+      returned = true;
+    }
+    // 1) history.back(), verified after each step (max 3). A step that
+    // changes nothing means the permission UI is an in-page panel —
+    // stop backing and escalate instead of spinning.
+    for (let i = 0; !returned && i < 3; i++) {
+      if (!state || state.historyLength <= 1) break;
+      const before = stateSignature(state);
+      try { await view.webContents.executeJavaScript('history.back()'); } catch {}
+      attempts.push(`history.back#${i + 1}`);
+      state = await waitForChatReturn(id, remembered, 2000, 800);
+      if (isChatState(state, remembered)) { returned = true; break; }
+      if (stateSignature(state) === before) {
+        attempts.push('history.back-noop');
+        break;
+      }
+    }
+    // 2) In-page Back/Close/Done control.
+    if (!returned) {
+      const label = await clickReturnControl(id);
+      if (label) {
+        attempts.push(`click:${label}`);
+        state = await waitForChatReturn(id, remembered, 2000, 800);
+        returned = isChatState(state, remembered);
+      }
+    }
+    // 3) Escape closes in-page panels.
+    if (!returned) {
+      try {
+        view.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+        view.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+        attempts.push('escape');
+        state = await waitForChatReturn(id, remembered, 1500, 700);
+        returned = isChatState(state, remembered);
+      } catch {}
+    }
+    // 4) Load the remembered chat URL. Same-URL loadURL reloads the
+    // chat route, which drops any in-page permission panel; the
+    // session/login lives in the partition and survives.
+    if (!returned) {
+      attempts.push('loadURL');
+      if (navigateTileTo(id, targetUrl)) {
+        state = await waitForChatReturn(id, remembered, 8000);
+        returned = isChatState(state, remembered);
+      }
+    }
+    // Stale-card refresh: returning via history.back() can restore a
+    // cached chat DOM whose approval card still says "Review" for the
+    // request just approved (VM route-mode test). If a Review control
+    // is still visible a few seconds after a non-loadURL return,
+    // reload the remembered chat once so the card reflects reality —
+    // gone if approved, or the genuinely new request, whose different
+    // fingerprint then triggers auto-allow normally.
+    if (returned && !attempts.includes('loadURL') && !attempts.includes('already-on-chat')) {
+      await sleep(3000);
+      const stale = await pageState(id);
+      if (stale && stale.hasReview && isChatState(stale, remembered)) {
+        attempts.push('stale-card-refresh');
+        logEvent('approve-return-stale', id, `${name}: Review card still visible after return — reloading remembered chat once to refresh it`);
+        if (navigateTileTo(id, targetUrl)) {
+          state = await waitForChatReturn(id, remembered, 8000);
+          returned = isChatState(state, remembered);
+        }
+      }
+    }
+    logEvent(returned ? 'approve-returned' : 'approve-return-failed', id,
+      `${name} approved (${via}) — ${returned ? 'back on chat' : 'could NOT return to chat'} via [${attempts.join(', ')}]; final ${state ? state.href : '(unknown)'} (composer: ${state ? state.hasComposer : '?'}, permission page: ${state ? state.permissionOnly : '?'})`);
+  } catch (e) {
+    logEvent('approve-return-failed', id, `${name} approved (${via}) — return threw: ${(e && e.message) || e} via [${attempts.join(', ')}]`);
+  } finally {
+    returnInProgress.delete(id);
+  }
   let returnedToGrid = false;
   const autoFocus = autoFocusedForAllow[id];
   if (autoFocus) {
@@ -1068,9 +1306,17 @@ async function returnToChatAfterApprove(id, via) {
     layout = autoFocus.layout || 4;
     returnedToGrid = true;
   }
-  logEvent('approve-returned', id, `${acc ? acc.name : 'Muse ' + id} approved (${via}) — ${wentBack ? 'went back to the chat' : 'no history to go back to, page left as-is'}${returnedToGrid ? '; returned to grid view' : ''}`);
+  if (returnedToGrid) logEvent('approve-returned', id, `${name}: returned to grid view`);
   syncTileLoading();
   layoutViews();
+}
+
+// Wait for an in-progress return-to-chat before clicking approval
+// controls, so back-to-back approvals run in order: approve -> return
+// -> next request -> approve -> return.
+async function waitForReturnToFinish(id) {
+  const deadline = Date.now() + 20000;
+  while (returnInProgress.has(id) && Date.now() < deadline) await sleep(250);
 }
 
 // Manual Approve: the user pressed the app's own Approve button (tile
@@ -1090,6 +1336,8 @@ async function manualApprove(id) {
     delete noButton[id];
     queue = queue.filter(q => q.id !== id);
     lastApprovedAt[id] = Date.now(); // suppress re-detection of this same request (round 5)
+    if (pendingAllowFingerprint[id]) lastApprovedFingerprint[id] = pendingAllowFingerprint[id];
+    delete pendingAllowFingerprint[id];
     cancelCountdown(id, true);
     touchActivity(id, 'allow');
     logEvent('manual-approved', id, `${acc ? acc.name : 'Muse ' + id} approved manually${res.stage === 'review-then-approve' ? ' (Review clicked, then Approve clicked)' : ' (button clicked)'}`);
@@ -1170,6 +1418,8 @@ async function finishAutoAllow(id, delaySec) {
     delete noButton[id];
     queue = queue.filter(q => q.id !== id);
     lastApprovedAt[id] = Date.now(); // suppress re-detection of this same request (round 5)
+    if (pendingAllowFingerprint[id]) lastApprovedFingerprint[id] = pendingAllowFingerprint[id];
+    delete pendingAllowFingerprint[id];
     touchActivity(id, 'allow');
     logEvent('auto-allowed', id, `${acc ? acc.name : 'Muse ' + id} auto-allowed after ${delaySec}s${res.stage === 'review-then-approve' ? ' (Review clicked, then Approve clicked)' : ''}`);
     saveState();
@@ -1204,7 +1454,7 @@ async function finishAutoAllow(id, delaySec) {
   layoutViews();
 }
 
-async function handleAllow(id, simulated) {
+async function handleAllow(id, simulated, fingerprint) {
   const acc = ACCOUNTS.find(a => a.id === id);
   if (!acc) return;
   // ROUND 5: the approval detail page keeps a Review link visible after
@@ -1213,7 +1463,13 @@ async function handleAllow(id, simulated) {
   // successful approve (simulated requests still go through, so the
   // Simulate Allow test keeps working). A genuinely new request is
   // re-detected by the next scan after the window expires.
-  if (!simulated && lastApprovedAt[id] && Date.now() - lastApprovedAt[id] < 30000) {
+  // v1.0.7: suppression is for the SAME request only. A genuinely new
+  // request (different fingerprint) triggers immediately, even inside
+  // the 30s window — the loop is approve -> return to chat -> next
+  // request -> approve -> return. Unknown fingerprint keeps the old
+  // conservative 30s behavior.
+  const sameRequest = !fingerprint || !lastApprovedFingerprint[id] || fingerprint === lastApprovedFingerprint[id];
+  if (!simulated && sameRequest && lastApprovedAt[id] && Date.now() - lastApprovedAt[id] < 30000) {
     if (!suppressedLogAt[id] || Date.now() - suppressedLogAt[id] > 30000) {
       suppressedLogAt[id] = Date.now();
       logEvent('allow-ignored', id, `${acc.name}: detection ignored — approved ${Math.round((Date.now() - lastApprovedAt[id]) / 1000)}s ago, same request re-detected on the approval detail page`);
@@ -1221,6 +1477,8 @@ async function handleAllow(id, simulated) {
     return;
   }
   if (acc.needsAllow && !simulated && !pendingCountdowns.has(id)) return; // already flagged
+  if (fingerprint) pendingAllowFingerprint[id] = fingerprint;
+  captureChatReturnState(id); // remember the chat while the Review card is on it
   delete noButton[id]; // fresh request — forget the previous no-button verdict
   touchActivity(id, 'allow');
   if (alwaysAllow.has(id)) {
@@ -1570,7 +1828,7 @@ onApp('allow-detected', (e, d) => {
         allowDebug[id] = { ...(allowDebug[id] || { buttons: [], source: 'detected' }), at: new Date().toISOString(), detected: text, detectedKind: kind, source: 'detected' };
         logEvent('allow-detected', id, `Detected ${kind === 'review' ? 'Review' : 'Allow'} button: "${text}"`);
       }
-      handleAllow(id, false);
+      handleAllow(id, false, d && d.fingerprint ? String(d.fingerprint).slice(0, 80) : null);
       break;
     }
   }
