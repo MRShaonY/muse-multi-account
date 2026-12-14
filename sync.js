@@ -23,17 +23,26 @@ const SYNC_VERSION = 1;
 // Fields that are allowed in a synced profile. Anything not on this list
 // (passwords, cookies, tokens, session data) is stripped by sanitizeProfile().
 const ALLOWED_PROFILE_KEYS = [
-  'version', 'updatedAt', 'userId',
+  'version', 'updatedAt', 'userId', 'username',
   'accounts', 'priorityOrder', 'pinnedSets', 'layout',
   'alwaysAllow', 'delays', 'templates', 'autoFront', 'soundOn',
   'sleepInactive', 'language', 'theme', 'priorityMode', 'starred',
 ];
+
+// v1.0.15 User ID (username alias for the email login): 3-30 chars,
+// letters / numbers / dot / underscore / hyphen, never an email.
+const USERNAME_RE = /^[A-Za-z0-9._-]{3,30}$/;
+function validUsername(value) {
+  return typeof value === 'string' && USERNAME_RE.test(value.trim())
+    ? value.trim() : null;
+}
 
 function buildProfile(state) {
   return {
     version: SYNC_VERSION,
     updatedAt: new Date().toISOString(),
     userId: state.userId || null,
+    username: validUsername(state.username),
     accounts: (state.accounts || []).map(a => ({
       color: a.color, group: a.group || 'Main', id: a.id, name: a.name, partition: a.partition,
     })),
@@ -78,6 +87,7 @@ function sanitizeProfile(profile) {
   if (!Array.isArray(clean.alwaysAllow)) clean.alwaysAllow = [];
   if (!Array.isArray(clean.starred)) clean.starred = [];
   if (!clean.delays || typeof clean.delays !== 'object' || Array.isArray(clean.delays)) clean.delays = {};
+  clean.username = validUsername(clean.username);
   return clean;
 }
 
@@ -104,6 +114,8 @@ function applyProfile(profile, setters) {
 module.exports = {
   SYNC_VERSION,
   ALLOWED_PROFILE_KEYS,
+  USERNAME_RE,
+  validUsername,
   buildProfile,
   sanitizeProfile,
   applyProfile,

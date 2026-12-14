@@ -1,16 +1,16 @@
-// Muse Multi v1.0.14 — Windows Electron app.
+// Muse Multi v1.0.15 — Windows Electron app.
 // One isolated WebContentsView per Muse account, each with its own session
 // partition persist:muse-<id>. Logins live in the partition (Electron
 // userData), NOT in the app folder, so updating the app never logs anyone out.
 // Partition rule (NEVER break it): an existing account keeps its
 // persist:muse-<id> forever. Renaming a partition logs that account out.
 'use strict';
-const { app, BrowserWindow, WebContentsView, ipcMain, session, Notification, dialog } = require('electron');
+const { app, BrowserWindow, WebContentsView, ipcMain, session, Notification, dialog, safeStorage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const firebase = require('./firebase'); // Auth + Firestore REST (v1.0.5)
-const { buildProfile, sanitizeProfile } = require('./sync'); // profile shape
+const { buildProfile, sanitizeProfile, validUsername } = require('./sync'); // profile shape
 const updater = require('./updater'); // in-app update via GitHub Releases (v1.0.6+)
 const eventCounts = require('./events'); // v1.0.10 daily usage counters + analysis report
 
@@ -118,6 +118,15 @@ let authCooldownUntil = 0; // timestamp; login attempts before this are refused
 // Without a config, the local gate is the login and sync stays off.
 let firebaseConfig = null; // parsed firebase-config.json, or null
 let firebaseSession = null; // { uid, idToken, refreshToken, expiresAt } — memory only, never saved
+// v1.0.15 User ID: a username alias for the email login. The username
+// syncs in the profile; a local alias cache (userData) maps it to the
+// email on THIS PC so the login screen accepts either. On a brand-new
+// PC the first login is by email (a public username->email registry
+// would expose the email — deliberately not built); after that first
+// email login + profile download, the User ID works there too.
+let username = null; // synced User ID, or null
+let accountEmail = null; // current Firebase email when known
+let aliasCache = null; // { username, email } local cache, or null
 let syncStatus = 'Profile sync: not configured. Add firebase-config.json (see README) to sync your profile to another PC. Muse logins never sync — each Muse needs a one-time login per new PC.';
 let lastUploadedProfileJson = null; // change-only uploads: skip if unchanged
 let uploadTimer = null;
@@ -172,8 +181,8 @@ const AUTO_INSTALL_DELAY_MS = Number(process.env.MUSE_MULTI_AUTO_INSTALL_DELAY_M
 // "Update ready" again in a loop (user log 2026-12-14, 3 failed
 // applies). { version, count } — count is consecutive failures.
 let updateInstallFailure = null;
-function updateFailureMessage(version, count) {
-  const base = `Update v${version} failed to install — click to retry. Nothing was changed; you are still on v${app.getVersion()}.`;
+function updateFailureMessage(version, count, error) {
+  const base = `Update v${version} failed to install — click to retry. Nothing was changed; you are still on v${app.getVersion()}.${error ? ` Reason: ${error}` : ''}`;
   return count >= 2
     ? `${base} If it keeps failing, download the Muse-Multi-Setup-${version}-firebase.zip and extract it over the app folder (app closed first) — logins and settings are preserved.`
     : base;
@@ -239,6 +248,109 @@ function localCredentialMatches(id, password) {
   return !!loginRecord && loginRecord.id === id && verifyPassword(password, loginRecord);
 }
 
+// v1.0.15 local username->email alias cache (userData). Written after a
+// successful email login / username set / profile download on this PC.
+function aliasPath() { return path.join(app.getPath('userData'), 'muse-multi-alias.json'); }
+function loadAliasCache() {
+  try {
+    const rec = JSON.parse(fs.readFileSync(aliasPath(), 'utf8'));
+    const u = validUsername(rec && rec.username);
+    const email = rec && typeof rec.email === 'string' && rec.email.includes('@') ? rec.email : null;
+    aliasCache = u && email ? { username: u, email } : null;
+  } catch { aliasCache = null; }
+  return aliasCache;
+}
+function saveAliasCache() {
+  if (!username || !accountEmail) return;
+  aliasCache = { username, email: accountEmail };
+  try {
+    const dest = aliasPath();
+    fs.writeFileSync(dest + '.tmp', JSON.stringify(aliasCache, null, 2));
+    fs.renameSync(dest + '.tmp', dest);
+  } catch {}
+}
+
+// v1.0.15 update-restart login skip (user request): a normal launch
+// always asks the password, but the restart that installs an update
+// must not. Before apply begins (force countdown expiry or manual
+// Restart click), if logged in, write a one-time resume token:
+// random token in one file, its sha256 hash + login id + target
+// version + ~15min expiry in another. Never the password. The
+// Firebase refresh token rides along ONLY encrypted with Electron
+// safeStorage (DPAPI on Windows) when available, so the session can
+// refresh after the restart; without it the app still enters with
+// the local profile and a plain sync warning. Next launch consumes
+// (deletes) the token immediately, valid or not.
+function resumePaths() {
+  const dir = app.getPath('userData');
+  return {
+    meta: path.join(dir, 'update-resume.json'),
+    token: path.join(dir, 'update-resume.token'),
+  };
+}
+function deleteResumeToken() {
+  const p = resumePaths();
+  for (const f of [p.meta, p.token]) { try { fs.rmSync(f, { force: true }); } catch {} }
+}
+function writeResumeToken(targetVersion) {
+  if (!loggedIn || !loginId) return false;
+  try {
+    const token = crypto.randomBytes(32).toString('hex');
+    const meta = {
+      tokenHash: crypto.createHash('sha256').update(token).digest('hex'),
+      loginId,
+      email: accountEmail || (String(loginId).includes('@') ? loginId : null),
+      username: username || null,
+      targetVersion,
+      createdAt: new Date().toISOString(),
+      expiresAt: Date.now() + 15 * 60 * 1000,
+      firebaseRefreshEncrypted: null,
+    };
+    if (firebaseSession && firebaseSession.refreshToken && safeStorage
+      && typeof safeStorage.isEncryptionAvailable === 'function'
+      && safeStorage.isEncryptionAvailable()) {
+      meta.firebaseRefreshEncrypted = safeStorage
+        .encryptString(firebaseSession.refreshToken).toString('base64');
+    }
+    const p = resumePaths();
+    fs.writeFileSync(p.token, token, { mode: 0o600 });
+    fs.writeFileSync(p.meta + '.tmp', JSON.stringify(meta, null, 2), { mode: 0o600 });
+    fs.renameSync(p.meta + '.tmp', p.meta);
+    logEvent('update-resume', null, `one-time resume token written for update to v${targetVersion} (expires in 15 min)`);
+    return true;
+  } catch (e) {
+    deleteResumeToken();
+    logEvent('update-resume', null, `could not write resume token: ${(e && e.message) || e} — login will be asked after restart`);
+    return false;
+  }
+}
+// Reads + ALWAYS deletes the token. Returns meta only when valid,
+// unexpired, and the running version IS the target (update landed).
+function consumeResumeToken() {
+  const p = resumePaths();
+  let meta = null;
+  let token = null;
+  try { meta = JSON.parse(fs.readFileSync(p.meta, 'utf8')); } catch {}
+  try { token = fs.readFileSync(p.token, 'utf8').trim(); } catch {}
+  deleteResumeToken();
+  if (!meta || !token) return null;
+  const hash = crypto.createHash('sha256').update(token).digest('hex');
+  const hashOk = typeof meta.tokenHash === 'string'
+    && meta.tokenHash.length === hash.length
+    && crypto.timingSafeEqual(Buffer.from(meta.tokenHash), Buffer.from(hash));
+  if (!hashOk) { logEvent('update-resume', null, 'resume token invalid — normal login'); return null; }
+  if (!meta.expiresAt || Date.now() > meta.expiresAt) {
+    logEvent('update-resume', null, 'resume token expired — normal login');
+    return null;
+  }
+  if (meta.targetVersion !== app.getVersion()) {
+    logEvent('update-resume', null, `resume token for v${meta.targetVersion} but running v${app.getVersion()} (apply did not land) — normal login`);
+    return null;
+  }
+  if (!meta.loginId) return null;
+  return meta;
+}
+
 // ------------------------------------------------------------- profile sync
 function currentProfile() {
   return buildProfile({
@@ -246,6 +358,7 @@ function currentProfile() {
     language, layout, pinnedSets, priorityMode, priorityOrder,
     sleepInactive, soundOn, starred: [...starred], templates, theme,
     userId: firebaseSession ? firebaseSession.uid : loginId,
+    username,
   });
 }
 function applyDownloadedProfile(profile) {
@@ -274,6 +387,10 @@ function applyDownloadedProfile(profile) {
   if (clean.theme) theme = clean.theme;
   if (clean.priorityMode) priorityMode = clean.priorityMode;
   if (Array.isArray(clean.starred)) starred = new Set(clean.starred.filter(id => known.has(id)));
+  // v1.0.15: downloaded username updates the local alias cache so the
+  // User ID works on this PC from the next login. An old profile with
+  // no username never erases a locally set one.
+  if (clean.username) { username = clean.username; saveAliasCache(); }
   // Local now equals remote: mark it uploaded so saveState() below does
   // not immediately send the same profile back (change-only uploads).
   lastUploadedProfileJson = profileJson(currentProfile());
@@ -294,6 +411,26 @@ async function ensureFreshIdToken() {
 // saveState(), sends at most one write per burst of changes and only when
 // the profile actually changed. A failed upload never blocks the app —
 // it is reported in Diagnostics and retried on the next change.
+async function uploadProfileNow() {
+  if (!loggedIn || !firebaseConfig || !firebaseSession) return false;
+  try {
+    const profile = currentProfile();
+    const json = profileJson(profile);
+    if (json === lastUploadedProfileJson) return true;
+    const idToken = await ensureFreshIdToken();
+    await firebase.uploadProfileDoc(firebaseConfig, firebaseSession.uid, idToken, profile);
+    lastUploadedProfileJson = json;
+    syncStatus = `Profile sync: on (Firebase) — profile saved ${new Date().toLocaleTimeString()}.`;
+    logEvent('profile-synced', null, 'Profile uploaded to Firestore');
+    pushState();
+    return true;
+  } catch (e) {
+    syncStatus = `Profile sync: could not upload (${(e && e.message) || e}) — working with the local profile; will retry on the next change.`;
+    logEvent('profile-sync-failed', null, `Profile upload failed: ${(e && e.message) || e}`);
+    pushState();
+    return false;
+  }
+}
 function scheduleProfileUpload() {
   if (!loggedIn || !firebaseConfig || !firebaseSession) return;
   // Do NOT reset a pending timer: saveState() fires on unrelated state
@@ -301,23 +438,7 @@ function scheduleProfileUpload() {
   // starve the upload forever. The timer reads the latest profile when
   // it fires, so one pending upload always sends current state.
   if (uploadTimer) return;
-  uploadTimer = setTimeout(async () => {
-    uploadTimer = null;
-    try {
-      const profile = currentProfile();
-      const json = profileJson(profile);
-      if (json === lastUploadedProfileJson) return;
-      const idToken = await ensureFreshIdToken();
-      await firebase.uploadProfileDoc(firebaseConfig, firebaseSession.uid, idToken, profile);
-      lastUploadedProfileJson = json;
-      syncStatus = `Profile sync: on (Firebase) — profile saved ${new Date().toLocaleTimeString()}.`;
-      logEvent('profile-synced', null, 'Profile uploaded to Firestore');
-    } catch (e) {
-      syncStatus = `Profile sync: could not upload (${(e && e.message) || e}) — working with the local profile; will retry on the next change.`;
-      logEvent('profile-sync-failed', null, `Profile upload failed: ${(e && e.message) || e}`);
-    }
-    pushState();
-  }, 3000);
+  uploadTimer = setTimeout(() => { uploadTimer = null; uploadProfileNow(); }, 3000);
 }
 // On Firebase login: download the profile and apply it (same login on
 // another PC → same profile). No document yet → seed it from this PC.
@@ -509,6 +630,47 @@ function loadEventStore() {
   } catch {
     eventStore = eventCounts.sanitizeStore(null, app.getVersion());
   }
+  // v1.0.15: explicit apply result file written by the apply step
+  // (PowerShell on Windows, JS elsewhere) — {version, ok, error, at}.
+  // Consumed (deleted) here so it counts exactly once; the pending
+  // marker below remains the fallback when no result was written
+  // (apply never ran / old version's apply step).
+  let applyResult = null;
+  try {
+    const resultPath = path.join(app.getPath('userData'), 'update-apply-result.json');
+    applyResult = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+    fs.rmSync(resultPath, { force: true });
+  } catch { applyResult = null; }
+  if (applyResult && typeof applyResult.version === 'string') {
+    if (applyResult.ok && applyResult.version === app.getVersion()) {
+      eventCounts.recordCount(eventStore, app.getVersion(), 'update_installed');
+      eventStore.updateFailStreak = 0;
+      eventStore.lastUpdateFailure = null;
+      updateInstallFailure = null;
+      logEvent('update-applied', null, `v${applyResult.version} installed OK (apply result file)`);
+    } else {
+      const error = typeof applyResult.error === 'string' && applyResult.error
+        ? applyResult.error.slice(0, 300)
+        : `apply reported ok=${!!applyResult.ok} for v${applyResult.version} while running v${app.getVersion()}`;
+      eventCounts.recordCount(eventStore, app.getVersion(), 'update_fail');
+      eventStore.updateFailStreak = (eventStore.updateFailStreak || 0) + 1;
+      eventStore.lastUpdateFailure = {
+        version: applyResult.version,
+        at: typeof applyResult.at === 'string' ? applyResult.at : new Date().toISOString(),
+        count: eventStore.updateFailStreak,
+        error,
+      };
+      updateInstallFailure = {
+        version: applyResult.version,
+        count: eventStore.updateFailStreak,
+        error,
+      };
+      logEvent('update-install-failed', null, `v${applyResult.version} apply failed: ${error}`);
+    }
+    if (eventStore.pendingUpdateVersion === applyResult.version) {
+      eventStore.pendingUpdateVersion = null; // already counted above
+    }
+  }
   // An update install hands over to updater-apply and quits; success is
   // only known on the next launch. Pending marker + now running that
   // version = installed. Still on the old version = apply rolled back.
@@ -541,6 +703,7 @@ function loadEventStore() {
     updateInstallFailure = {
       version: eventStore.lastUpdateFailure.version,
       count: eventStore.lastUpdateFailure.count || eventStore.updateFailStreak || 1,
+      error: eventStore.lastUpdateFailure.error || null,
     };
   }
   saveEventStore();
@@ -697,6 +860,10 @@ function authPayload() {
     loginExists: !!loginRecord,
     loggedIn,
     loginId: loggedIn ? loginId : null,
+    // v1.0.15 Account section: current email + User ID (logged-in only;
+    // nothing about the account is exposed on the login screen).
+    email: loggedIn ? (accountEmail || (firebaseConfig && loginId && loginId.includes('@') ? loginId : null)) : null,
+    username: loggedIn ? (username || (!firebaseConfig ? loginId : null)) : null,
     syncStatus, // human-readable profile-sync state for Diagnostics
   };
 }
@@ -886,6 +1053,7 @@ function createWindow() {
   loadEventStore();
   recordEvent('app_open');
   loadLoginRecord();
+  loadAliasCache(); // v1.0.15 username -> email, this PC only
   // firebase-config.json: userData first, then beside the .exe, then the
   // app folder — dropping a real config in any of those turns Firebase
   // login + profile sync on with no rebuild. The shipped placeholder has
@@ -926,6 +1094,11 @@ function createWindow() {
   restoreStagedUpdate();
   startUpdateChecker();
   startEventUploadTimer();
+  // v1.0.15: one-time update-restart resume. Token is consumed
+  // (deleted) whether valid or not; only a valid, unexpired token for
+  // exactly this version enters without password.
+  const resumeMeta = consumeResumeToken();
+  if (resumeMeta) { tryResumeAfterUpdate(resumeMeta); }
   // First state push once the renderer is up, so the login gate renders
   // with the right mode (create vs log in, Firebase vs local) and theme.
   win.webContents.on('did-finish-load', () => { pushState(); layoutViews(); });
@@ -952,14 +1125,60 @@ async function completeLogin(id, session) {
   authFailures = 0;
   authCooldownUntil = 0;
   firebaseSession = session || null;
+  // v1.0.15: track email + adopt the cached username only when it
+  // belongs to this same email (never leak a previous user's alias).
+  accountEmail = (session && session.email) || (String(id).includes('@') ? id : accountEmail);
+  if (aliasCache && accountEmail && aliasCache.email === accountEmail && !username) {
+    username = aliasCache.username;
+  }
   recordEvent('login_success');
   logEvent('auth-ok', null, `Logged in as ${id}${session ? ' (Firebase)' : ''}`);
   if (session) await syncProfileOnLogin(); // never blocks entry on failure
+  saveAliasCache();
   sendAuthResult({ ok: true });
   enterApp();
   // Fire-and-forget: pending daily summaries upload after entry, never
   // delaying the tiles. No Firebase session = stays local for later.
   setTimeout(() => { uploadEventSummaries('after login'); }, 0);
+}
+// v1.0.15: enter without password ONLY on the launch right after an
+// update restart (valid one-time token, version landed). Normal
+// launches always ask the password — the user's standing rule.
+async function tryResumeAfterUpdate(meta) {
+  loggedIn = true; // synchronously, before first state push
+  loginId = meta.loginId;
+  accountEmail = meta.email || (String(meta.loginId).includes('@') ? meta.loginId : null);
+  username = validUsername(meta.username) || username;
+  if (aliasCache && accountEmail && aliasCache.email === accountEmail && !username) {
+    username = aliasCache.username;
+  }
+  authFailures = 0;
+  authCooldownUntil = 0;
+  let session = null;
+  if (firebaseConfig && meta.firebaseRefreshEncrypted && safeStorage
+    && typeof safeStorage.isEncryptionAvailable === 'function'
+    && safeStorage.isEncryptionAvailable()) {
+    try {
+      const refreshToken = safeStorage.decryptString(
+        Buffer.from(meta.firebaseRefreshEncrypted, 'base64'));
+      const fresh = await firebase.refreshIdToken(firebaseConfig, refreshToken);
+      session = { ...fresh, email: accountEmail };
+    } catch (e) {
+      logEvent('update-resume', null, `Firebase session refresh failed (${(e && e.code) || (e && e.message) || e}) — entering with local profile`);
+    }
+  }
+  firebaseSession = session;
+  recordEvent('login_success');
+  logEvent('update-resume', null, `entered without password after update to v${app.getVersion()}`);
+  if (session) {
+    await syncProfileOnLogin();
+  } else if (firebaseConfig) {
+    syncStatus = 'Profile sync: entered after update without password; Firebase session could not refresh — using the local profile. Next normal launch will ask your password and sync again.';
+  }
+  saveAliasCache();
+  sendAuthResult({ ok: true });
+  enterApp();
+  setTimeout(() => { uploadEventSummaries('after update resume'); }, 0);
 }
 function validateNewLogin(id, password, confirm) {
   if (!id) return 'Enter a login ID.';
@@ -1041,18 +1260,35 @@ async function handleLogin(d) {
     else authFailed('Wrong ID or password.');
     return;
   }
+  // v1.0.15: login accepts Email OR User ID. A User ID (no @) resolves
+  // to the email via this PC's alias cache, written after a previous
+  // email login / username set / profile download here.
+  let email = id;
+  if (!id.includes('@')) {
+    if (aliasCache && aliasCache.username === id) {
+      email = aliasCache.email;
+    } else {
+      recordEvent('login_fail');
+      sendAuthResult({
+        ok: false, cooldownSec: 0,
+        error: 'That User ID is not saved on this PC yet. Log in with your email once here, then your User ID will work on this PC.',
+      });
+      logEvent('auth-failed', null, 'Login by User ID attempted but no alias saved on this PC');
+      return;
+    }
+  }
   try {
-    const session = await firebase.signIn(firebaseConfig, id, password);
-    cacheLocalCredential(id, password); // refresh the offline fallback
-    await completeLogin(id, session);
+    const session = await firebase.signIn(firebaseConfig, email, password);
+    cacheLocalCredential(email, password); // refresh the offline fallback
+    await completeLogin(email, session);
   } catch (e) {
     if (e.code === 'NETWORK') {
       // Offline fallback ONLY when Firebase is unreachable — a definite
       // "wrong password" from Firebase never falls back, so changing the
       // password really does lock the old one out while online.
-      if (localCredentialMatches(id, password)) {
+      if (localCredentialMatches(email, password)) {
         syncStatus = 'Profile sync: offline — entered with the saved login; using the local profile.';
-        await completeLogin(id, null);
+        await completeLogin(email, null);
       } else {
         recordEvent('login_fail');
         sendAuthResult({ ok: false, error: 'Could not reach Firebase, and this ID + password does not match the saved login on this PC.', cooldownSec: 0 });
@@ -1060,6 +1296,107 @@ async function handleLogin(d) {
     } else {
       authFailed(friendlyAuthError(e));
     }
+  }
+}
+
+// v1.0.15 Settings -> Account: set/change User ID, change email.
+// Passwords are used only for the Firebase re-auth call and are never
+// logged or stored.
+function sendAccountResult(result) {
+  if (win) win.webContents.send('account-result', result);
+}
+async function handleSetUsername(d) {
+  const value = String((d && d.username) || '').trim();
+  if (!firebaseConfig) {
+    sendAccountResult({ ok: false, kind: 'username', error: 'Local login: your Login ID is already your User ID on this PC. A separate User ID + email needs Firebase cloud login.' });
+    return;
+  }
+  if (!firebaseSession) {
+    sendAccountResult({ ok: false, kind: 'username', error: 'Log in with your email while online first, then set your User ID.' });
+    return;
+  }
+  const clean = validUsername(value);
+  if (!clean) {
+    sendAccountResult({ ok: false, kind: 'username', error: 'User ID must be 3-30 characters: letters, numbers, dot, underscore or hyphen. No @.' });
+    return;
+  }
+  username = clean;
+  accountEmail = accountEmail || (loginId && loginId.includes('@') ? loginId : null);
+  saveAliasCache();
+  const synced = await uploadProfileNow();
+  pushState();
+  logEvent('account', null, `User ID set (synced: ${synced ? 'yes' : 'pending'})`);
+  sendAccountResult({
+    ok: true, kind: 'username',
+    message: synced
+      ? `User ID saved: ${clean}. You can now log in with your email or this User ID.`
+      : `User ID saved on this PC: ${clean}. Cloud sync will retry automatically.`,
+  });
+}
+function friendlyAccountError(e) {
+  switch (e && e.code) {
+    case 'EMAIL_EXISTS': return 'That email already has a login. Use a different email.';
+    case 'INVALID_EMAIL': return 'Enter a valid new email address.';
+    case 'INVALID_LOGIN_CREDENTIALS':
+    case 'INVALID_PASSWORD': return 'Current password is wrong. Email was not changed.';
+    case 'REQUIRES_RECENT_LOGIN':
+    case 'CREDENTIAL_TOO_OLD_LOGIN_AGAIN': return 'Firebase needs a fresh login for this change. Close and reopen the app, log in, then try again.';
+    case 'TOO_MANY_ATTEMPTS_TRY_LATER': return 'Too many attempts. Wait a few minutes and try again.';
+    case 'OPERATION_NOT_ALLOWED': return 'Email/password login is not enabled in Firebase yet (Authentication -> Sign-in method).';
+    case 'NETWORK': return 'Could not reach Firebase. Check your internet connection and try again.';
+    default: return `Email change failed (${(e && e.code) || 'unknown error'}). Nothing was changed.`;
+  }
+}
+async function handleChangeEmail(d) {
+  const newEmail = String((d && d.email) || '').trim();
+  const password = String((d && d.password) || '');
+  if (!firebaseConfig) {
+    sendAccountResult({ ok: false, kind: 'email', error: 'Local login has no email. Email change needs Firebase cloud login.' });
+    return;
+  }
+  if (!firebaseSession || !accountEmail) {
+    sendAccountResult({ ok: false, kind: 'email', error: 'Log in with your email while online first, then change the email.' });
+    return;
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(newEmail)) {
+    sendAccountResult({ ok: false, kind: 'email', error: 'Enter a valid new email address.' });
+    return;
+  }
+  if (newEmail.toLowerCase() === accountEmail.toLowerCase()) {
+    sendAccountResult({ ok: false, kind: 'email', error: 'That is already your login email.' });
+    return;
+  }
+  if (!password) {
+    sendAccountResult({ ok: false, kind: 'email', error: 'Enter your current password to change the email.' });
+    return;
+  }
+  try {
+    // Re-authenticate first: proves the current password and gives a
+    // fresh idToken, so REQUIRES_RECENT_LOGIN should not occur.
+    const fresh = await firebase.signIn(firebaseConfig, accountEmail, password);
+    if (fresh.uid !== firebaseSession.uid) throw Object.assign(new Error('uid mismatch'), { code: 'INVALID_LOGIN_CREDENTIALS' });
+    const updated = await firebase.updateEmail(firebaseConfig, fresh.idToken, newEmail);
+    firebaseSession = {
+      uid: updated.uid,
+      email: updated.email || newEmail,
+      idToken: updated.idToken,
+      refreshToken: updated.refreshToken || fresh.refreshToken,
+      expiresAt: updated.expiresAt,
+    };
+    accountEmail = firebaseSession.email;
+    loginId = accountEmail;
+    cacheLocalCredential(accountEmail, password); // offline fallback follows the new email
+    saveAliasCache(); // username now resolves to the new email
+    const synced = await uploadProfileNow();
+    pushState();
+    logEvent('account', null, `Login email changed (synced: ${synced ? 'yes' : 'pending'})`);
+    sendAccountResult({
+      ok: true, kind: 'email',
+      message: `Email changed to ${accountEmail}. Next login use this email${username ? ' or your User ID' : ''} with the same password.`,
+    });
+  } catch (e) {
+    logEvent('account', null, `Email change failed (${(e && e.code) || 'unknown'})`);
+    sendAccountResult({ ok: false, kind: 'email', error: friendlyAccountError(e) });
   }
 }
 
@@ -2251,7 +2588,7 @@ function restoreStagedUpdate() {
   lastAvailableVersion = ready.version;
   if (updateInstallFailure && updateInstallFailure.version === ready.version) {
     setUpdateState({
-      message: updateFailureMessage(ready.version, updateInstallFailure.count),
+      message: updateFailureMessage(ready.version, updateInstallFailure.count, updateInstallFailure.error),
       progress: null, status: 'install-failed', version: ready.version, asset: ready.asset || null,
     });
     logEvent('update-install-failed', null, `v${ready.version} failed to install ${updateInstallFailure.count} time(s) — showing retry, not a silent ready loop`);
@@ -2270,7 +2607,7 @@ async function downloadUpdateInBackground(res) {
   if (stagedUpdate && stagedUpdate.version === version) {
     if (updateInstallFailure && updateInstallFailure.version === version) {
       setUpdateState({
-        message: updateFailureMessage(version, updateInstallFailure.count),
+        message: updateFailureMessage(version, updateInstallFailure.count, updateInstallFailure.error),
         progress: null, status: 'install-failed', version, asset,
       });
     } else {
@@ -2316,7 +2653,7 @@ async function downloadUpdateInBackground(res) {
     if (updateInstallFailure && updateInstallFailure.version === version) {
       setUpdateState({
         asset,
-        message: updateFailureMessage(version, updateInstallFailure.count),
+        message: updateFailureMessage(version, updateInstallFailure.count, updateInstallFailure.error),
         progress: null, status: 'install-failed', version,
       });
     } else {
@@ -2373,7 +2710,7 @@ async function checkUpdates(manual) {
       if (updateInstallFailure && updateInstallFailure.version === res.version) {
         setUpdateState({
           asset: res.asset, lastCheckedAt: at,
-          message: updateFailureMessage(res.version, updateInstallFailure.count),
+          message: updateFailureMessage(res.version, updateInstallFailure.count, updateInstallFailure.error),
           progress: null, status: 'install-failed', version: res.version,
         });
       } else {
@@ -2434,6 +2771,10 @@ function applyStagedUpdate(version, stagingRoot, installDir) {
   logEvent('update-apply', null, `handing over to updater-apply (install=${installDir}) and quitting`);
   eventStore.pendingUpdateVersion = version; // counted installed/failed next launch
   saveEventStore();
+  // v1.0.15: restart actually begins here (countdown expiry or manual
+  // click) — only now write the one-time resume token, so a cancelled
+  // or postponed update never skips a login.
+  writeResumeToken(version);
   try {
     updater.spawnApply({
       exePath: app.getPath('exe'),
@@ -2441,10 +2782,12 @@ function applyStagedUpdate(version, stagingRoot, installDir) {
       logPath: logFilePath(),
       pid: process.pid,
       relaunchCmd: process.env.MUSE_MULTI_RELAUNCH_CMD || null,
+      resultPath: path.join(app.getPath('userData'), 'update-apply-result.json'),
       stagingDir: stagingRoot,
       version,
     });
   } catch (e) {
+    deleteResumeToken();
     eventStore.pendingUpdateVersion = null;
     saveEventStore();
     throw e;
@@ -2594,6 +2937,8 @@ onApp('toggle-auto-download-updates', (_e, value) => {
     downloadUpdateInBackground({ version: updateState.version, asset: updateState.asset });
   }
 });
+onApp('set-username', (_e, d) => { handleSetUsername(d); });
+onApp('change-email', (_e, d) => { handleChangeEmail(d); });
 onApp('focus-account', (_e, id) => {
   focusedId = id;
   if (layout !== 1 && !visibleIds().includes(id)) layout = 1;

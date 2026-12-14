@@ -13,6 +13,8 @@ contextBridge.exposeInMainWorld('museMulti', {
   toggleEventRecording: (v) => ipcRenderer.send('toggle-event-recording', v),
   toggleAutoDownloadUpdates: (v) => ipcRenderer.send('toggle-auto-download-updates', v),
   toggleAutoInstallUpdates: (v) => ipcRenderer.send('toggle-auto-install-updates', v),
+  setUsername: (d) => ipcRenderer.send('set-username', d),
+  changeEmail: (d) => ipcRenderer.send('change-email', d),
   cancelAutoInstall: () => ipcRenderer.send('cancel-auto-install'),
   simulateAllow: (id) => ipcRenderer.send('simulate-allow', id),
   reloadAccount: (id) => ipcRenderer.send('reload-account', id),
@@ -44,6 +46,7 @@ contextBridge.exposeInMainWorld('museMulti', {
   createLogin: (d) => ipcRenderer.send('create-login', d),
   login: (d) => ipcRenderer.send('login', d),
   onAuthResult: (cb) => ipcRenderer.on('auth-result', (_e, d) => cb(d)),
+  onAccountResult: (cb) => ipcRenderer.on('account-result', (_e, d) => cb(d)),
   // v1.0.9 one-time cloud-login setup (paste firebaseConfig on the auth
   // screen when this copy has no config). Open before login, like the
   // login channels above; main validates and saves to userData.

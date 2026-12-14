@@ -181,6 +181,9 @@ function sanitizeStore(raw, appVersion, todayKey = localDateKey()) {
         at: typeof input.lastUpdateFailure.at === 'string' ? input.lastUpdateFailure.at.slice(0, 40) : null,
         count: Number.isInteger(input.lastUpdateFailure.count) && input.lastUpdateFailure.count > 0
           ? Math.min(input.lastUpdateFailure.count, 999) : 1,
+        // v1.0.15: plain failure reason from update-apply-result.json.
+        error: typeof input.lastUpdateFailure.error === 'string'
+          ? input.lastUpdateFailure.error.slice(0, 300) : null,
       }
       : null,
   };

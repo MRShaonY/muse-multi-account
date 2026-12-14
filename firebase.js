@@ -103,6 +103,26 @@ async function authCall(cfg, endpoint, email, password) {
 function signUp(cfg, email, password) { return authCall(cfg, 'signUp', email, password); }
 function signIn(cfg, email, password) { return authCall(cfg, 'signInWithPassword', email, password); }
 
+// v1.0.15 change login email (Settings -> Account). Caller re-authenticates
+// with the current password first (fresh signIn), then accounts:update
+// with the fresh idToken. Returns the (possibly rotated) session.
+async function updateEmail(cfg, idToken, newEmail) {
+  const base = cfg.authBaseUrl || AUTH_BASE;
+  const { status, body } = await fetchJson(`${base}/v1/accounts:update?key=${encodeURIComponent(cfg.apiKey)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ idToken, email: newEmail, returnSecureToken: true }),
+  });
+  if (status !== 200 || !body || !body.localId) throw authError(body, status);
+  return {
+    uid: body.localId,
+    email: body.email || newEmail,
+    idToken: body.idToken || idToken,
+    refreshToken: body.refreshToken || null,
+    expiresAt: Date.now() + (Number(body.expiresIn) || 3600) * 1000,
+  };
+}
+
 async function refreshIdToken(cfg, refreshToken) {
   const base = cfg.tokenBaseUrl || cfg.authBaseUrl || TOKEN_BASE;
   const { status, body } = await fetchJson(`${base}/v1/token?key=${encodeURIComponent(cfg.apiKey)}`, {
@@ -221,6 +241,7 @@ module.exports = {
   loadFirebaseConfig,
   signUp,
   signIn,
+  updateEmail,
   refreshIdToken,
   downloadProfileDoc,
   uploadProfileDoc,

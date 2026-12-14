@@ -34,12 +34,22 @@ const STAGING = args.staging;
 const INSTALL = args.install;
 const VERSION = args.version || 'new';
 const LOG = args.log;
+const RESULT = args.result; // v1.0.15 explicit {version, ok, error, at}
 const PRESERVE = new Set(['firebase-config.json', 'accounts.json']);
 
 function log(msg) {
   const line = `${new Date().toISOString()} [updater] ${msg}\n`;
   try { if (LOG) fs.appendFileSync(LOG, line); } catch {}
   try { process.stdout.write(line); } catch {}
+}
+function writeResult(ok, error) {
+  if (!RESULT) return;
+  try {
+    fs.mkdirSync(path.dirname(RESULT), { recursive: true });
+    fs.writeFileSync(RESULT, JSON.stringify({
+      version: VERSION, ok: !!ok, error: error || '', at: new Date().toISOString(),
+    }));
+  } catch (e) { log(`could not write apply result file: ${(e && e.message) || e}`); }
 }
 function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -66,6 +76,8 @@ function main() {
   log(`apply start: version=${VERSION} staging=${STAGING} install=${INSTALL} pid=${PID}`);
   if (!STAGING || !INSTALL || !fs.existsSync(STAGING) || !fs.existsSync(INSTALL)) {
     log('ERROR: staging or install folder missing — nothing changed.');
+    writeResult(false, 'staging or install folder missing');
+    relaunch();
     process.exit(1);
   }
   // Wait for the app to exit (max ~60s) so its files unlock.
@@ -73,13 +85,16 @@ function main() {
   while (pidAlive(PID) && Date.now() < deadline) sleepSync(400);
   if (pidAlive(PID)) {
     log('ERROR: app did not exit within 60s — update not applied, nothing changed.');
-    process.exit(1);
+    writeResult(false, 'app did not exit within 60s');
+    process.exit(1); // app still running: do not relaunch a second copy
   }
   sleepSync(600); // let Windows release file handles
 
   const files = walk(STAGING, STAGING, []);
   if (!files.length) {
     log('ERROR: staging folder is empty — nothing changed.');
+    writeResult(false, 'staging folder is empty');
+    relaunch();
     process.exit(1);
   }
   const backupDir = path.join(INSTALL, `.update-backup-${VERSION}`);
@@ -143,6 +158,7 @@ function main() {
       } catch (e2) { log(`rollback could not restore ${rel}: ${(e2 && e2.message) || e2}`); }
     }
     log('rollback done — previous version restored');
+    writeResult(false, (e && e.message) || String(e));
     relaunch();
     process.exit(1);
   }
@@ -152,6 +168,7 @@ function main() {
     try { fs.rmSync(path.join(INSTALL, rel) + '.update-old', { force: true }); } catch {}
   }
   log(`update to v${VERSION} applied OK (backup kept at ${backupDir})`);
+  writeResult(true, '');
   relaunch();
 }
 
@@ -174,4 +191,9 @@ function relaunch() {
   }
 }
 
-main();
+try { main(); } catch (e) {
+  log(`ERROR (uncaught): ${(e && e.message) || e}`);
+  writeResult(false, (e && e.message) || String(e));
+  relaunch();
+  process.exit(1);
+}

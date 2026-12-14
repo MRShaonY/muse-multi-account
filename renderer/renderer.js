@@ -1,4 +1,4 @@
-// Muse Multi v1.0.14 renderer — login gate, simple main screen, Settings panel.
+// Muse Multi v1.0.15 renderer — login gate, simple main screen, Settings panel.
 // English-first, EN / বাংলা / Mixed switcher. All state comes from
 // main.js via the 'state' event; this file only renders.
 'use strict';
@@ -17,6 +17,9 @@ const I18N = {
     updAvailable: '⬆ Update available — click to update', updFailed: 'Update check failed — retry',
     updApplying: 'Installing update — app will reopen…',
     updInstallFailed: '⬆ Update failed to install — click to retry',
+    settings: 'Settings', account: 'Account', currentEmail: 'Email', userId: 'User ID',
+    saveUserId: 'Save User ID', newEmail: 'New email', currentPassword: 'Current password', changeEmail: 'Change email',
+    userIdHint: '3-30 characters: letters, numbers, dot, underscore or hyphen. After saving, you can log in with your email or this User ID. On a brand-new PC, log in with email once first — then the User ID works there too.',
   },
   bn: {
     accounts: 'অ্যাকাউন্ট', priorityMode: 'Priority মোড', sets: 'সেট', autoFront: 'Allow এলে অটো সামনে আনবে',
@@ -32,6 +35,9 @@ const I18N = {
     updAvailable: '⬆ Update আছে — click করে update করুন', updFailed: 'Update check fail — আবার চেষ্টা করুন',
     updApplying: 'Update বসছে — অ্যাপ আবার খুলবে…',
     updInstallFailed: '⬆ Update বসেনি — click করে আবার চেষ্টা করুন',
+    settings: 'Settings', account: 'অ্যাকাউন্ট', currentEmail: 'Email', userId: 'User ID',
+    saveUserId: 'User ID save করুন', newEmail: 'নতুন email', currentPassword: 'বর্তমান password', changeEmail: 'Email বদলান',
+    userIdHint: '৩-৩০ অক্ষর: letter, number, dot, underscore বা hyphen। Save করার পর email দিয়েও login হবে, এই User ID দিয়েও হবে। একদম নতুন PC-তে প্রথমবার email দিয়ে login করুন — তারপর User ID-ও চলবে।',
   },
   mixed: {
     accounts: 'Accounts', priorityMode: 'Priority মোড', sets: 'Sets', autoFront: 'Allow এলে auto সামনে আনবে',
@@ -47,6 +53,9 @@ const I18N = {
     updAvailable: '⬆ Update available — click করে update করুন', updFailed: 'Update check failed — retry করুন',
     updApplying: 'Update install হচ্ছে — অ্যাপ আবার খুলবে…',
     updInstallFailed: '⬆ Update install fail — click করে retry করুন',
+    settings: 'Settings', account: 'Account', currentEmail: 'Email', userId: 'User ID',
+    saveUserId: 'User ID save করুন', newEmail: 'New email', currentPassword: 'Current password', changeEmail: 'Email change করুন',
+    userIdHint: '3-30 characters: letters, numbers, dot, underscore বা hyphen। Save করার পর email দিয়েও login হবে, User ID দিয়েও হবে। Brand-new PC-তে প্রথমবার email দিয়ে login করুন — তারপর User ID চলবে।',
   },
 };
 const t = (key) => (I18N[state.language] || I18N.en)[key] || I18N.en[key] || key;
@@ -279,6 +288,18 @@ function renderTop() {
   $('autoDownloadUpdatesOn').checked = state.autoDownloadUpdates !== false;
   $('autoInstallUpdatesOn').checked = state.autoInstallUpdates !== false;
   renderUpdate();
+  // v1.0.15 Account section (Settings). Inputs are not clobbered while
+  // typing; email change needs Firebase, local mode explains itself.
+  const auth = state.auth || {};
+  $('settingsBtn').textContent = `⚙ ${t('settings')}`;
+  $('accountEmail').textContent = auth.email || (auth.firebase ? '—' : 'Local login (no email — your Login ID is your User ID)');
+  const unameInput = $('usernameInput');
+  if (document.activeElement !== unameInput) unameInput.value = auth.username || '';
+  unameInput.disabled = !auth.firebase;
+  $('saveUsernameBtn').disabled = !auth.firebase;
+  $('newEmailInput').disabled = !auth.firebase;
+  $('emailChangePassword').disabled = !auth.firebase;
+  $('changeEmailBtn').disabled = !auth.firebase;
   $('loggedInAs').textContent = state.auth && state.auth.loginId
     ? `Logged in as ${state.auth.loginId}${state.auth.firebase ? ' (Firebase)' : ''}`
     : '';
@@ -314,8 +335,13 @@ function renderAuth() {
       // created here will not bring a profile from another PC.
       : 'One login for Muse Multi. This copy has no cloud sync, so the profile stays on this PC.')
     : 'Enter your login to open Muse Multi.';
-  $('authIdLabel').textContent = auth.firebase ? 'Email' : 'Login ID';
-  $('authId').placeholder = auth.firebase ? 'Email' : 'Login ID';
+  // v1.0.15: login accepts Email OR User ID (create is email-only).
+  $('authIdLabel').textContent = auth.firebase ? (create ? 'Email' : 'Email or User ID') : 'Login ID';
+  $('authId').placeholder = auth.firebase ? (create ? 'Email' : 'Email or User ID') : 'Login ID';
+  const idHint = $('authIdHint');
+  const showHint = !!auth.firebase && !create;
+  idHint.classList.toggle('hidden', !showHint);
+  if (showHint) idHint.textContent = 'Log in with your email or your User ID. On a brand-new PC, log in with email once first — then your User ID works here too.';
   $('authConfirmRow').classList.toggle('hidden', !create);
   // Enabled unless an attempt is in flight or a cooldown is counting
   // down (during cooldown the button shows the wait instead).
@@ -542,6 +568,18 @@ document.querySelectorAll('#layouts button').forEach(b => b.onclick = () => wind
 $('aaAllBtn').onclick = () => window.museMulti.toggleAlwaysAllowAll(aaState() !== 'on');
 $('searchBox').oninput = (e) => { searchTerm = e.target.value; renderSidebar(); };
 $('settingsBtn').onclick = () => openSettings();
+// v1.0.15 Account: save User ID / change email (main validates + re-auths)
+$('saveUsernameBtn').onclick = () => {
+  $('accountMsg').textContent = 'Saving…';
+  window.museMulti.setUsername({ username: $('usernameInput').value.trim() });
+};
+$('changeEmailBtn').onclick = () => {
+  $('accountMsg').textContent = 'Changing email…';
+  window.museMulti.changeEmail({
+    email: $('newEmailInput').value.trim(),
+    password: $('emailChangePassword').value,
+  });
+};
 $('settingsClose').onclick = () => closeSettings();
 $('settingsModal').addEventListener('click', (e) => { if (e.target === $('settingsModal')) closeSettings(); });
 $('priorityMode').onchange = (e) => window.museMulti.setPriorityMode(e.target.value);
@@ -796,5 +834,9 @@ window.museMulti.onAuthResult((d) => {
   }
 });
 
+window.museMulti.onAccountResult((d) => {
+  $('accountMsg').textContent = d.ok ? (d.message || 'Saved.') : (d.error || 'Failed.');
+  if (d.ok && d.kind === 'email') { $('newEmailInput').value = ''; $('emailChangePassword').value = ''; }
+});
 window.museMulti.getCompanionInfo();
 render();

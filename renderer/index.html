@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Muse Multi — v1.0.14</title>
+<title>Muse Multi — v1.0.15</title>
 <link rel="stylesheet" href="styles.css" />
 </head>
 <body data-theme="dark">
@@ -12,11 +12,12 @@
      companion/scheduler until login succeeds. -->
 <div id="authOverlay">
   <div class="auth-box">
-    <div class="brand auth-brand">Muse <span>Multi</span><small>v1.0.14 · Windows</small></div>
+    <div class="brand auth-brand">Muse <span>Multi</span><small>v1.0.15 · Windows</small></div>
     <h2 id="authTitle">Log in</h2>
     <p id="authSub">Enter your login to open Muse Multi.</p>
     <label id="authIdLabel" for="authId">Login ID</label>
     <input id="authId" type="text" autocomplete="username" placeholder="Login ID" />
+    <p id="authIdHint" class="hint hidden"></p>
     <label for="authPassword">Password</label>
     <input id="authPassword" type="password" autocomplete="current-password" placeholder="Password" />
     <div id="authConfirmRow" class="hidden">
@@ -44,7 +45,14 @@
 </div>
 
 <aside id="sidebar">
-  <div class="brand">Muse <span>Multi</span><small>v1.0.14 · Windows</small></div>
+  <div class="brand">Muse <span>Multi</span><small>v1.0.15 · Windows</small></div>
+  <!-- v1.0.15: Update + Settings live in the sidebar under the logo as
+       full-width labelled rows. They were top-bar corner icons and got
+       pushed off the right edge by top-bar overflow (user screenshot). -->
+  <div class="side-actions">
+    <button id="updateBtn" title="Check for updates">Check for updates</button>
+    <button id="settingsBtn" title="Settings">⚙ Settings</button>
+  </div>
   <div class="search-row"><input id="searchBox" type="search" placeholder="Search accounts…" /></div>
   <div class="side-label"><span data-i18n="accounts">Accounts</span> · <span id="accCount">10</span></div>
   <div id="accountList"></div>
@@ -68,8 +76,6 @@
       <button data-lang="en" class="active">EN</button><button data-lang="bn">বাংলা</button><button data-lang="mixed">Mixed</button>
     </div>
     <button id="themeBtn" title="Dark / Light">☀ Light</button>
-    <button id="updateBtn" title="Check for updates">Check for updates</button>
-    <button id="settingsBtn" title="Settings">⚙</button>
   </header>
   <div id="alertBanner" class="hidden">⚠ <span id="alertText"></span>
     <button id="approveBtn">Approve</button>
@@ -85,6 +91,15 @@
   <div class="settings-card">
     <div class="settings-head"><h2>Settings</h2><button id="settingsClose" title="Close">✕</button></div>
     <div class="settings-body">
+      <section id="accountSection">
+        <h3 data-i18n="account">Account</h3>
+        <div class="row"><span data-i18n="currentEmail">Email</span><strong id="accountEmail">—</strong></div>
+        <div class="row"><span data-i18n="userId">User ID</span><input id="usernameInput" placeholder="e.g. shaon" maxlength="30" /><button id="saveUsernameBtn" data-i18n="saveUserId">Save User ID</button></div>
+        <p class="hint" data-i18n="userIdHint">3-30 characters: letters, numbers, dot, underscore or hyphen. After saving, you can log in with your email or this User ID. On a brand-new PC, log in with email once first — then the User ID works there too.</p>
+        <div class="row"><span data-i18n="newEmail">New email</span><input id="newEmailInput" type="email" placeholder="new@email.com" /></div>
+        <div class="row"><span data-i18n="currentPassword">Current password</span><input id="emailChangePassword" type="password" autocomplete="current-password" placeholder="Password" /><button id="changeEmailBtn" data-i18n="changeEmail">Change email</button></div>
+        <p class="hint" id="accountMsg"></p>
+      </section>
       <section>
         <h3>Priority</h3>
         <div class="row"><label data-i18n="priorityMode">Priority mode</label>
