@@ -1,7 +1,14 @@
-# Muse Multi — v1.0.25 (Windows)
+# Muse Multi — v1.0.26 (Windows)
 
 10+ Muse accounts in one Windows window, behind one mandatory login. Split grid 1 / 4 / 6 / 9, priority, Allow brings to front, per-account Always Allow with 3/4/5-second delay, Always Allow All button, Firebase login + cloud profile sync (optional), per-account usage analysis, Chrome + Mobile Live Companions, fully automatic updates (download, install and restart by itself, 10s cancel grace), and an account-wide pending-approval finder for cards waiting in another chat.
 
+
+## What's new in v1.0.26
+
+- **False account names fixed (Hermes live test v1.0.25).** Muse 1 = AiSolution and Muse 2 = MD 02 were correct, but Muse 3 became "Scheduled task" and Muse 4 became "you" from chat-area assistant labels. Generic/chat-derived labels are now blocklisted (you, assistant, scheduled task, main/side chat, idle, working, browser, review, approval, activity, feed, ideas, goals, library, more, message, reply, call, invite, new activity, open browser, stop task, and more; labels containing task/chat/review/approval words are rejected unless profile-sourced; wrapped labels like "Scheduled ta k" are caught too). Assistant/composer labels only apply when corroborated by a stable identity source (profile/avatar/tooltip/element/storage/meta/title) or stable across scans at least 60 seconds apart — otherwise the sidebar falls back to "Muse N". Already-saved false auto names are cleared on startup/profile download (manual renames untouched).
+- **Diagnostics upload on update resume + dashboard banner.** Hermes live: diagnostics upload failed on update resume and no cloud banner appeared on the dashboard. Root cause: the banner condition required a Firebase config, so a config-missing copy showed nothing. The banner now shows on the dashboard whenever logged in without a cloud config ("Cloud login not set up…", Set up button opens Settings paste-config) or without a session ("Cloud login expired…", Log in button). Entry/resume always logs `[diagnostics-upload] attempt on entry … config yes/no, session yes/no` and forces the upload attempt; failures stay pending with retry, never silent.
+- Sweep remains Always-Allow-ON only (verified live: sweeps ran only for Muse 1 and 2 at 2/11 ON). No real approval was tested in that report.
+- Honest caveat: real muse.ai name stability and the real Firebase write after config paste still need the user-PC proof; this build was NOT published at Hermes/user instruction — fixes prepared only.
 
 ## What's new in v1.0.25
 

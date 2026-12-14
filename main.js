@@ -505,7 +505,12 @@ function loadStoredRefreshToken() {
 let firebaseSessionCheck = null;
 async function ensureFirebaseSession(reason) {
   if (!firebaseConfig) {
-    cloudSessionMissing = false;
+    // v1.0.26: config missing must still surface the dashboard banner
+    // (Hermes live: diagnostics failed on update resume, no banner).
+    cloudSessionMissing = true;
+    syncStatus = 'Cloud login not set up on this copy — profile sync and diagnostics log upload are off until the Firebase config is pasted in Settings.';
+    logEvent('firebase-session', null, `missing (${reason || 'check'}) — no cloud config on this copy; banner shown, app use not blocked`);
+    pushState();
     return null;
   }
   if (firebaseSession) {
@@ -574,6 +579,7 @@ function applyDownloadedProfile(profile) {
       }
       ACCOUNTS.push(acc);
     }
+    clearFalseAutoNames('profile download');
     saveAccounts();
   }
   const known = new Set(ACCOUNTS.map(a => a.id));
@@ -1109,7 +1115,8 @@ function authPayload() {
     // v1.0.25: cloud session state for banner + Diagnostics (yes/no only)
     configPresent: !!firebaseConfig,
     sessionPresent: !!firebaseSession,
-    cloudSessionMissing: !!(firebaseConfig && loggedIn && !firebaseSession),
+    cloudSessionMissing: !!(loggedIn && !firebaseSession),
+    cloudConfigMissing: !!(loggedIn && !firebaseConfig),
     cloudRelogin,
   };
 }
@@ -1680,6 +1687,8 @@ function enterApp(enterReason) {
     else if (!diagState.lastUploadAt || Date.now() - diagState.lastUploadAt > DIAG_HOURLY_MS) {
       reasons.push('stale last upload');
     }
+    logEvent('diagnostics-upload', null,
+      `attempt on entry (${reasons.join(', ')}) — config ${firebaseConfig ? 'yes' : 'no'}, session ${firebaseSession ? 'yes' : 'no'}`);
     uploadDiagnosticsLog(reasons.join(', '), { force: true });
     // RAM snapshot a few seconds in, once tile processes exist.
     setTimeout(() => { collectRamMetrics('app-entered'); pushState(); }, 5000);
@@ -1700,6 +1709,7 @@ function enterApp(enterReason) {
   }
 }
 function createWindow() {
+  clearFalseAutoNames('startup');
   loadState();
   loadDiagState(); // v1.0.23 persisted diagnostics upload state
   resolveActiveUi(); // v1.0.22 cached UI bundle vs bundled renderer
@@ -2252,8 +2262,31 @@ function renameAccount(id, name, color, group) {
 // only fills the generic "Muse N" default. Login/logout pages yield
 // nothing and the last known name is kept (never blank/generic flip).
 let accountNameScanAt = {}; // id -> last scan timestamp
-const GENERIC_ACCOUNT_NAMES = /^(muse|muse \d+|profile|account|settings|chat|chats|new chat|home|user|guest|sign in|log in|login|menu|more|activity|history|ideas|tasks|apps|idle|online|offline|typing|working|thinking|away|busy|active|active now|just now|today|yesterday|now)$/i;
-function validAccountDisplayName(raw) {
+// v1.0.26 (Hermes live v1.0.25): Muse 3 became "Scheduled task" and
+// Muse 4 became "you" from chat-area assistant labels. Generic /
+// chat-derived labels are NEVER account names. Stable identity
+// sources (profile/avatar/tooltip/element/storage/meta/title) win;
+// assistant/composer labels only apply when corroborated by an
+// identity source or stable across scans >=60s apart. Otherwise the
+// sidebar falls back to "Muse N".
+const BLOCKED_ACCOUNT_NAMES = new Set([
+  'you', 'me', 'user', 'users', 'assistant', 'agent', 'ai', 'bot', 'system',
+  'scheduled task', 'scheduled tasks', 'task', 'tasks', 'stop task',
+  'chat', 'chats', 'main chat', 'side chat', 'side chats', 'new chat',
+  'new side chat', 'side chat options', 'open chat and side chats',
+  'unread chats', 'review', 'approval', 'approvals', 'activity',
+  'feed', 'ideas', 'goals', 'library', 'more', 'message', 'messages',
+  'reply', 'call', 'invite', 'new activity', 'open browser',
+  'open browser session', 'browser', 'browser working', 'working',
+  'idle', 'thinking', 'typing', 'online', 'offline', 'away', 'busy',
+  'active', 'active now', 'just now', 'today', 'yesterday', 'now',
+  'home', 'menu', 'settings', 'profile', 'account', 'guest', 'muse',
+  'history', 'apps', 'grid', 'search', 'notification', 'notifications',
+  'sign in', 'log in', 'login', 'send', 'voice', 'microphone',
+  'attach file', 'dictate a message', 'composer', 'scheduled',
+]);
+const BLOCKED_NAME_WORDS = /\b(task|tasks|chat|chats|review|approval|approvals)\b/i;
+function validAccountDisplayName(raw, src) {
   const s = String(raw || '').trim().replace(/\s+/g, ' ');
   if (s.length < 2 || s.length > 40) return null;
   if (s.includes('@') || /https?:/i.test(s)) return null;
@@ -2261,8 +2294,60 @@ function validAccountDisplayName(raw) {
   if (/\b(dictate|attach|message|send|voice|microphone|composer)\b/i.test(s)) return null; // composer controls
   if (!/^[\p{L}\p{N}][\p{L}\p{N} ._-]*$/u.test(s)) return null;
   if (s.split(' ').length > 4) return null;
-  if (GENERIC_ACCOUNT_NAMES.test(s)) return null;
+  const lower = s.toLowerCase();
+  if (BLOCKED_ACCOUNT_NAMES.has(lower)) return null;
+  // Wrapped labels arrive split ("Scheduled ta k" from a narrow tile):
+  // compare space/punctuation-insensitively against the blocklist.
+  const compact = lower.replace(/[^\p{L}\p{N}]/gu, '');
+  for (const blocked of BLOCKED_ACCOUNT_NAMES) {
+    if (compact === blocked.replace(/[^\p{L}\p{N}]/gu, '')) return null;
+  }
+  // Labels containing task/chat/review/approval words are chat UI,
+  // not identity — unless they came from a profile source.
+  if (src !== 'profile' && BLOCKED_NAME_WORDS.test(s)) return null;
+  // All-generic word labels ("Browser Working") are status text, and
+  // any blocked word inside a chat-derived label ("Scheduled ta k",
+  // a wrapped "Scheduled task") makes it UI text, not identity.
+  if (src !== 'profile'
+      && lower.split(' ').some(w => BLOCKED_ACCOUNT_NAMES.has(w))) return null;
   return s;
+}
+const IDENTITY_NAME_SOURCES = new Set(['profile', 'tooltip', 'element', 'storage', 'meta', 'title']);
+let accountNameSightings = {}; // id -> Map(name -> {first,last,sources:Set})
+function nameStableMs() {
+  return Number(process.env.MUSE_MULTI_NAME_STABLE_MS) || 60000; // test hook
+}
+function recordNameSighting(id, name, src) {
+  if (!accountNameSightings[id]) accountNameSightings[id] = new Map();
+  const now = Date.now();
+  let e = accountNameSightings[id].get(name);
+  if (!e) { e = { first: now, last: now, sources: new Set() }; accountNameSightings[id].set(name, e); }
+  e.last = now;
+  if (src) e.sources.add(src);
+  return e;
+}
+function nameCorroborated(id, name) {
+  const e = accountNameSightings[id] && accountNameSightings[id].get(name);
+  if (!e) return false;
+  for (const src of e.sources) if (IDENTITY_NAME_SOURCES.has(src)) return true;
+  return Date.now() - e.first >= nameStableMs();
+}
+// Clear false auto names saved by older versions (manual untouched).
+function clearFalseAutoNames(reason) {
+  let cleared = 0;
+  for (const acc of ACCOUNTS) {
+    if (acc.nameSource === 'manual' || !acc.autoName) continue;
+    if (!validAccountDisplayName(acc.autoName, 'assistant')) {
+      logEvent('account-name', acc.id,
+        `Muse ${acc.id} false auto name "${acc.autoName}" cleared (${reason || 'upgrade'}) — back to Muse ${acc.id}`);
+      acc.autoName = null;
+      if (acc.nameSource === 'auto') acc.nameSource = null;
+      if (accountNameSightings[acc.id]) accountNameSightings[acc.id].clear();
+      cleared += 1;
+    }
+  }
+  if (cleared) { saveAccounts(); pushState(); }
+  return cleared;
 }
 function accountDisplayName(acc) {
   if (!acc) return '';
@@ -2395,7 +2480,7 @@ async function scanAccountName(id) {
   const rank = { profile: 0, tooltip: 1, assistant: 2, composer: 3, element: 4, header: 5, storage: 6, meta: 7, title: 8 };
   const valid = [];
   for (const cand of found || []) {
-    const name = validAccountDisplayName(cand && cand.v);
+    const name = validAccountDisplayName(cand && cand.v, cand && cand.src);
     if (!name) continue;
     const src = (cand && cand.src) || '?';
     const existing = valid.find(v => v.name === name);
@@ -2406,7 +2491,11 @@ async function scanAccountName(id) {
       valid.push({ name, src, count: 1 });
     }
   }
+  // v1.0.26: record sightings; assistant/composer/header labels need
+  // corroboration (identity source or >=60s stability) before applying.
+  for (const v of valid) recordNameSighting(id, v.name, v.src);
   valid.sort((a, b) => (rank[a.src] ?? 9) - (rank[b.src] ?? 9) || b.count - a.count);
+  const eligible = valid.filter(v => nameCorroborated(id, v.name));
   // Instrument: log what the real page offers (names only), once per
   // distinct set, so diagnostics settles where muse.ai keeps the name.
   const candLine = valid.map(v => `${v.name} (${v.src})`).join(', ');
@@ -2416,8 +2505,8 @@ async function scanAccountName(id) {
     logEvent('account-name', id,
       `Muse ${id} name candidates=[${candLine || 'none found on page'}]`);
   }
-  const best = valid[0];
-  if (!best) return null; // login page / not found: keep last known name
+  const best = eligible[0];
+  if (!best) return null; // login page / uncorroborated chat label: keep Muse N / last known
   if (acc.autoName !== best.name) {
     acc.autoName = best.name;
     if (acc.nameSource !== 'manual') acc.nameSource = 'auto';
@@ -3037,13 +3126,18 @@ function applyComposerAdjacentName(id, labels) {
     if (/^(message|attach.*|dictate.*|send|voice|microphone)$/i.test(l)) lastComposer = i;
   });
   const cand = lastComposer >= 0 ? list[lastComposer + 1] : list[list.length - 1];
-  const name = validAccountDisplayName(cand);
+  const name = validAccountDisplayName(cand, 'composer');
   if (!name) return;
+  // v1.0.26: composer-adjacent alone is not identity (false names
+  // "Scheduled task"/"you" came from chat labels). Apply only when
+  // corroborated by an identity source or stable >=60s across scans.
+  recordNameSighting(id, name, 'composer');
+  if (!nameCorroborated(id, name)) return;
   acc.autoName = name;
   acc.nameSource = 'auto';
   saveAccounts();
   scheduleProfileUpload();
-  logEvent('account-name', id, `Muse ${id} -> ${name} (composer)`);
+  logEvent('account-name', id, `Muse ${id} -> ${name} (composer, corroborated)`);
   pushState();
 }
 async function scanTileLabels(id) {

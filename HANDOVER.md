@@ -1,7 +1,16 @@
-# Muse Multi — Handover for any Muse agent (v1.0.25, Windows)
+# Muse Multi — Handover for any Muse agent (v1.0.26, Windows)
 
-Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.25. 10+ Muse accounts in one window behind one mandatory login, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
+Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.26. 10+ Muse accounts in one window behind one mandatory login, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
 
+
+## v1.0.26 (2026-12-15 night) — false account-name fix + diagnostics resume upload/banner (NOT published)
+
+Hermes live report v1.0.25: 4 shown, 7 background (11 accounts); sidebar Muse 1=AiSolution, Muse 2=MD 02 correct; Muse 3="Scheduled task", Muse 4="you" false (assistant labels). Always Allow 2/11, sweeps only for 1+2 (correct), no real approval tested. Diagnostics upload failed on update resume; no cloud banner on dashboard. Instruction: prepare fixes WITHOUT publishing or changing permissions.
+
+- **Names (`validAccountDisplayName(raw, src)`, `recordNameSighting`, `nameCorroborated`, `clearFalseAutoNames`):** blocklist exact + compact (wrapped "Scheduled ta k") + any blocked word in chat-derived labels; task/chat/review/approval words rejected unless `src==='profile'`. Identity sources (profile/tooltip/element/storage/meta/title) apply immediately; assistant/composer/header need identity corroboration or same value stable >=60s across scans (`MUSE_MULTI_NAME_STABLE_MS` test hook). `applyComposerAdjacentName` records sighting, applies only when corroborated. Saved false autoNames cleared at startup + after profile download, manual untouched, log `false auto name "..." cleared`.
+- **Banner/diagnostics:** `authPayload.cloudConfigMissing` added; `cloudSessionMissing` now `loggedIn && !firebaseSession` (config no longer required). Renderer banner shows config-missing mode (Set up -> Settings cloud section) or session-missing mode (Log in -> relogin). `ensureFirebaseSession` config-missing logs + pushState instead of silently clearing. `enterApp` logs `[diagnostics-upload] attempt on entry (...) config yes/no, session yes/no` before forced upload.
+- **Harness (`/tmp/mm1026-test.js`, fake Muse per-tile names + mock Firebase + Electron/Xvfb): 17/17 PASS** — config-missing dashboard banner + Set up opens Settings; AiSolution/MD 02 accepted after stability; Scheduled task/you rejected -> Muse 3/4 fallback; saved false names cleared; diagnostics attempt logged; resume config-missing entered + banner + attempt log; resume with session refreshed + diagnostics upload fired + no banner. Harness caught wrapped-label "Scheduled ta k" slipping through — word-level blocklist fixed it, re-ran 17/17.
+- **NOT published:** no release created, no permissions changed. Deliverables in your_files; parent publishes only with user permission, attaching EXE+zip+ui-bundle+manifest.
 
 ## v1.0.25 (2026-12-14 night) — config-missing fix, Firebase session on resume, assistant-label names, More/Goals sweep
 

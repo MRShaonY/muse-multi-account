@@ -35,6 +35,7 @@ const I18N = {
     advancedMode: 'Advanced',
     advancedHint: 'Simple mode shows only accounts, Always Allow, layout and updates. Turn on Advanced for priority, comments, companion and other extras.',
     cloudExpired: 'Cloud login expired — log in once to resume sync and log upload.', cloudReloginBtn: 'Log in',
+    cloudNotSetUp: 'Cloud login not set up on this copy — profile sync and log upload are off. Paste your Firebase config once in Settings.', cloudSetupBtn: 'Set up',
   },
   bn: {
     accounts: 'অ্যাকাউন্ট', priorityMode: 'Priority মোড', sets: 'সেট', autoFront: 'Allow এলে অটো সামনে আনবে',
@@ -68,6 +69,7 @@ const I18N = {
     advancedMode: 'Advanced (বাড়তি সেটিংস)',
     advancedHint: 'সাধারণ মোডে শুধু অ্যাকাউন্ট, Always Allow, layout আর update দেখাবে। Priority, comment, companion আর বাকি বাড়তি জিনিসের জন্য Advanced চালু করুন।',
     cloudExpired: 'Cloud login-এর মেয়াদ শেষ — sync আর log upload আবার চালু করতে একবার login করুন।', cloudReloginBtn: 'Login করুন',
+    cloudNotSetUp: 'এই copy-তে cloud login সেটআপ করা নাই — profile sync আর log upload বন্ধ আছে। Settings-এ একবার Firebase config paste করুন।', cloudSetupBtn: 'সেটআপ করুন',
   },
   mixed: {
     accounts: 'Accounts', priorityMode: 'Priority মোড', sets: 'Sets', autoFront: 'Allow এলে auto সামনে আনবে',
@@ -101,6 +103,7 @@ const I18N = {
     advancedMode: 'Advanced',
     advancedHint: 'Simple mode-এ শুধু accounts, Always Allow, layout আর update দেখাবে। Priority, comments, companion আর extras-এর জন্য Advanced on করুন।',
     cloudExpired: 'Cloud login expired — sync আর log upload resume করতে একবার login করুন।', cloudReloginBtn: 'Log in',
+    cloudNotSetUp: 'Cloud login not set up — sync আর log upload বন্ধ আছে। Settings-এ একবার Firebase config paste করুন।', cloudSetupBtn: 'Set up',
   },
 };
 const t = (key) => (I18N[state.language] || I18N.en)[key] || I18N.en[key] || key;
@@ -420,12 +423,20 @@ function renderTop() {
   }
   if (du) duText += ` Cloud config: ${du.configPresent ? 'yes' : 'no'} · Firebase session: ${du.sessionPresent ? 'yes' : 'no'}.`;
   $('diagUploadStatus').textContent = duText;
-  // v1.0.25 cloud-login-expired banner (never blocks app use)
+  // v1.0.25 cloud-login-expired banner (never blocks app use).
+  // v1.0.26: also show on the dashboard when the cloud CONFIG is
+  // missing (Hermes live: diagnostics failed on update resume and no
+  // banner appeared, because the old condition required a config).
   const cloudBanner = $('cloudBanner');
   if (cloudBanner) {
-    const missing = !!(state.auth && state.auth.cloudSessionMissing);
-    cloudBanner.classList.toggle('hidden', !missing);
-    if (missing) {
+    const configMissing = !!(state.auth && state.auth.cloudConfigMissing);
+    const sessionMissing = !!(state.auth && state.auth.cloudSessionMissing);
+    cloudBanner.classList.toggle('hidden', !(configMissing || sessionMissing));
+    cloudBanner.dataset.mode = configMissing ? 'config' : 'session';
+    if (configMissing) {
+      $('cloudBannerText').textContent = t('cloudNotSetUp');
+      $('cloudReloginBtn').textContent = t('cloudSetupBtn');
+    } else if (sessionMissing) {
       $('cloudBannerText').textContent = t('cloudExpired');
       $('cloudReloginBtn').textContent = t('cloudReloginBtn');
     }
@@ -891,7 +902,12 @@ $('themeBtn').onclick = () => window.museMulti.setTheme(state.theme === 'dark' ?
 // Login gate (v1.0.5): submit on button or Enter in any field; the
 // toggle switches between create and log-in (Firebase mode).
 $('authBtn').onclick = () => submitAuth();
-$('cloudReloginBtn').onclick = () => window.museMulti.cloudRelogin();
+$('cloudReloginBtn').onclick = () => {
+  // Config missing: the fix is pasting the config in Settings.
+  // Session missing: the fix is one cloud re-login.
+  if ($('cloudBanner').dataset.mode === 'config') openSettings();
+  else window.museMulti.cloudRelogin();
+};
 $('settingsCloudSave').onclick = () => {
   $('settingsCloudMsg').textContent = 'Saving…';
   window.museMulti.saveCloudConfig($('settingsCloudText').value);
