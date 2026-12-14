@@ -1,4 +1,4 @@
-// Muse Multi v1.0.19 — local event counting for the Usage report.
+// Muse Multi v1.0.20 — local event counting + timestamped event log.
 //
 // Counts only, plus the user's own account labels (for example "Muse 1")
 // so the report can break approvals down per account. This module has no
@@ -34,6 +34,8 @@ const EVENT_GROUPS = [
     'manual_approve', 'manual_approve_fail', 'approve_fail',
     'click_ineffective', 'click_retry', 'approval_hunt_start',
     'approval_hunt_success', 'approval_hunt_fail',
+    'approval_sweep_start', 'approval_sweep_approved',
+    'approval_sweep_none', 'approval_sweep_abort',
     'return_to_chat_success', 'return_to_chat_fail',
   ] },
   { name: 'Update', keys: [
@@ -68,9 +70,64 @@ const ACCOUNT_COUNT_KEYS = [
   'auto_allow_fail', 'manual_approve', 'manual_approve_fail', 'approve_fail',
   'click_ineffective', 'click_retry', 'approval_hunt_start',
   'approval_hunt_success', 'approval_hunt_fail',
+  'approval_sweep_start', 'approval_sweep_approved',
+  'approval_sweep_none', 'approval_sweep_abort',
   'return_to_chat_success', 'return_to_chat_fail', 'companion_command',
 ];
 const MAX_DAYS_KEPT = 30;
+// v1.0.20 timestamped event log (user request 2026-12-14: date/time log
+// of everything, for analysis/feedback). Every counted event also
+// appends {at, account, type, detail} — detail is a FIXED label only
+// (allow path, failure kind, layout, delay, command type), never chat
+// text, emails, passwords, tokens, or URLs. Rolling cap + 30 days.
+const MAX_EVENT_LOG = 2000;
+const EVENT_LOG_DETAIL_RE = /^[a-z0-9][a-z0-9 _/-]{0,39}$/i;
+
+function cleanEventDetail(detail) {
+  const t = String(detail == null ? '' : detail).trim();
+  return EVENT_LOG_DETAIL_RE.test(t) ? t : '';
+}
+function sanitizeEventLogEntry(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (!COUNT_KEYS.includes(raw.type)) return null;
+  const at = typeof raw.at === 'string' && !Number.isNaN(Date.parse(raw.at))
+    ? new Date(raw.at).toISOString() : null;
+  if (!at) return null;
+  const account = raw.account == null ? null
+    : cleanAccountLabel(raw.account, 0).slice(0, 60);
+  return { at, account, type: raw.type, detail: cleanEventDetail(raw.detail) };
+}
+function sanitizeEventLog(raw, todayKey = localDateKey()) {
+  if (!Array.isArray(raw)) return [];
+  const cutoff = new Date(`${todayKey}T00:00:00`);
+  cutoff.setDate(cutoff.getDate() - (MAX_DAYS_KEPT - 1));
+  return raw.map(sanitizeEventLogEntry).filter(Boolean)
+    .filter((e) => Date.parse(e.at) >= cutoff.getTime())
+    .sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
+    .slice(-MAX_EVENT_LOG);
+}
+function appendEventLog(store, type, account = null, detail = '', at = new Date()) {
+  if (!store || !store.enabled || !COUNT_KEYS.includes(type)) return false;
+  if (!Array.isArray(store.eventLog)) store.eventLog = [];
+  store.eventLog.push({
+    at: (at instanceof Date ? at : new Date(at)).toISOString(),
+    account: account ? cleanAccountLabel(account.label || account.name, account.id || 0) : null,
+    type,
+    detail: cleanEventDetail(detail),
+  });
+  if (store.eventLog.length > MAX_EVENT_LOG) {
+    store.eventLog = store.eventLog.slice(-MAX_EVENT_LOG);
+  }
+  return true;
+}
+function recentEventLog(store, limit = 200) {
+  const log = store && Array.isArray(store.eventLog) ? store.eventLog : [];
+  return log.slice(-Math.max(0, limit)).map((e) => ({ ...e }));
+}
+function formatRecentEvents(entries) {
+  if (!entries || !entries.length) return ['No timestamped events recorded yet.'];
+  return entries.map((e) => `- ${e.at} | ${e.account || 'App'} | ${e.type}${e.detail ? ` | ${e.detail}` : ''}`);
+}
 
 function localDateKey(date = new Date()) {
   const y = date.getFullYear();
@@ -216,6 +273,7 @@ function sanitizeStore(raw, appVersion, todayKey = localDateKey()) {
   return {
     version: 1,
     enabled: input.enabled !== false, // default ON; the user asked for counting
+    eventLog: sanitizeEventLog(input.eventLog, todayKey),
     days,
     uploaded,
     lastUploadAt: typeof input.lastUploadAt === 'string' ? input.lastUploadAt : null,
@@ -263,13 +321,16 @@ function ensureAccount(day, account) {
   return day.accounts[id];
 }
 
-function recordCount(store, appVersion, key, amount = 1, dateKey = localDateKey(), account = null) {
+function recordCount(store, appVersion, key, amount = 1, dateKey = localDateKey(), account = null, detail = '') {
   if (!store || !store.enabled || !COUNT_KEYS.includes(key)) return false;
   const day = ensureDay(store, appVersion, dateKey);
   const n = cleanCount(amount) || 0;
   day.counts[key] += n;
   const perAccount = ensureAccount(day, account);
   if (perAccount && ACCOUNT_COUNT_KEYS.includes(key)) perAccount.counts[key] += n;
+  // detail === false suppresses the timestamped entry (legacy alias
+  // counted beside its canonical name for the same action).
+  if (detail !== false) appendEventLog(store, key, account, detail);
   return true;
 }
 
@@ -288,6 +349,7 @@ function recordTileLoad(store, appVersion, durationMs, dateKey = localDateKey(),
     perAccount.tileLoad.totalMs += ms;
     perAccount.tileLoad.maxMs = Math.max(perAccount.tileLoad.maxMs, ms);
   }
+  appendEventLog(store, 'tile_load_success', account, `${ms}ms`);
   return true;
 }
 
@@ -302,6 +364,7 @@ function recordTileLoadFail(store, appVersion, kind, dateKey = localDateKey(), a
     perAccount.counts.tile_load_fail += 1;
     perAccount.tileLoadFailKinds[cleanKind] += 1;
   }
+  appendEventLog(store, 'tile_load_fail', account, cleanKind);
   return true;
 }
 
@@ -323,6 +386,7 @@ function recordAutoAllow(store, appVersion, path, dateKey = localDateKey(), acco
     perAccount.counts.auto_approve += 1;
     perAccount.autoAllowPaths[cleanPath] += 1;
   }
+  appendEventLog(store, 'auto_approve', account, cleanPath);
   return true;
 }
 
@@ -335,6 +399,7 @@ function recordLayout(store, appVersion, layout, dateKey = localDateKey(), accou
   if (countChange) day.counts.layout_changed += 1;
   const perAccount = ensureAccount(day, account);
   if (perAccount && countChange) perAccount.counts.layout_changed += 1;
+  if (countChange) appendEventLog(store, 'layout_changed', account, `layout ${key}`);
   return true;
 }
 
@@ -350,6 +415,7 @@ function recordDelayChanged(store, appVersion, delay, dateKey = localDateKey(), 
     perAccount.counts.delay_changed += 1;
     perAccount.delayUsed[key] += 1;
   }
+  appendEventLog(store, 'delay_changed', account, `${key}s`);
   return true;
 }
 
@@ -364,6 +430,7 @@ function recordCompanionCommand(store, appVersion, type, dateKey = localDateKey(
     perAccount.counts.companion_command += 1;
     perAccount.companionCommands[cleanType] += 1;
   }
+  appendEventLog(store, 'companion_command', account, cleanType);
   return true;
 }
 
@@ -469,6 +536,10 @@ const LABELS = {
   approval_hunt_start: 'Approval hunts started',
   approval_hunt_success: 'Approval hunts found a card',
   approval_hunt_fail: 'Approval hunts found no card / aborted',
+  approval_sweep_start: 'Periodic approval sweeps started',
+  approval_sweep_approved: 'Approvals approved by periodic sweep',
+  approval_sweep_none: 'Periodic sweeps found nothing pending',
+  approval_sweep_abort: 'Periodic sweeps aborted',
   return_to_chat_success: 'Returned to chat',
   return_to_chat_fail: 'Could not return to chat',
   update_check: 'Update checks',
@@ -586,11 +657,20 @@ function formatReport(store, appVersion, today = new Date()) {
     '',
     'Daily totals',
     ...days.map((day) => `- ${day.date}: app opened ${day.counts.app_open || 0}, Allow detected ${day.counts.allow_detected || 0}, auto-allowed ${day.counts.auto_allow || 0}, returned to chat ${day.counts.return_to_chat_success || 0}, return failed ${day.counts.return_to_chat_fail || 0}, tile load failed ${day.counts.tile_load_fail || 0}`),
+    '',
+    'Recent events (date-time | account | event | detail)',
+    ...formatRecentEvents(recentEventLog(store, 50)),
   ].join('\n');
 }
 
 module.exports = {
   ACCOUNT_COUNT_KEYS,
+  MAX_EVENT_LOG,
+  appendEventLog,
+  cleanEventDetail,
+  formatRecentEvents,
+  recentEventLog,
+  sanitizeEventLog,
   COMPANION_COMMANDS,
   COUNT_KEYS,
   DELAY_VALUES,

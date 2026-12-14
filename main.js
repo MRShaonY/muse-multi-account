@@ -1,4 +1,4 @@
-// Muse Multi v1.0.19 — Windows Electron app.
+// Muse Multi v1.0.20 — Windows Electron app.
 // One isolated WebContentsView per Muse account, each with its own session
 // partition persist:muse-<id>. Logins live in the partition (Electron
 // userData), NOT in the app folder, so updating the app never logs anyone out.
@@ -92,6 +92,8 @@ let theme = 'dark'; // dark | light
 let autoDownloadUpdates = true; // v1.0.10: download updates in background
 let autoInstallUpdates = true; // v1.0.14: install + restart by itself too (user decision 2026-12-14, supersedes restart-on-click)
 let uploadDiagnostics = true; // v1.0.16: sanitized log tail auto-uploads to Firebase diagnostics/{uid}
+let approvalSweep = true; // v1.0.20: periodic Approval/Activity sweep backup (user request)
+let approvalSweepMinutes = 2; // 1 | 2 | 5
 let tileScanLatest = {}; // v1.0.16 id -> { at, line, indicator, ... } latest tile-scan evidence
 let diagUploadStatus = '';
 let diagLastUploadAt = 0;
@@ -99,7 +101,7 @@ let diagLastHash = null;
 let diagUploadTimer = null; // pending debounced/rate-capped upload
 let diagHourlyTimer = null;
 let diagUploadInFlight = null;
-let eventStore = eventCounts.sanitizeStore(null, '1.0.19');
+let eventStore = eventCounts.sanitizeStore(null, '1.0.20');
 let appCloseCounted = false; // v1.0.19: count app_close once per launch
 let eventSaveTimer = null;
 let eventUploadTimer = null;
@@ -167,6 +169,10 @@ let pendingAllowFingerprint = {}; // id -> fingerprint of the request currently 
 let lastApprovedFingerprint = {}; // id -> fingerprint of the last approved request (same-request suppression)
 let chatReturnState = {}; // id -> { href, historyLength, capturedAt } remembered BEFORE clicking Review
 let huntInProgress = new Set(); // v1.0.18 ids currently hunting a pending approval in another chat
+let sweepInProgress = new Set(); // v1.0.20 ids currently in a periodic approval sweep
+let sweepNextAt = {}; // id -> next periodic sweep timestamp (staggered)
+let sweepWeakLastAt = {}; // id -> last weak-indicator-triggered sweep (60s cooldown)
+let sweepTimer = null;
 let huntLastAt = {}; // id -> { strong, weak } last approval-hunt timestamps (cooldowns)
 let huntReturnLock = {}; // id -> { href } original chat a hunt must return to (capture must not overwrite)
 let huntWeakSig = {}; // id -> last weak-indicator label set a hunt ran for
@@ -378,6 +384,7 @@ function consumeResumeToken() {
 function currentProfile() {
   return buildProfile({
     accounts: ACCOUNTS, alwaysAllow: [...alwaysAllow], autoFront, delays,
+    approvalSweep, approvalSweepMinutes,
     language, layout, pinnedSets, priorityMode, priorityOrder,
     sleepInactive, soundOn, starred: [...starred], templates, theme,
     userId: firebaseSession ? firebaseSession.uid : loginId,
@@ -404,6 +411,8 @@ function applyDownloadedProfile(profile) {
   pinnedSets = { A: null, B: null, C: null, ...(clean.pinnedSets || {}) };
   if (Array.isArray(clean.templates) && clean.templates.length) templates = clean.templates;
   autoFront = clean.autoFront !== false;
+  if (typeof clean.approvalSweep === 'boolean') approvalSweep = clean.approvalSweep;
+  if ([1, 2, 5].includes(clean.approvalSweepMinutes)) approvalSweepMinutes = clean.approvalSweepMinutes;
   soundOn = clean.soundOn !== false;
   sleepInactive = !!clean.sleepInactive;
   if (clean.language) language = clean.language;
@@ -747,17 +756,18 @@ function accountForEvent(id) {
   const acc = ACCOUNTS.find(a => a.id === id);
   return acc ? { id: acc.id, label: acc.name } : null;
 }
-function recordEvent(key, accountId) {
+function recordEvent(key, accountId, detail) {
   try {
-    if (eventCounts.recordCount(eventStore, app.getVersion(), key, 1, eventCounts.localDateKey(), accountForEvent(accountId))) {
+    if (eventCounts.recordCount(eventStore, app.getVersion(), key, 1, eventCounts.localDateKey(), accountForEvent(accountId), detail)) {
       scheduleEventSave();
     }
   } catch {}
 }
 // v1.0.19: count several fixed event names for one action (canonical +
 // legacy names stay in sync). Fire-and-forget, like recordEvent.
+// v1.0.20: only the first (canonical) name gets a timestamped log entry.
 function recordEvents(keys, accountId) {
-  for (const key of keys) recordEvent(key, accountId);
+  keys.forEach((key, i) => recordEvent(key, accountId, i === 0 ? '' : false));
 }
 function usageReportPayload() {
   const days = eventCounts.recentDays(eventStore, app.getVersion(), 7);
@@ -766,6 +776,7 @@ function usageReportPayload() {
     lastUploadAt: eventStore.lastUploadAt,
     lastUploadStatus: eventStore.lastUploadStatus,
     reportText: eventCounts.formatReport(eventStore, app.getVersion()),
+    recentEvents: eventCounts.recentEventLog(eventStore, 50),
     today: days[0],
     last7: days,
     last7Total: eventCounts.totalsForDays(days),
@@ -837,6 +848,8 @@ function applyStateObject(s) {
   if (typeof s.autoDownloadUpdates === 'boolean') autoDownloadUpdates = s.autoDownloadUpdates;
   if (typeof s.autoInstallUpdates === 'boolean') autoInstallUpdates = s.autoInstallUpdates;
   if (typeof s.uploadDiagnostics === 'boolean') uploadDiagnostics = s.uploadDiagnostics;
+  if (typeof s.approvalSweep === 'boolean') approvalSweep = s.approvalSweep;
+  if ([1, 2, 5].includes(s.approvalSweepMinutes)) approvalSweepMinutes = s.approvalSweepMinutes;
   // v1.0.5: the old optional PIN is gone (superseded by the mandatory
   // login gate). A pinHash left in an older state file is simply ignored
   // here and dropped on the next save; accounts/settings are untouched.
@@ -871,7 +884,7 @@ function saveState() {
     const data = JSON.stringify({
       activity, alwaysAllow: [...alwaysAllow], autoFront, delays, history,
       language, layout, pinnedSets, priorityMode, priorityOrder,
-      autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
+      autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
     }, null, 2);
     const tmp = statePath() + '.tmp';
     fs.writeFileSync(tmp, data);
@@ -923,7 +936,7 @@ function statePayload() {
       auth: authPayload(), delays: {}, focusedId, history: [], language, layout,
       needsAllow: [], noButton: {}, pinnedSets: { A: null, B: null, C: null },
       priorityMode, priorityOrder: [], queue: [], scheduled: [], sleepInactive,
-      autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, soundOn, starred: [], templates: [], theme, update: updateState, usageReport: null, version: app.getVersion(), viewLoad: {}, diagnostics: { logPath: '', recentLog: [], tileScan: {}, uploadStatus: '' },
+      autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, soundOn, starred: [], templates: [], theme, update: updateState, usageReport: null, version: app.getVersion(), viewLoad: {}, diagnostics: { logPath: '', recentLog: [], tileScan: {}, uploadStatus: '' },
     };
   }
   return {
@@ -934,7 +947,7 @@ function statePayload() {
     needsAllow: ACCOUNTS.filter(a => a.needsAllow).map(a => a.id),
     noButton,
     pinnedSets, priorityMode, priorityOrder, queue: queue.map(q => ({ at: q.at, id: q.id, snoozedUntil: q.snoozedUntil })),
-    autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
+    autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
     update: updateState,
     usageReport: usageReportPayload(),
     version: app.getVersion(),
@@ -1085,6 +1098,7 @@ function enterApp() {
   logEvent('app-entered', null, `entered app v${app.getVersion()} — ${visibleIds().length} tiles shown and loading together; ${ACCOUNTS.length - visibleIds().length} accounts load when shown`);
   syncTileLoading();
   startTileScanTimer();
+  startApprovalSweepTimer();
   startDiagnosticsTimer();
   startScheduler();
   startCompanion();
@@ -2258,13 +2272,16 @@ function maybeStartApprovalHunt(id, labels, source) {
   if (strong.length && now - last.strong >= HUNT_STRONG_COOLDOWN_MS) {
     reason = `strong indicator "${strong[0].slice(0, 60)}" via ${source}`;
     last.strong = now;
-  } else if (!strong.length && weak.length && source === 'tile-scan' && now - last.weak >= HUNT_WEAK_COOLDOWN_MS) {
-    const sig = weak.slice().sort().join('|'); // weak labels only: sources report different full sets
-    if (huntWeakSig[id] === undefined) { huntWeakSig[id] = sig; return false; } // first sighting = baseline
-    if (huntWeakSig[id] === sig) return false; // persistent UI, not new
-    huntWeakSig[id] = sig;
-    reason = `weak indicator "${weak[0].slice(0, 60)}" (label set changed) via ${source}`;
-    last.weak = now;
+  } else if (!strong.length && weak.length) {
+    // v1.0.20 (live miss 2026-12-14): Muse 2 card sat in another chat
+    // with only "Invite, new activity" visible; baseline-only weak
+    // handling never hunted. Weak indicators now trigger the periodic
+    // approval sweep sooner (60s cooldown) instead of waiting.
+    if (!approvalSweep) return false;
+    if (now - (sweepWeakLastAt[id] || 0) < SWEEP_WEAK_COOLDOWN_MS) return false;
+    sweepWeakLastAt[id] = now;
+    sweepApproval(id, `weak indicator "${weak[0].slice(0, 60)}" via ${source}`);
+    return true;
   } else {
     return false;
   }
@@ -2381,12 +2398,10 @@ async function huntApproval(id, reason) {
       return;
     }
     logEvent('approval-hunt', id, `${name}: opened pending chat "${rowText}" — waiting for the approval card`);
-    let found = false;
-    while (Date.now() < deadline) {
-      const st = await pageState(id);
-      if (st && (st.hasReview || st.hasApprove)) { found = true; break; }
-      await sleep(500);
-    }
+    // v1.0.20: a hunt opened the right chat live but timed out waiting
+    // for the card. Scroll to the bottom (cards sit at the end) and
+    // re-scan labels incl. aria-labels for at least 20s.
+    const found = await waitForApprovalCard(id, Math.max(deadline, Date.now() + 20000));
     if (!found) {
       logEvent('approval-hunt', id, `${name}: hunt timed out waiting for the approval card — returning to original chat`);
       return;
@@ -2413,6 +2428,244 @@ async function huntApproval(id, reason) {
         }
       }
     }
+  }
+}
+
+// --------------------------------- periodic approval sweep (backup)
+// v1.0.20 (user request 2026-12-14): direct detection misses a card
+// when the tile shows a different chat than the pending approval
+// (Muse 2 live: only "Invite, new activity", no hunt, no allow).
+// Backup plan: every interval (default 2 min, staggered per account)
+// each Always-Allow-ON tile briefly opens Muse's Activity/Approvals
+// area (strict labels, incl. bottom-nav aria-labels), approves any
+// pending entries through the normal countdown/click-verify flow
+// (max 3), and returns to the original chat. Skips while a
+// countdown/click/hunt/return runs or the user is typing in the tile.
+// Weak indicators trigger a sweep sooner (60s cooldown). Settings
+// toggle default ON; OFF stops sweeps, direct detection unchanged.
+// Caveat: real muse.ai Activity/Approvals DOM is unproven from the
+// VM; strict labels + [approval-sweep] logs show where it stops.
+const SWEEP_TIMEOUT_MS = Number(process.env.MUSE_MULTI_SWEEP_TIMEOUT_MS) || 60000;
+const SWEEP_WEAK_COOLDOWN_MS = Number(process.env.MUSE_MULTI_SWEEP_WEAK_COOLDOWN_MS) || 60000;
+const SWEEP_MAX_APPROVALS = 3;
+
+function sweepIntervalMs() {
+  return Number(process.env.MUSE_MULTI_SWEEP_MS) || approvalSweepMinutes * 60 * 1000;
+}
+function resetSweepSchedule(from = Date.now()) {
+  const interval = sweepIntervalMs();
+  const on = ACCOUNTS.filter(a => alwaysAllow.has(a.id));
+  on.forEach((acc, i) => {
+    // Stagger across the interval so tiles never sweep all at once.
+    sweepNextAt[acc.id] = from + Math.round(interval * (i + 1) / (on.length + 1));
+  });
+}
+function startApprovalSweepTimer() {
+  if (sweepTimer) return;
+  resetSweepSchedule();
+  const tick = () => {
+    if (!loggedIn || !approvalSweep) return;
+    const now = Date.now();
+    for (const acc of ACCOUNTS) {
+      if (!alwaysAllow.has(acc.id) || !views.has(acc.id)) continue;
+      if (!sweepNextAt[acc.id]) { sweepNextAt[acc.id] = now + sweepIntervalMs(); continue; }
+      if (now >= sweepNextAt[acc.id]) {
+        sweepNextAt[acc.id] = now + sweepIntervalMs();
+        sweepApproval(acc.id, 'periodic');
+      }
+    }
+  };
+  sweepTimer = setInterval(tick, Math.max(250, Math.min(5000, sweepIntervalMs() / 4)));
+  if (sweepTimer.unref) sweepTimer.unref();
+}
+
+// Scroll the tile to the bottom and re-scan for a Review/Allow card
+// (labels incl. aria-labels via pageState + tile-scan labels).
+async function waitForApprovalCard(id, deadline) {
+  let lastScroll = 0;
+  while (Date.now() < deadline) {
+    const st = await pageState(id);
+    if (st && (st.hasReview || st.hasApprove)) return true;
+    if (Date.now() - lastScroll > 2000) {
+      lastScroll = Date.now();
+      const view = views.get(id);
+      if (view) {
+        try {
+          await view.webContents.executeJavaScript(`(() => {
+            window.scrollTo(0, document.body ? document.body.scrollHeight : 0);
+            for (const el of document.querySelectorAll('*')) {
+              if (el.scrollHeight > el.clientHeight + 200) el.scrollTop = el.scrollHeight;
+            }
+            return true;
+          })()`);
+        } catch {}
+      }
+      const scan = await scanTileLabels(id);
+      const labels = (scan && scan.labels) || [];
+      if (labels.some(l => /^(review|allow|approve|always allow)$/i.test(String(l).trim()))) return true;
+    }
+    await sleep(500);
+  }
+  return false;
+}
+
+// Click ONLY an Activity/Approvals control (strict labels incl.
+// bottom-nav aria-labels). "Invite, new activity" is NOT the activity
+// page and is excluded, as are chat/unread controls.
+async function sweepClickActivity(id) {
+  const view = views.get(id);
+  if (!view) return null;
+  try {
+    return await view.webContents.executeJavaScript(`(() => {
+      const SEL = 'button, [role="button"], a, [role="tab"]';
+      function visible(el) {
+        if (!el.getClientRects || el.getClientRects().length === 0) return false;
+        const cs = getComputedStyle(el);
+        return cs.display !== 'none' && cs.visibility !== 'hidden';
+      }
+      let best = null;
+      for (const el of document.querySelectorAll(SEL)) {
+        if (!visible(el)) continue;
+        const vals = [el.getAttribute('aria-label'), el.innerText, el.getAttribute('title')];
+        for (const v of vals) {
+          const s = (v || '').trim().replace(/\\s+/g, ' ').toLowerCase();
+          if (!s || s.length > 60) continue;
+          if (/invite|unread|open chat|new message|new chat/.test(s)) continue;
+          let score = 0;
+          if (/^(activity|approvals|approval|review|pending approvals|approval requests)$/.test(s)) score = 3;
+          else if (/\\bapprovals?\\b/.test(s)) score = 2;
+          else if (/\\bactivity\\b/.test(s)) score = 1;
+          if (score && (!best || score > best.score)) best = { el, label: s, score };
+        }
+      }
+      if (!best) return null;
+      try { best.el.focus(); } catch {}
+      for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+        try { best.el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window })); } catch {}
+      }
+      try { best.el.click(); } catch {}
+      return best.label.slice(0, 60);
+    })()`);
+  } catch { return null; }
+}
+
+// Wait until countdown + click + return-to-chat fully settle.
+async function waitApproveSettled(id, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const acc = ACCOUNTS.find(a => a.id === id);
+    if (!pendingCountdowns.has(id) && !allowClickInProgress.has(id)
+        && !returnInProgress.has(id) && !(acc && acc.needsAllow)) return true;
+    await sleep(400);
+  }
+  return false;
+}
+
+async function sweepApproval(id, reason) {
+  if (!loggedIn || !approvalSweep || !alwaysAllow.has(id) || !views.has(id)) return false;
+  if (sweepInProgress.has(id) || huntInProgress.has(id)) return false;
+  const acc = ACCOUNTS.find(a => a.id === id);
+  if (!acc || acc.needsAllow || pendingCountdowns.has(id)
+      || allowClickInProgress.has(id) || returnInProgress.has(id)) return false;
+  sweepInProgress.add(id);
+  const name = acc.name;
+  const deadline = Date.now() + SWEEP_TIMEOUT_MS;
+  let original = null;
+  let approved = 0;
+  let outcome = 'none'; // none | approved | abort
+  try {
+    const state = await pageState(id);
+    if (!state || !state.href) {
+      logEvent('approval-sweep', id, `${name}: sweep aborted — tile page state unknown (${reason})`);
+      outcome = 'abort';
+      return true;
+    }
+    if (state.typing) {
+      logEvent('approval-sweep', id, `${name}: sweep skipped — user is typing in this tile (${reason})`);
+      return true;
+    }
+    if (state.hasReview || state.hasApprove) {
+      logEvent('approval-sweep', id, `${name}: sweep skipped — approval card already in this chat (${reason})`);
+      return true;
+    }
+    recordEvent('approval_sweep_start', id, reason.startsWith('weak') ? 'weak-indicator' : 'periodic');
+    original = { href: state.href, historyLength: state.historyLength, capturedAt: Date.now() };
+    huntReturnLock[id] = original;
+    chatReturnState[id] = original;
+    logEvent('approval-sweep', id, `${name}: sweep start (${reason}); original chat ${original.href}`);
+    focusTileView(id);
+    while (approved < SWEEP_MAX_APPROVALS && Date.now() < deadline) {
+      const via = await sweepClickActivity(id) || await huntClickChatsList(id);
+      if (!via) {
+        logEvent('approval-sweep', id, `${name}: sweep aborted — no Activity/Approvals or chats-list control found`);
+        outcome = approved ? 'approved' : 'abort';
+        break;
+      }
+      logEvent('approval-sweep', id, `${name}: opened "${via}" — looking for pending approvals`);
+      let rowText = null;
+      let cardHere = false;
+      for (let attempt = 0; attempt < 3 && Date.now() < deadline; attempt++) {
+        await sleep(attempt === 0 ? 1200 : 1800);
+        const st = await pageState(id);
+        if (st && (st.hasReview || st.hasApprove)) { cardHere = true; break; }
+        rowText = await huntClickPendingRow(id);
+        if (rowText) break;
+      }
+      if (!cardHere && !rowText) {
+        logEvent('approval-sweep', id, `${name}: sweep found nothing pending (${approved} approved this sweep)`);
+        outcome = approved ? 'approved' : 'none';
+        break;
+      }
+      if (rowText) logEvent('approval-sweep', id, `${name}: opened pending entry "${rowText}" — waiting for the approval card`);
+      const found = cardHere || await waitForApprovalCard(id, Math.min(deadline, Date.now() + 20000));
+      if (!found) {
+        logEvent('approval-sweep', id, `${name}: sweep aborted — pending entry opened but no approval card appeared`);
+        outcome = approved ? 'approved' : 'abort';
+        break;
+      }
+      logEvent('approval-sweep', id, `${name}: approval card found by sweep — auto-allow countdown started`);
+      const approvedBefore = lastApprovedAt[id] || 0;
+      acc.needsAllow = true;
+      if (!pendingCountdowns.has(id)) startCountdown(id, defaultDelay(id));
+      const settled = await waitApproveSettled(id, Math.max(5000, deadline - Date.now()));
+      if (settled && (lastApprovedAt[id] || 0) > approvedBefore) {
+        approved += 1;
+        recordEvent('approval_sweep_approved', id, `approved ${approved}`);
+        logEvent('approval-sweep', id, `${name}: sweep approved ${approved} approval(s) so far`);
+        // finishAutoAllow deleted the lock only on failure; keep the
+        // return target pinned for any further approvals this sweep.
+        huntReturnLock[id] = original;
+        chatReturnState[id] = original;
+        continue;
+      }
+      logEvent('approval-sweep', id, `${name}: sweep aborted — approve did not settle in time`);
+      outcome = approved ? 'approved' : 'abort';
+      break;
+    }
+    if (approved) outcome = 'approved';
+    logEvent('approval-sweep', id, `${name}: sweep ${outcome} — ${approved} approved (${reason})`);
+    return true;
+  } catch (e) {
+    outcome = approved ? 'approved' : 'abort';
+    logEvent('approval-sweep', id, `${name}: sweep failed (${(e && e.message) || e}) — returning to original chat`);
+    return true;
+  } finally {
+    sweepInProgress.delete(id);
+    // Weak-trigger cooldown runs from sweep END, so a persistent
+    // "new activity" label cannot re-sweep back-to-back.
+    if (reason.startsWith('weak')) sweepWeakLastAt[id] = Date.now();
+    sweepNextAt[id] = Date.now() + sweepIntervalMs();
+    if (outcome === 'none') recordEvent('approval_sweep_none', id);
+    if (outcome === 'abort') recordEvent('approval_sweep_abort', id);
+    delete huntReturnLock[id];
+    if (original && original.href) {
+      const cur = await pageState(id).catch(() => null);
+      if (!cur || normalizeUrl(cur.href) !== normalizeUrl(original.href)) {
+        navigateTileTo(id, original.href);
+        logEvent('approval-sweep', id, `${name}: back on original chat ${original.href}`);
+      }
+    }
+    pushState();
   }
 }
 
@@ -2457,6 +2710,7 @@ function buildCurrentDiagnosticsDoc() {
     platform: process.platform,
     lines: readLogTailLines(),
     eventSummaryToday,
+    recentEvents: eventCounts.recentEventLog(eventStore, 200),
     secrets: diagnosticsSecrets(),
   });
 }
@@ -2473,7 +2727,10 @@ function diagnosticsDocHash(doc) {
       delete summary.counts.diagnostics_upload_fail;
       delete summary.counts.event_summary_upload;
     }
-    return diagLog.tailHash(doc.version, doc.lines, summary);
+    const recent = (doc.recentEvents || []).filter((e) => ![
+      'diagnostics_upload_success', 'diagnostics_upload_fail', 'event_summary_upload',
+    ].includes(e.type));
+    return diagLog.tailHash(doc.version, doc.lines, { summary, recentEvents: recent });
   } catch {
     return diagLog.tailHash(doc.version, doc.lines);
   }
@@ -2588,6 +2845,12 @@ async function pageState(id) {
         .filter(visible)
         .map(el => (el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || el.value || '').trim().toLowerCase());
       const permissionMarkers = /perform this action on your|web access for this task|allowed for this task|allowed\\s*·/i.test(text);
+      // v1.0.20: user actively typing in this tile (focused composer
+      // with text) — periodic sweep must not navigate away mid-typing.
+      const ae = document.activeElement;
+      const typing = !!(ae && (ae.tagName === 'TEXTAREA' || ae.isContentEditable
+        || (ae.tagName === 'INPUT' && /message|chat|ask/i.test(ae.placeholder || ae.getAttribute('aria-label') || '')))
+        && String(ae.value != null ? ae.value : ae.innerText || '').trim().length > 0);
       return {
         href: location.href,
         historyLength: history.length,
@@ -2604,6 +2867,7 @@ async function pageState(id) {
             && /^(always )?(allow|approve)( |$)/.test(bare);
         }),
         permissionMarkers,
+        typing,
         permissionOnly: permissionMarkers && !hasComposer,
         textLength: text.length,
       };
@@ -3856,6 +4120,21 @@ onApp('toggle-upload-diagnostics', (_e, value) => {
   logEvent('diagnostics-upload-setting', null, `diagnostics log auto-upload ${uploadDiagnostics ? 'on' : 'off'}`);
   pushState();
   if (uploadDiagnostics) uploadDiagnosticsLog('turned on');
+});
+onApp('toggle-approval-sweep', (_e, value) => {
+  approvalSweep = !!value;
+  saveState();
+  logEvent('approval-sweep-setting', null, `periodic approval check ${approvalSweep ? 'on' : 'off'} (every ${approvalSweepMinutes} min)`);
+  if (approvalSweep) resetSweepSchedule();
+  pushState();
+});
+onApp('set-approval-sweep-minutes', (_e, value) => {
+  if (![1, 2, 5].includes(value)) return;
+  approvalSweepMinutes = value;
+  saveState();
+  logEvent('approval-sweep-setting', null, `periodic approval check interval ${approvalSweepMinutes} min`);
+  resetSweepSchedule();
+  pushState();
 });
 onApp('toggle-auto-install-updates', (_e, value) => {
   autoInstallUpdates = !!value;

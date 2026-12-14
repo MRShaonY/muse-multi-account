@@ -1,4 +1,4 @@
-# Muse Multi — v1.0.19 (Windows)
+# Muse Multi — v1.0.20 (Windows)
 
 10+ Muse accounts in one Windows window, behind one mandatory login. Split grid 1 / 4 / 6 / 9, priority, Allow brings to front, per-account Always Allow with 3/4/5-second delay, Always Allow All button, Firebase login + cloud profile sync (optional), per-account usage analysis, Chrome + Mobile Live Companions, fully automatic updates (download, install and restart by itself, 10s cancel grace), and an account-wide pending-approval finder for cards waiting in another chat.
 
@@ -147,6 +147,52 @@ Settings → **Usage report** counts how the app is working, like standard apps 
 - Unsigned installer shows SmartScreen on first run (see Install).
 - In-app update needs a published GitHub Release the app can see signed-out (public repo — see Publishing above). Without it, the app works fully and reports the check honestly in Settings.
 - Firebase sync and remote companions need the setup steps above; without them the app is local-only, which is the default.
+
+## What's new in v1.0.20
+
+Periodic Approval/Activity sweep backup + timestamped event log
+(user requests 2026-12-14). Live evidence: a Muse 2 approval card sat
+in another chat while the tile showed a different chat — only the weak
+"Invite, new activity" label was visible, no hunt ran, nothing allowed;
+a Muse 1 hunt opened the pending chat but timed out waiting for the
+card.
+
+### Periodic approval sweep (backup plan)
+- Every interval (default 2 min; Settings choice 1/2/5 min, staggered
+  per account) each Always-Allow-ON tile briefly opens Muse's
+  Activity/Approvals area (strict labels incl. bottom-nav aria-labels;
+  "Invite, new activity" is excluded), approves pending entries through
+  the normal delay/countdown/click-verify flow (max 3 per sweep, ~60s
+  timeout), and returns to the original chat. Aborts and returns on any
+  ambiguity; never clicks unrelated items.
+- Skips while a countdown/click/hunt/return is running or the user is
+  actively typing in that tile (focused composer with text).
+- Weak indicators ("Invite, new activity", unread chats) now trigger a
+  sweep sooner with a 60s cooldown (from sweep end) instead of the old
+  baseline-only waiting that missed the live card.
+- Hunt/sweep card-wait: scrolls to the bottom and re-scans labels incl.
+  aria-labels for at least 20s before timing out.
+- Settings → Usage report: "Periodic approval check" toggle (default
+  ON) + interval choice, EN/বাংলা/Mixed. OFF stops sweeps; direct
+  detection is unchanged. The setting syncs in the Firebase profile.
+- Every step logs `[approval-sweep]` start/found/approved/none/abort.
+- Caveat: the real muse.ai Activity/Approvals DOM is unproven from
+  the build VM (proxy-blocked); matching is strict-label best effort
+  and the sweep log shows exactly where it stops on the real page.
+
+### Timestamped event log (analysis)
+- Every counted event (68 counters incl. new approval_sweep_*) also
+  appends `{at, account, type, detail}` — ISO date-time, account label,
+  fixed event type, fixed detail label only (allow path, failure kind,
+  layout, delay, command type). Never chat text, emails, passwords,
+  tokens, or URLs.
+- Rolling local log in userData (`muse-multi-events.json`): cap 2000
+  entries / 30 days.
+- The Firebase diagnostics document now carries the last ~200 event
+  entries (`recentEvents`, sanitized again before upload) beside the
+  counts, so delays/failures can be analyzed from Firebase.
+- Settings → Usage report shows a recent-events list (date-time |
+  account | event | detail); Copy report includes it.
 
 ## What's new in v1.0.19
 

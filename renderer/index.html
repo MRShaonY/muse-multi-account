@@ -148,6 +148,10 @@
       <section>
         <h3 data-i18n="usageReport">Usage report</h3>
         <label class="check"><input type="checkbox" id="eventRecordingOn" checked /> <span data-i18n="recordEvents">Record usage events (counts + account labels only)</span></label>
+        <label class="check"><input type="checkbox" id="approvalSweepOn" checked /> <span data-i18n="approvalSweep">Periodic approval check</span></label>
+        <div class="row"><span data-i18n="approvalSweepEvery">Check Activity/Approvals every</span>
+          <select id="approvalSweepMinutes"><option value="1">1 min</option><option value="2" selected>2 min</option><option value="5">5 min</option></select></div>
+        <p class="hint" data-i18n="approvalSweepHint">Backup: every interval, each Always Allow tile briefly opens Activity/Approvals, approves anything pending, and returns to the chat it was on. Skips while you are typing in that tile.</p>
         <p class="hint" data-i18n="usageHint">Counts only — no chat text, Muse account emails, passwords, cookies, or URLs. When you are logged in with Firebase, one small daily summary uploads to your own Firebase (free Spark plan: a handful of writes a day).</p>
         <div class="row"><button id="copyReportBtn" data-i18n="copyReport">Copy report</button><span class="hint" id="usageUploadStatus"></span></div>
         <div id="usageReportBox">No usage recorded yet.</div>

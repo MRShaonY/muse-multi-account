@@ -1,6 +1,6 @@
-# Muse Multi — Handover for any Muse agent (v1.0.19, Windows)
+# Muse Multi — Handover for any Muse agent (v1.0.20, Windows)
 
-Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.19. 10+ Muse accounts in one window behind one mandatory login, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
+Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.20. 10+ Muse accounts in one window behind one mandatory login, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
 
 ## Single source of truth
 - GitHub private repo (user chose GitHub, 2026-12-09). Proposed name: **`muse-multi-account`**. Repo does NOT exist yet — see README "GitHub setup" for the exact steps. This folder is the repo root.
@@ -552,3 +552,64 @@ quit, important Allow/update events). Upload cadence is unchanged.
 **Publish rule unchanged:** the parent publishes ONLY with the user's
 permission. v1.0.19 was built, tested, zipped, and pushed to `main`;
 the release was NOT published by the build agent.
+
+## Version 1.0.20 (2026-12-14) — periodic Approval/Activity sweep + timestamped event log
+
+Live evidence 2026-12-14: Muse 2 approval card in another chat, tile
+showed a different chat; only weak indicator "Invite, new activity",
+no hunt, no allow (baseline-only weak handling). Muse 1 hunt opened
+the pending chat and timed out waiting for the card. User asked for a
+periodic check of Muse's Approval/Activity options as a backup, and
+for everything counted with date/time log for analysis/feedback.
+
+### Periodic approval sweep
+- Settings `approvalSweep` (default ON) + `approvalSweepMinutes`
+  1/2/5 (default 2), persisted in state and synced in the Firebase
+  profile (sync.js allowed keys). Scheduler tick in main.js:
+  `startApprovalSweepTimer` on enterApp, per-account staggered
+  `sweepNextAt`, env `MUSE_MULTI_SWEEP_MS` overrides interval (tests).
+- `sweepApproval(id, reason)`: Always-Allow-ON only; skips on
+  needsAllow/countdown/click/return/hunt/sweep in progress and when
+  `pageState.typing` (focused composer with text). Remembers original
+  chat (huntReturnLock), up to 3 approvals / 60s
+  (`MUSE_MULTI_SWEEP_TIMEOUT_MS`): `sweepClickActivity` strict labels
+  (exact activity/approvals/approval/review/pending approvals, else
+  approvals word, else activity word; invite/unread/open-chat
+  excluded) with chats-list fallback, pending-row click (existing
+  hunt matcher), `waitForApprovalCard` scroll-to-bottom + label
+  rescan, normal countdown/click-verify, `waitApproveSettled`, return
+  to original chat in finally. Logs `[approval-sweep]`
+  start/opened/found/approved/none/abort; counters
+  approval_sweep_start/approved/none/abort (per account).
+- Weak indicators now trigger `sweepApproval` sooner
+  (`SWEEP_WEAK_COOLDOWN_MS` 60s from sweep end, env-overridable)
+  instead of baseline-only; sweep toggle OFF = no weak sweep either.
+- Hunt card-wait uses `waitForApprovalCard` with at least 20s
+  (scroll + rescan incl. aria-labels).
+- Caveat: real muse.ai Activity/Approvals DOM unproven from VM;
+  strict-label best effort, [approval-sweep] logs are the evidence.
+
+### Timestamped event log
+- events.js: 68 counters; every counted event appends
+  `{at, account, type, detail}` to `store.eventLog` (cap 2000, 30
+  days, sanitized on load; detail fixed-label whitelist only).
+  `recordCount(..., detail)`; detail=false suppresses the entry for
+  legacy aliases counted beside canonical names (main recordEvents
+  logs only the first). Tile load/auto-allow/layout/delay/companion
+  recorders append with fixed details (ms, path, layout, delay, type).
+- diagnostics.js: doc gains `recentEvents` (last 200, re-sanitized);
+  main diagnostics hash includes recent events minus upload counters
+  (no self-trigger loop). Settings Usage report lists recent events;
+  Copy report (formatReport) includes last 50.
+
+### Testing (VM; real muse.ai DOM + real Windows remain user-PC proofs)
+- Unit 10/10: sweep counters/per-account, timestamped entries,
+  alias suppression, detail whitelist, cap/sanitize, report section,
+  diagnostics recentEvents sanitized+capped, sync sweep fields,
+  main markers, version/partition.
+- Electron Xvfb fake-Muse 3/3: pending entry in Activity (another
+  chat) swept/approved/returned with timestamped sweep events;
+  no-pending sweep returns, zero approvals; toggle OFF = no sweep.
+- node --check all JS. Parent publishes ONLY with user permission;
+  attach GitHub Actions installer EXE to the release or the NSIS
+  update route falls back to zip.

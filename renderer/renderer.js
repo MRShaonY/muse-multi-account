@@ -1,4 +1,4 @@
-// Muse Multi v1.0.19 renderer — login gate, simple main screen, Settings panel.
+// Muse Multi v1.0.20 renderer — login gate, simple main screen, Settings panel.
 // English-first, EN / বাংলা / Mixed switcher. All state comes from
 // main.js via the 'state' event; this file only renders.
 'use strict';
@@ -26,6 +26,9 @@ const I18N = {
     uploadDiagnostics: 'Upload diagnostics log',
     uploadDiagHint: 'The sanitized app log (last 300 lines, emails/tokens removed) uploads to your own Firebase so AiSolution can read it without you relaying lines. A handful of writes a day, free Spark plan.',
     uploadDiagLocal: 'Local login mode: diagnostics log upload needs Firebase login — the log stays on this PC.',
+    approvalSweep: 'Periodic approval check', approvalSweepEvery: 'Check Activity/Approvals every',
+    approvalSweepHint: 'Backup: every interval, each Always Allow tile briefly opens Activity/Approvals, approves anything pending, and returns to the chat it was on. Skips while you are typing in that tile.',
+    recentEvents: 'Recent events (date-time | account | event)',
   },
   bn: {
     accounts: 'অ্যাকাউন্ট', priorityMode: 'Priority মোড', sets: 'সেট', autoFront: 'Allow এলে অটো সামনে আনবে',
@@ -50,6 +53,9 @@ const I18N = {
     uploadDiagnostics: 'Diagnostics log upload করুন',
     uploadDiagHint: 'পরিষ্কার করা app log (শেষ ৩০০ লাইন, email/token বাদ) আপনার নিজের Firebase-এ upload হবে, যাতে আপনাকে লাইন পাঠাতে না হয় — AiSolution নিজে পড়তে পারবে। দিনে মাত্র কয়েকটা write, free Spark plan।',
     uploadDiagLocal: 'Local login mode: diagnostics log upload-এর জন্য Firebase login লাগবে — log এই PC-তেই থাকবে।',
+    approvalSweep: 'নির্দিষ্ট সময় পরপর approval check', approvalSweepEvery: 'Activity/Approvals check করুন প্রতি',
+    approvalSweepHint: 'Backup ব্যবস্থা: নির্দিষ্ট সময় পরপর Always Allow tile নিজে Activity/Approvals খুলে pending approval থাকলে allow দিয়ে আগের chat-এ ফিরে আসবে। ওই tile-এ লিখতে থাকলে তখন যাবে না।',
+    recentEvents: 'সাম্প্রতিক event (তারিখ-সময় | account | event)',
   },
   mixed: {
     accounts: 'Accounts', priorityMode: 'Priority মোড', sets: 'Sets', autoFront: 'Allow এলে auto সামনে আনবে',
@@ -74,6 +80,9 @@ const I18N = {
     uploadDiagnostics: 'Diagnostics log upload করুন',
     uploadDiagHint: 'Sanitized app log (শেষ 300 লাইন, email/token বাদ) আপনার নিজের Firebase-এ upload হবে, যাতে AiSolution নিজে পড়তে পারে — আপনাকে লাইন relay করতে হবে না। দিনে কয়েকটা write, free Spark plan।',
     uploadDiagLocal: 'Local login mode: diagnostics log upload-এর জন্য Firebase login লাগবে — log এই PC-তেই থাকবে।',
+    approvalSweep: 'Periodic approval check', approvalSweepEvery: 'Activity/Approvals check প্রতি',
+    approvalSweepHint: 'Backup: interval পরপর Always Allow tile নিজে Activity/Approvals খুলে pending থাকলে approve দিয়ে আগের chat-এ ফিরে আসবে। Tile-এ typing করলে skip করবে।',
+    recentEvents: 'Recent events (date-time | account | event)',
   },
 };
 const t = (key) => (I18N[state.language] || I18N.en)[key] || I18N.en[key] || key;
@@ -88,7 +97,7 @@ let state = {
   focusedId: 1, history: [], language: 'en', layout: 4, needsAllow: [],
   pinnedSets: { A: null, B: null, C: null }, priorityMode: 'hybrid', priorityOrder: [],
   queue: [], scheduled: [], sleepInactive: false, soundOn: true, starred: [], templates: [], theme: 'dark',
-  viewLoad: {}, autoDownloadUpdates: true, autoInstallUpdates: true, uploadDiagnostics: true, usageReport: null, update: { status: 'idle', version: null, progress: null, message: '', lastCheckedAt: null },
+  viewLoad: {}, autoDownloadUpdates: true, autoInstallUpdates: true, uploadDiagnostics: true, approvalSweep: true, approvalSweepMinutes: 2, usageReport: null, update: { status: 'idle', version: null, progress: null, message: '', lastCheckedAt: null },
   diagnostics: { logPath: '', recentLog: [] },
 };
 // Login gate UI state: 'create' (first run) or 'login'. Null = follow the
@@ -314,6 +323,9 @@ function renderTop() {
   $('autoDownloadUpdatesOn').checked = state.autoDownloadUpdates !== false;
   $('autoInstallUpdatesOn').checked = state.autoInstallUpdates !== false;
   $('uploadDiagnosticsOn').checked = state.uploadDiagnostics !== false;
+  $('approvalSweepOn').checked = state.approvalSweep !== false;
+  $('approvalSweepMinutes').value = String(state.approvalSweepMinutes || 2);
+  $('approvalSweepMinutes').disabled = state.approvalSweep === false;
   $('uploadDiagnosticsOn').disabled = !(state.auth && state.auth.firebase);
   $('uploadDiagHint').textContent = (state.auth && state.auth.firebase) ? t('uploadDiagHint') : t('uploadDiagLocal');
   $('diagUploadStatus').textContent = (state.diagnostics && state.diagnostics.uploadStatus) || '';
@@ -522,7 +534,7 @@ function renderUsageDay(title, day) {
   const groups = [
     ['App', [['Opened', 'app_open'], ['Closed', 'app_close'], ['Login ok', 'login_success'], ['Login failed', 'login_fail'], ['Logout', 'logout'], ['Update-resume login', 'update_resume_login'], ['Crashes/hangs', 'crash_or_hang']]],
     ['Tiles and accounts', [['Loaded', 'tile_load_success'], ['Load failed', 'tile_load_fail'], ['Reloads', 'tile_reload'], ['Accounts added', 'account_added'], ['Accounts removed', 'account_removed'], ['Layout changes', 'layout_changed'], ['Fullscreen in', 'fullscreen_enter'], ['Fullscreen out', 'fullscreen_exit'], ['Tile focus', 'tile_focus']]],
-    ['Allow', [['Toggle ON', 'toggle_on'], ['Toggle OFF', 'toggle_off'], ['Allow All ON', 'always_allow_all_on'], ['Allow All OFF', 'always_allow_all_off'], ['Delay changes', 'delay_changed'], ['Detected', 'allow_detected'], ['Countdowns', 'countdown_started'], ['Cancelled', 'countdown_cancelled'], ['Auto-approved', 'auto_approve'], ['Manual', 'manual_approve'], ['Approve failed', 'approve_fail'], ['Click ineffective', 'click_ineffective'], ['Click retries', 'click_retry'], ['Hunts started', 'approval_hunt_start'], ['Hunts found', 'approval_hunt_success'], ['Hunts failed', 'approval_hunt_fail'], ['Return OK', 'return_to_chat_success'], ['Return failed', 'return_to_chat_fail']]],
+    ['Allow', [['Toggle ON', 'toggle_on'], ['Toggle OFF', 'toggle_off'], ['Allow All ON', 'always_allow_all_on'], ['Allow All OFF', 'always_allow_all_off'], ['Delay changes', 'delay_changed'], ['Detected', 'allow_detected'], ['Countdowns', 'countdown_started'], ['Cancelled', 'countdown_cancelled'], ['Auto-approved', 'auto_approve'], ['Manual', 'manual_approve'], ['Approve failed', 'approve_fail'], ['Click ineffective', 'click_ineffective'], ['Click retries', 'click_retry'], ['Hunts started', 'approval_hunt_start'], ['Hunts found', 'approval_hunt_success'], ['Hunts failed', 'approval_hunt_fail'], ['Sweeps started', 'approval_sweep_start'], ['Sweep approved', 'approval_sweep_approved'], ['Sweeps none', 'approval_sweep_none'], ['Sweeps aborted', 'approval_sweep_abort'], ['Return OK', 'return_to_chat_success'], ['Return failed', 'return_to_chat_fail']]],
     ['Update', [['Checks', 'update_check'], ['Check failed', 'update_check_fail'], ['Available', 'update_available'], ['Download started', 'update_download_start'], ['Download OK', 'update_download_success'], ['Download failed', 'update_download_fail'], ['Countdowns', 'update_countdown'], ['Install started', 'update_install_start'], ['Install OK', 'update_install_success'], ['Install failed', 'update_install_fail'], ['Blocked (not writable)', 'update_blocked_not_writable'], ['Heartbeat aborts', 'heartbeat_abort']]],
     ['Sync and diagnostics', [['Profile sync OK', 'profile_sync_success'], ['Profile sync failed', 'profile_sync_fail'], ['Diagnostics upload OK', 'diagnostics_upload_success'], ['Diagnostics upload failed', 'diagnostics_upload_fail'], ['Event summary uploads', 'event_summary_upload']]],
     ['Companion', [['Connections', 'companion_connect'], ['Commands', 'companion_command']]],
@@ -543,8 +555,12 @@ function renderUsageReport() {
   $('eventRecordingOn').checked = !report || report.enabled !== false;
   $('usageUploadStatus').textContent = report ? (report.lastUploadStatus || '') : '';
   if (!report) { box.textContent = 'No usage recorded yet.'; return; }
+  const esc = (x) => String(x == null ? '' : x).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  const recent = (report.recentEvents || []).slice().reverse()
+    .map((e) => `<div>${esc(e.at)} | ${esc(e.account || 'App')} | ${esc(e.type)}${e.detail ? ' | ' + esc(e.detail) : ''}</div>`).join('');
   box.innerHTML = renderUsageDay('Today', report.today)
-    + renderUsageDay('Last 7 days', report.last7Total);
+    + renderUsageDay('Last 7 days', report.last7Total)
+    + `<h4>${t('recentEvents')}</h4>` + (recent || '<div>No timestamped events recorded yet.</div>');
 }
 function renderSettings() {
   renderUsageReport();
@@ -646,6 +662,8 @@ $('eventRecordingOn').onchange = (e) => window.museMulti.toggleEventRecording(e.
 $('autoDownloadUpdatesOn').onchange = (e) => window.museMulti.toggleAutoDownloadUpdates(e.target.checked);
 $('autoInstallUpdatesOn').onchange = (e) => window.museMulti.toggleAutoInstallUpdates(e.target.checked);
 $('uploadDiagnosticsOn').onchange = (e) => window.museMulti.toggleUploadDiagnostics(e.target.checked);
+$('approvalSweepOn').onchange = (e) => window.museMulti.toggleApprovalSweep(e.target.checked);
+$('approvalSweepMinutes').onchange = (e) => window.museMulti.setApprovalSweepMinutes(Number(e.target.value));
 $('copyTileScanBtn').onclick = async () => {
   const scan = (state.diagnostics && state.diagnostics.tileScan) || {};
   const lines = state.accounts.map(a => {

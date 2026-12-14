@@ -14,6 +14,8 @@ contextBridge.exposeInMainWorld('museMulti', {
   toggleAutoDownloadUpdates: (v) => ipcRenderer.send('toggle-auto-download-updates', v),
   toggleAutoInstallUpdates: (v) => ipcRenderer.send('toggle-auto-install-updates', v),
   toggleUploadDiagnostics: (v) => ipcRenderer.send('toggle-upload-diagnostics', v),
+  toggleApprovalSweep: (v) => ipcRenderer.send('toggle-approval-sweep', v),
+  setApprovalSweepMinutes: (v) => ipcRenderer.send('set-approval-sweep-minutes', v),
   copyText: (t) => ipcRenderer.send('copy-text', t),
   setUsername: (d) => ipcRenderer.send('set-username', d),
   changeEmail: (d) => ipcRenderer.send('change-email', d),

@@ -1,4 +1,4 @@
-// Muse Multi v1.0.19 — diagnostics log sanitizing for auto-upload.
+// Muse Multi v1.0.20 — diagnostics log sanitizing for auto-upload.
 //
 // The user asked (2026-12-14) for the app log to upload itself to his
 // Firebase so the assistant can read it without him relaying lines by
@@ -21,6 +21,7 @@
 const crypto = require('crypto');
 
 const MAX_LINES = 300;
+const MAX_RECENT_EVENTS = 200; // v1.0.20 timestamped event log tail
 const MAX_LINE_CHARS = 500;
 const MAX_LABEL_CHARS = 60;
 
@@ -78,7 +79,29 @@ function tailHash(version, lines, eventSummaryToday) {
     .digest('hex');
 }
 
-function buildDiagnosticsDoc({ version, platform, lines, eventSummaryToday, secrets, now }) {
+// v1.0.20: timestamped event entries {at, account, type, detail} ride
+// in the diagnostics doc so the assistant can analyze delays/failures
+// from Firebase. Entries are already fixed-label only (events.js), but
+// sanitize again here: this doc is readable without login by design.
+function sanitizeRecentEvents(entries, secrets) {
+  if (!Array.isArray(entries)) return [];
+  return entries.slice(-MAX_RECENT_EVENTS).map((e) => {
+    if (!e || typeof e !== 'object') return null;
+    const at = typeof e.at === 'string' && !Number.isNaN(Date.parse(e.at))
+      ? new Date(e.at).toISOString() : null;
+    const type = typeof e.type === 'string' && /^[a-z_]{3,40}$/.test(e.type) ? e.type : null;
+    if (!at || !type) return null;
+    return {
+      at,
+      account: e.account == null ? null
+        : sanitizeLogLine(String(e.account).slice(0, 60), secrets),
+      type,
+      detail: sanitizeLogLine(String(e.detail || '').slice(0, 40), secrets),
+    };
+  }).filter(Boolean);
+}
+
+function buildDiagnosticsDoc({ version, platform, lines, eventSummaryToday, recentEvents, secrets, now }) {
   const cleanLines = sanitizeLogLines(lines, secrets);
   return {
     version: String(version || ''),
@@ -86,6 +109,7 @@ function buildDiagnosticsDoc({ version, platform, lines, eventSummaryToday, secr
     platform: String(platform || ''),
     lines: cleanLines,
     eventSummaryToday: eventSummaryToday || null,
+    recentEvents: sanitizeRecentEvents(recentEvents, secrets),
   };
 }
 
@@ -102,6 +126,8 @@ function isImportantLogLine(line) {
 
 module.exports = {
   MAX_LINES,
+  MAX_RECENT_EVENTS,
+  sanitizeRecentEvents,
   MAX_LINE_CHARS,
   MAX_LABEL_CHARS,
   truncateLabel,

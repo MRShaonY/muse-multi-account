@@ -26,6 +26,7 @@ const ALLOWED_PROFILE_KEYS = [
   'version', 'updatedAt', 'userId', 'username',
   'accounts', 'priorityOrder', 'pinnedSets', 'layout',
   'alwaysAllow', 'delays', 'templates', 'autoFront', 'soundOn',
+  'approvalSweep', 'approvalSweepMinutes',
   'sleepInactive', 'language', 'theme', 'priorityMode', 'starred',
 ];
 
@@ -53,6 +54,8 @@ function buildProfile(state) {
     delays: state.delays || {},
     templates: state.templates || [],
     autoFront: state.autoFront !== false,
+    approvalSweep: state.approvalSweep !== false,
+    approvalSweepMinutes: [1, 2, 5].includes(state.approvalSweepMinutes) ? state.approvalSweepMinutes : 2,
     soundOn: state.soundOn !== false,
     sleepInactive: !!state.sleepInactive,
     language: state.language || 'en',
@@ -88,6 +91,8 @@ function sanitizeProfile(profile) {
   if (!Array.isArray(clean.starred)) clean.starred = [];
   if (!clean.delays || typeof clean.delays !== 'object' || Array.isArray(clean.delays)) clean.delays = {};
   clean.username = validUsername(clean.username);
+  if (typeof clean.approvalSweep !== 'boolean') delete clean.approvalSweep;
+  if (![1, 2, 5].includes(clean.approvalSweepMinutes)) delete clean.approvalSweepMinutes;
   return clean;
 }
 
@@ -103,6 +108,8 @@ function applyProfile(profile, setters) {
   if (setters.setPinnedSets) setters.setPinnedSets(clean.pinnedSets || {});
   if (setters.setTemplates) setters.setTemplates(clean.templates || []);
   if (setters.setAutoFront) setters.setAutoFront(clean.autoFront !== false);
+  if (setters.setApprovalSweep && typeof clean.approvalSweep === 'boolean') setters.setApprovalSweep(clean.approvalSweep);
+  if (setters.setApprovalSweepMinutes && clean.approvalSweepMinutes) setters.setApprovalSweepMinutes(clean.approvalSweepMinutes);
   if (setters.setSoundOn) setters.setSoundOn(clean.soundOn !== false);
   if (setters.setSleepInactive) setters.setSleepInactive(!!clean.sleepInactive);
   if (setters.setLanguage && clean.language) setters.setLanguage(clean.language);
