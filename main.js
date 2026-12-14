@@ -1,11 +1,11 @@
-// Muse Multi v1.0.23 — Windows Electron app.
+// Muse Multi v1.0.27 — Windows Electron app.
 // One isolated WebContentsView per Muse account, each with its own session
 // partition persist:muse-<id>. Logins live in the partition (Electron
 // userData), NOT in the app folder, so updating the app never logs anyone out.
 // Partition rule (NEVER break it): an existing account keeps its
 // persist:muse-<id> forever. Renaming a partition logs that account out.
 'use strict';
-const { app, BrowserWindow, WebContentsView, ipcMain, net, session, Notification, dialog, safeStorage, clipboard } = require('electron');
+const { app, BrowserWindow, WebContentsView, ipcMain, net, session, Notification, dialog, safeStorage, clipboard, powerMonitor } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
@@ -29,6 +29,19 @@ const COMPANION_PORT = 4780;
 
 const PALETTE = ['#7c5cff', '#0ea5e9', '#22c55e', '#f59e0b', '#ef4444', '#ec4899', '#14b8a6', '#f97316', '#a855f7', '#64748b'];
 const DELAYS = [3, 4, 5]; // seconds — user-chosen auto-allow delay
+// v1.0.27 Lite: up to 100 SAVED profiles, but only 1-4 shown/active
+// tiles at a time (layout). Hidden Always-Allow-ON accounts are NOT
+// all live any more: they wake one rotation slot at a time for their
+// approval check, then sleep (view destroyed; login stays in the
+// persist:muse-<id> partition on disk). Hidden OFF accounts have no
+// view at all. Shown tiles stay live (no idle sleep for shown tiles).
+const MAX_ACCOUNTS = 100;
+const MAX_SHOWN_VIEWS = 4;
+function clampLayout(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v) || v < 1) return 4;
+  return Math.min(MAX_SHOWN_VIEWS, Math.floor(v));
+}
 
 // ---------------------------------------------------------------- accounts
 function accountsFilePath() { return path.join(__dirname, 'accounts.json'); }
@@ -43,8 +56,11 @@ function loadAccounts() {
     const raw = JSON.parse(fs.readFileSync(accountsFilePath(), 'utf8'));
     const list = Array.isArray(raw) ? raw : raw.accounts;
     if (!Array.isArray(list) || list.length === 0) return defaultAccounts(10);
+    const seenIds = new Set();
     return list
-      .filter(a => a && Number.isInteger(a.id) && a.id > 0)
+      .filter(a => a && Number.isInteger(a.id) && a.id > 0
+        && !seenIds.has(a.id) && seenIds.add(a.id))
+      .slice(0, MAX_ACCOUNTS)
       .map(a => ({
         id: a.id, name: a.name || `Muse ${a.id}`,
         partition: a.partition || `persist:muse-${a.id}`,
@@ -68,7 +84,13 @@ function saveAccounts() {
     }, null, 2));
   } catch (e) { console.error('saveAccounts failed', e); }
 }
-function nextAccountId() { return ACCOUNTS.reduce((m, a) => Math.max(m, a.id), 0) + 1; }
+// v1.0.27: never reuse an id (its partition may still hold the removed
+// account's login on disk). The floor persists in the state file.
+let nextAccountIdFloor = ACCOUNTS.reduce((m, a) => Math.max(m, a.id), 0) + 1;
+function nextAccountId() {
+  return Math.max(ACCOUNTS.reduce((m, a) => Math.max(m, a.id), 0) + 1,
+    nextAccountIdFloor || 0);
+}
 
 // ------------------------------------------------------------------- state
 // Everything user-facing lives in Electron userData (muse-multi-state.json),
@@ -513,18 +535,24 @@ async function ensureFirebaseSession(reason) {
     pushState();
     return null;
   }
-  if (firebaseSession) {
+  if (firebaseSession && firebaseSession.expiresAt > Date.now() + 5 * 60 * 1000) {
     cloudSessionMissing = false;
     logEvent('firebase-session', null, `present (${reason || 'check'})`);
     return firebaseSession;
   }
+  // v1.0.27: a session that exists but is expired / near expiry is
+  // refreshed from its refresh token (resume/focus path), not trusted
+  // until an upload fails with it.
+  const expiringRefresh = firebaseSession && firebaseSession.refreshToken
+    ? firebaseSession.refreshToken : null;
   if (firebaseSessionCheck) return firebaseSessionCheck;
   firebaseSessionCheck = (async () => {
     const stored = loadStoredRefreshToken();
-    if (stored && stored.refreshToken) {
+    const refreshToken = expiringRefresh || (stored && stored.refreshToken);
+    if (refreshToken) {
       try {
-        const fresh = await firebase.refreshIdToken(firebaseConfig, stored.refreshToken);
-        firebaseSession = { ...fresh, email: stored.email || accountEmail };
+        const fresh = await firebase.refreshIdToken(firebaseConfig, refreshToken);
+        firebaseSession = { ...fresh, email: (stored && stored.email) || accountEmail };
         accountEmail = accountEmail || firebaseSession.email || null;
         cloudSessionMissing = false;
         saveFirebaseSession(); // persist rotated refresh token
@@ -570,7 +598,7 @@ function applyDownloadedProfile(profile) {
     const localManual = new Map(ACCOUNTS
       .filter(a => a.nameSource === 'manual').map(a => [a.id, a.name]));
     ACCOUNTS.length = 0;
-    for (const a of clean.accounts) {
+    for (const a of clean.accounts.slice(0, MAX_ACCOUNTS)) { // v1.0.27 Lite cap
       const acc = { ...a, needsAllow: false };
       // Manual rename wins over a synced auto/default name.
       if (localManual.has(acc.id) && acc.nameSource !== 'manual') {
@@ -586,7 +614,7 @@ function applyDownloadedProfile(profile) {
   priorityOrder = (clean.priorityOrder || []).filter(id => known.has(id));
   for (const a of ACCOUNTS) if (!priorityOrder.includes(a.id)) priorityOrder.push(a.id);
   if (!known.has(focusedId)) focusedId = priorityOrder[0];
-  if (clean.layout) layout = clean.layout;
+  if (clean.layout) layout = clampLayout(clean.layout); // v1.0.27 Lite
   alwaysAllow = new Set((clean.alwaysAllow || []).filter(id => known.has(id)));
   delays = clean.delays || {};
   pinnedSets = { A: null, B: null, C: null, ...(clean.pinnedSets || {}) };
@@ -789,8 +817,19 @@ function startLoad(id, force) {
 // Wake every shown tile that has not loaded yet — all together, instantly.
 function syncTileLoading() {
   if (!loggedIn) return;
-  for (const id of visibleIds()) {
+  const shown = visibleIds();
+  for (const id of shown) {
     if (viewLoadState(id).status === 'sleeping') startLoad(id);
+  }
+  // v1.0.27 Lite: a view that is no longer shown sleeps (destroyed)
+  // unless it is the hidden Always-Allow rotation wake currently
+  // checking, or it is busy (countdown/click/hunt/sweep/return) or
+  // has a pending Allow the user still has to act on. Login stays in
+  // the partition; showing the account again reloads it.
+  for (const acc of ACCOUNTS) {
+    if (shown.includes(acc.id) || !views.has(acc.id)) continue;
+    if (liteAwakeHidden.has(acc.id)) continue;
+    sleepAccountView(acc.id, 'not shown (Lite)');
   }
   ensureHiddenAlwaysAllowViews('sync');
   pushState();
@@ -1019,7 +1058,8 @@ function applyStateObject(s) {
     priorityOrder = s.priorityOrder.filter(id => known.has(id));
     for (const a of ACCOUNTS) if (!priorityOrder.includes(a.id)) priorityOrder.push(a.id);
   }
-  if (s.layout) layout = s.layout;
+  if (s.layout) layout = clampLayout(s.layout); // v1.0.27 Lite max 4 shown (old 6/9 -> 4)
+  if (Number.isInteger(s.nextAccountIdFloor)) nextAccountIdFloor = s.nextAccountIdFloor;
   if (typeof s.autoFront === 'boolean') autoFront = s.autoFront;
   if (typeof s.soundOn === 'boolean') soundOn = s.soundOn;
   if (typeof s.sleepInactive === 'boolean') sleepInactive = s.sleepInactive;
@@ -1073,6 +1113,7 @@ function saveState() {
       activity, alwaysAllow: [...alwaysAllow], autoFront, delays, history,
       language, layout, pinnedSets, priorityMode, priorityOrder,
       autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, instantUiUpdates, advancedMode, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
+      nextAccountIdFloor,
     }, null, 2);
     const tmp = statePath() + '.tmp';
     fs.writeFileSync(tmp, data);
@@ -1147,84 +1188,215 @@ function statePayload() {
     version: app.getVersion(),
     uiVersion: currentUiVersion(), uiSource: activeUiSource, lastUiUpdate,
     diagnostics: { install: installInfo(), logPath: logFilePath(), recentLog: recentLogLines.slice(-30), tileScan: tileScanLatest, uploadStatus: diagUploadStatus, uploadInfo: { ...diagUploadInfo, configPresent: !!firebaseConfig, sessionPresent: !!firebaseSession, toggleOn: !!uploadDiagnostics, pending: !!diagState.pending }, ui: uiDiagnostics(), ram: lastRamMetrics },
+    lite: liteStats(), // v1.0.27 saved/shown/live/sleeping counts
     viewLoad: Object.fromEntries([...viewLoad.entries()].map(([id, v]) => [id, { certInfo: v.certInfo, error: v.error, lastError: v.lastError, status: v.status, url: v.url }])),
   };
 }
 function pushState() { if (win) win.webContents.send('state', statePayload()); }
 
 // --------------------------------- hidden Always-Allow accounts
-// v1.0.23 (user requirement 2026-12-14): layout shows 4, but Muse 6-10
-// with Always Allow ON are not on screen — they must still auto-approve,
-// including while the app is minimized/covered and he works in Chrome.
-// Mechanism: hidden ON accounts get LIVE offscreen WebContentsViews
-// (full-size bounds parked off-window, backgroundThrottling false, so
-// preload detection + countdown work in seconds), created staggered
-// (RAM guard: only ON accounts, one load every few seconds). The
-// periodic full-coverage sweep rotates hidden ON accounts in groups
-// of 4, one group per periodic-check interval, so each hidden account
-// is checked at least every ~4-6 min (weak-indicator accounts are
-// swept immediately, bypassing rotation). Shown tiles/layout are
-// never touched; hidden views never steal focus.
+// v1.0.23: hidden Always-Allow-ON accounts must still auto-approve
+// while not on screen. v1.0.27 Lite changes HOW, for RAM: they are no
+// longer all live offscreen at once. Up to 100 profiles can be saved,
+// only 1-4 tiles are shown, and hidden ON accounts WAKE in rotation
+// (slots = max(1, 4 - shown), so layout 1 wakes up to 3 hidden and
+// layout 4 wakes 1 — peak live views = shown + rotation slots, never
+// one view per saved profile), run their approval check (direct
+// detection + tile-scan + full sweep), then SLEEP: the view is
+// destroyed and only the on-disk partition (login) remains. Hidden
+// OFF accounts never get a view. Shown tiles stay live; there is no
+// idle sleep for a shown tile. Honest trade-off: with very many
+// hidden ON accounts the rotation cycle is longer than the sweep
+// interval (each wake takes load + check time) — the [lite] log line
+// names the cycle estimate instead of pretending otherwise.
 const HIDDEN_OFFSCREEN_BOUNDS = { x: -1400, y: 0, width: 1000, height: 750 };
 const HIDDEN_LOAD_STAGGER_MS = Number(process.env.MUSE_MULTI_HIDDEN_STAGGER_MS) || 3000;
 const HIDDEN_SWEEP_STAGGER_MS = Number(process.env.MUSE_MULTI_HIDDEN_SWEEP_STAGGER_MS) || 10000;
-let hiddenCreatedViews = new Set(); // ids whose view exists only for hidden auto-approve
-let hiddenLoadTimers = new Map(); // id -> timer
+const LITE_WAKE_LOAD_TIMEOUT_MS = Number(process.env.MUSE_MULTI_LITE_WAKE_LOAD_MS) || 45000; // test hook
+const LITE_WAKE_SETTLE_MS = Number(process.env.MUSE_MULTI_LITE_WAKE_SETTLE_MS) || 120000; // test hook
+let hiddenCreatedViews = new Set(); // legacy name: ids woken only for hidden auto-approve
+let hiddenLoadTimers = new Map(); // id -> timer (legacy stagger, kept for cleanup paths)
 let hiddenRotationIndex = 0;
 let hiddenRotationNextAt = 0;
 let hiddenFailedRetryAt = {}; // id -> last failed-load retry
+let liteAwakeHidden = new Set(); // ids currently woken for a hidden check
+let liteWakeNextAt = {}; // id -> earliest next rotation wake
+let liteWakePriority = []; // ids to wake first (just turned ON / manual)
+let liteLastWakeAt = {}; // id -> last wake start (cycle estimate)
 function isHiddenAccount(id) {
   return loggedIn && !visibleIds().includes(id);
 }
 function hiddenAlwaysAllowIds() {
   const shown = visibleIds();
-  return ACCOUNTS.filter(a => alwaysAllow.has(a.id) && !shown.includes(a.id)).map(a => a.id);
+  // Priority order first, so the accounts the user ranked highest are
+  // checked earliest in each rotation cycle.
+  return priorityOrder.filter(id => alwaysAllow.has(id) && !shown.includes(id)
+    && ACCOUNTS.some(a => a.id === id));
+}
+function liteSlots() {
+  return Math.max(1, MAX_SHOWN_VIEWS - visibleIds().length);
+}
+function liteStats() {
+  const shown = visibleIds();
+  const live = [...views.keys()];
+  return {
+    saved: ACCOUNTS.length,
+    shown: shown.length,
+    live: live.length,
+    hiddenAwake: [...liteAwakeHidden].filter(id => views.has(id)).length,
+    sleeping: ACCOUNTS.filter(a => !views.has(a.id)).length,
+    maxShown: MAX_SHOWN_VIEWS,
+    maxAccounts: MAX_ACCOUNTS,
+    slots: liteSlots(),
+  };
+}
+function accountBusy(id) {
+  return pendingCountdowns.has(id) || allowClickInProgress.has(id)
+    || huntInProgress.has(id) || sweepInProgress.has(id)
+    || returnInProgress.has(id);
+}
+// Sleep one account: destroy its view, keep the partition/login on
+// disk. Never sleeps a shown tile, a busy account, or one with a
+// pending Allow still waiting for the user (needsAllow with no
+// countdown running for an OFF account). Returns true if slept.
+function sleepAccountView(id, reason) {
+  if (!views.has(id)) return false;
+  if (visibleIds().includes(id)) return false; // shown tiles stay live
+  if (accountBusy(id)) return false;
+  const acc = ACCOUNTS.find(a => a.id === id);
+  if (acc && acc.needsAllow && !alwaysAllow.has(id)) return false;
+  removeView(id);
+  const prev = viewLoadState(id);
+  viewLoad.set(id, { ...prev, status: 'sleeping', error: null, loadStartedAt: null });
+  liteAwakeHidden.delete(id);
+  hiddenCreatedViews.delete(id);
+  logEvent('lite', id,
+    `sleep Muse ${id} (${reason || 'Lite'}): view closed, login kept in ${acc ? acc.partition : 'partition'}; `
+    + `${liteStats().live} live view(s), ${liteStats().sleeping} sleeping of ${ACCOUNTS.length} saved`);
+  pushState();
+  return true;
 }
 function ensureHiddenAlwaysAllowViews(reason) {
   if (!loggedIn) return;
+  // Cleanup: an awake hidden account that became shown is just a tile
+  // now; one turned OFF while hidden sleeps at once (RAM guard).
+  for (const id of [...liteAwakeHidden]) {
+    if (visibleIds().includes(id)) { liteAwakeHidden.delete(id); hiddenCreatedViews.delete(id); continue; }
+    if (!alwaysAllow.has(id)) sleepAccountView(id, 'Always Allow OFF while hidden');
+  }
   const hidden = hiddenAlwaysAllowIds();
-  hidden.forEach((id, i) => {
+  if (!hidden.length) return;
+  const slots = liteSlots();
+  let awake = [...liteAwakeHidden].filter(id => views.has(id) || hiddenLoadTimers.has(id)).length;
+  if (awake >= slots) return;
+  const now = Date.now();
+  // Priority wakes first (just turned ON), then round-robin by
+  // priority order, skipping accounts not yet due for their next check.
+  const queue = [];
+  for (const id of liteWakePriority) if (hidden.includes(id) && !queue.includes(id)) queue.push(id);
+  for (let k = 0; k < hidden.length; k++) {
+    const id = hidden[(hiddenRotationIndex + k) % hidden.length];
+    if (!queue.includes(id)) queue.push(id);
+  }
+  for (const id of queue) {
+    if (awake >= slots) break;
+    if (liteAwakeHidden.has(id) || hiddenLoadTimers.has(id)) continue;
+    const due = liteWakePriority.includes(id) || now >= (liteWakeNextAt[id] || 0);
+    if (!due) continue;
+    liteWakePriority = liteWakePriority.filter(x => x !== id);
+    const idx = hidden.indexOf(id);
+    if (idx >= 0) hiddenRotationIndex = (idx + 1) % hidden.length;
+    awake += 1;
+    wakeHiddenAccount(id, reason || 'rotation'); // async, sleeps itself after the check
+  }
+}
+// Wake one hidden Always-Allow-ON account, check it, sleep it again.
+// The check is the same evidence as before Lite: page load (preload
+// direct detection runs), tile-scan labels, account-name scan, and —
+// when the periodic check is on — the full approval sweep. It stays
+// awake while a countdown/click/hunt/return settles, then sleeps.
+async function wakeHiddenAccount(id, reason) {
+  if (!loggedIn || liteAwakeHidden.has(id)) return false;
+  const acc = ACCOUNTS.find(a => a.id === id);
+  if (!acc || !alwaysAllow.has(id) || visibleIds().includes(id)) return false;
+  liteAwakeHidden.add(id);
+  hiddenCreatedViews.add(id);
+  liteLastWakeAt[id] = Date.now();
+  const hiddenCount = hiddenAlwaysAllowIds().length;
+  const cycleMin = Math.max(1, Math.round(
+    (hiddenCount / liteSlots()) * (sweepIntervalMs() / 60000)));
+  logEvent('lite', id,
+    `wake Muse ${id} for hidden Always-Allow check (${reason || 'rotation'}); `
+    + `${hiddenCount} hidden ON, ${liteSlots()} rotation slot(s), full cycle about ${cycleMin} min at the current check interval; shown layout untouched`);
+  logEvent('hidden-account', id,
+    `check ${acc.name}: waking hidden Always-Allow account for its check, then it sleeps again (Lite)`);
+  try {
     const st = viewLoadState(id).status;
-    if (views.has(id) && st !== 'sleeping') {
-      if (st === 'failed' && Date.now() - (hiddenFailedRetryAt[id] || 0) > 5 * 60 * 1000) {
-        hiddenFailedRetryAt[id] = Date.now();
-        const acc = ACCOUNTS.find(a => a.id === id);
-        logEvent('hidden-account', id, `check ${acc ? acc.name : 'Muse ' + id}: hidden view load failed — retrying load in background`);
-        startLoad(id, true);
-      }
-      return;
+    if (!views.has(id) || st === 'sleeping' || st === 'failed') {
+      startLoad(id, st === 'failed');
+      layoutViews({ push: false }); // park offscreen
     }
-    if (hiddenLoadTimers.has(id)) return;
-    const timer = setTimeout(() => {
-      hiddenLoadTimers.delete(id);
-      if (!loggedIn || !alwaysAllow.has(id) || visibleIds().includes(id)) return;
-      hiddenCreatedViews.add(id);
-      const acc = ACCOUNTS.find(a => a.id === id);
-      logEvent('hidden-account', id,
-        `check ${acc ? acc.name : 'Muse ' + id}: loading live offscreen view for hidden Always-Allow account (${reason || 'ensure'})`);
-      startLoad(id);
-      layoutViews({ push: false });
-      // First rotation check soon after load, not a full interval later.
-      if (!hiddenRotationNextAt || hiddenRotationNextAt > Date.now() + 15000) {
-        hiddenRotationNextAt = Date.now() + 15000;
-      }
-    }, i * HIDDEN_LOAD_STAGGER_MS);
-    if (timer.unref) timer.unref();
-    hiddenLoadTimers.set(id, timer);
-  });
-  // RAM guard cleanup: a view created only for hidden auto-approve is
-  // destroyed when Always Allow turns OFF while still hidden (login
-  // stays in its partition; showing it later reloads it).
-  for (const id of [...hiddenCreatedViews]) {
-    if (visibleIds().includes(id)) { hiddenCreatedViews.delete(id); continue; }
-    if (!alwaysAllow.has(id)) {
-      hiddenCreatedViews.delete(id);
-      if (hiddenLoadTimers.has(id)) { clearTimeout(hiddenLoadTimers.get(id)); hiddenLoadTimers.delete(id); }
-      removeView(id);
-      viewLoad.delete(id);
-      const acc = ACCOUNTS.find(a => a.id === id);
-      logEvent('hidden-account', id, `${acc ? acc.name : 'Muse ' + id}: Always Allow OFF — hidden offscreen view closed (RAM guard)`);
+    // Wait for the page (bounded). A failed load still gets its
+    // tile-scan attempt, then sleeps and retries next cycle.
+    const loadDeadline = Date.now() + LITE_WAKE_LOAD_TIMEOUT_MS;
+    while (Date.now() < loadDeadline && loggedIn && views.has(id)) {
+      const s2 = viewLoadState(id).status;
+      if (s2 === 'loaded' || s2 === 'failed') break;
+      if (accountBusy(id)) break; // detection already fired during load
+      await sleep(400);
     }
+    if (!loggedIn || !views.has(id)) return false;
+    if (visibleIds().includes(id)) { liteAwakeHidden.delete(id); return true; } // user opened it
+    // Direct-detection evidence + name, same as the tile-scan timer.
+    const wakeScanId = `wake-${++nameScanCounter}`;
+    try {
+      const scan = await scanTileLabels(id);
+      if (scan) {
+        const line = `path=${String(scan.path || '/').slice(0, 120)} labels=${JSON.stringify(scan.labels || [])}`;
+        tileScanLatest[id] = { ...(tileScanLatest[id] || {}), at: new Date().toISOString(), line };
+        logEvent('tile-scan', id, line);
+        applyComposerAdjacentName(id, scan.labels || [], wakeScanId);
+        maybeStartApprovalHunt(id, scan.labels || [], 'lite-wake');
+      }
+    } catch {}
+    scanAccountName(id, wakeScanId);
+    // Full periodic sweep (places: chat/bottom-nav/side-chats/activity).
+    // sweepApproval guards ON-only + busy itself; if a countdown is
+    // already running from direct detection it returns at once and
+    // the settle wait below covers the approve.
+    if (approvalSweep && alwaysAllow.has(id) && !visibleIds().includes(id)) {
+      await sweepApproval(id, 'hidden-rotation');
+    } else {
+      await sleep(Math.min(3000, LITE_WAKE_SETTLE_MS)); // let direct detection fire
+    }
+    // Settle: never sleep mid-countdown/click/hunt/return. A pending
+    // flag with nothing running (no-button verdict) does not block
+    // sleep forever — the flag stays, the next wake retries, and a
+    // manual Approve wakes the account first.
+    const settleDeadline = Date.now() + LITE_WAKE_SETTLE_MS;
+    while (Date.now() < settleDeadline && loggedIn && views.has(id)
+        && !visibleIds().includes(id) && accountBusy(id)) {
+      await sleep(400);
+    }
+    return true;
+  } catch (e) {
+    logEvent('lite', id, `wake check Muse ${id} failed (${(e && e.message) || e}) — sleeping, retries next cycle`);
+    return false;
+  } finally {
+    liteWakeNextAt[id] = Date.now() + sweepIntervalMs();
+    if (loggedIn && !visibleIds().includes(id)) {
+      if (!sleepAccountView(id, 'hidden check done')) {
+        // Busy past the settle cap or pending for the user: stay awake
+        // and let sync/timer sleep it once free (never force-close).
+        logEvent('lite', id, `Muse ${id} stays awake for now (busy or pending Allow) — sleeps when free`);
+        setTimeout(() => { ensureHiddenAlwaysAllowViews('lite-retry-sleep'); }, 15000).unref?.();
+      }
+    } else {
+      liteAwakeHidden.delete(id);
+    }
+    // Fill the freed rotation slot with the next due hidden account.
+    if (loggedIn) setTimeout(() => ensureHiddenAlwaysAllowViews('rotation-next'), 250).unref?.();
+    pushState();
   }
 }
 
@@ -1279,6 +1451,7 @@ function layoutViews(opts) {
     // size, parked off-window) so detection/sweep approve in background.
     // Never covers the Settings modal (x is off-window), never focused.
     if (idx === -1 && loggedIn && alwaysAllow.has(acc.id)
+        && liteAwakeHidden.has(acc.id)
         && st !== 'failed' && st !== 'sleeping') {
       try { v.setVisible(true); } catch {}
       try { v.setBounds(HIDDEN_OFFSCREEN_BOUNDS); } catch {}
@@ -1657,6 +1830,15 @@ async function checkUiUpdate(reason) {
   }
 }
 
+let lastFirebaseRefreshCheckAt = 0;
+function maybeRefreshFirebaseSession(reason) {
+  if (!loggedIn || !firebaseConfig) return;
+  if (firebaseSession && firebaseSession.expiresAt > Date.now() + 5 * 60 * 1000) return;
+  const now = Date.now();
+  if (now - lastFirebaseRefreshCheckAt < 60000) return; // focus flapping guard
+  lastFirebaseRefreshCheckAt = now;
+  ensureFirebaseSession(reason || 'resume check');
+}
 function enterApp(enterReason) {
   if (appEntered) return;
   appEntered = true;
@@ -1702,11 +1884,7 @@ function enterApp(enterReason) {
   }
   layoutViews();
   pushState();
-  if (win) {
-    win.webContents.send('companion-info', {
-      port: COMPANION_PORT, token: companionToken, url: `http://localhost:${COMPANION_PORT}`,
-    });
-  }
+  sendCompanionInfo();
 }
 function createWindow() {
   clearFalseAutoNames('startup');
@@ -1721,24 +1899,34 @@ function createWindow() {
   // app folder — dropping a real config in any of those turns Firebase
   // login + profile sync on with no rebuild. The shipped placeholder has
   // empty values and counts as not configured.
-  const cfgFound = firebase.loadFirebaseConfigWithSource([
+  // v1.0.27 auto-import: search userData, beside the exe, the app
+  // folder and resources; a valid config found anywhere outside
+  // userData is copied INTO userData at startup (overwriting a
+  // placeholder/invalid userData copy — the old copy-only-if-absent
+  // rule left a placeholder in place, so the next installer update
+  // lost the config again). One paste / one found config then lasts
+  // forever in userData; updates never touch it.
+  const cfgDirs = [...new Set([
     app.getPath('userData'),
     path.dirname(app.getPath('exe')),
     __dirname,
-  ]);
+    process.resourcesPath,
+  ].filter(Boolean))];
+  const cfgFound = firebase.loadFirebaseConfigWithSource(cfgDirs);
   firebaseConfig = cfgFound ? cfgFound.cfg : null;
-  // v1.0.24: installer updates replace the install folder — a config
-  // that only lived beside the exe could vanish with it. Copy a valid
-  // config into userData once so updates can never lose cloud login.
   if (cfgFound && cfgFound.dir !== app.getPath('userData')) {
     try {
       const dest = path.join(app.getPath('userData'), 'firebase-config.json');
-      if (!fs.existsSync(dest)) {
-        fs.writeFileSync(dest + '.tmp', JSON.stringify(cfgFound.cfg, null, 2));
-        fs.renameSync(dest + '.tmp', dest);
-        logEvent('cloud-config', null, 'firebase config copied to userData so installer updates cannot lose it');
-      }
-    } catch {}
+      fs.writeFileSync(dest + '.tmp', JSON.stringify(cfgFound.cfg, null, 2));
+      fs.renameSync(dest + '.tmp', dest);
+      logEvent('cloud-config', null,
+        'firebase config auto-imported to userData at startup (found outside userData) — updates cannot lose it now');
+    } catch (e) {
+      logEvent('cloud-config', null,
+        `firebase config found but auto-import to userData failed (${(e && e.message) || e}) — cloud login works this run, paste it in Settings to make it permanent`);
+    }
+  } else if (cfgFound) {
+    logEvent('cloud-config', null, 'firebase config loaded from userData (permanent, survives updates)');
   }
   diagUploadInfo.configPresent = !!firebaseConfig;
   if (firebaseConfig) {
@@ -1759,7 +1947,10 @@ function createWindow() {
   for (const ev of ['maximize', 'unmaximize', 'restore', 'show']) {
     win.on(ev, () => setTimeout(() => recoverAllTileViews(`window-${ev}`, true), 300));
   }
-  win.on('focus', () => { maybeCheckUpdatesOnFocus(); }); // v1.0.17
+  win.on('focus', () => {
+    maybeCheckUpdatesOnFocus(); // v1.0.17
+    maybeRefreshFirebaseSession('window focus'); // v1.0.27
+  });
   win.webContents.on('render-process-gone', () => recordEvent('crash_or_hang'));
   win.webContents.on('unresponsive', () => recordEvent('crash_or_hang'));
   // v1.0.9: update check runs at startup, before login — if a newer
@@ -2193,15 +2384,28 @@ function handleSaveCloudConfig(text) {
     : 'Profile sync: Firebase configured — log in to sync your profile.';
   if (loggedIn && !firebaseSession) cloudSessionMissing = true;
   logEvent('cloud-config', null, 'cloud config saved via paste: yes (userData, survives updates)');
-  reply({ ok: true });
+  reply({ ok: true, needsLogin: !!(loggedIn && !firebaseSession) });
   pushState(); // auth screen / Settings re-render at once
-  if (loggedIn) ensureFirebaseSession('config pasted in Settings');
+  if (loggedIn) {
+    // One paste -> userData forever. If a stored session refreshes,
+    // ensureFirebaseSession flushes diagnostics/events/profile; if
+    // not, the banner asks for one login and completeLogin flushes.
+    ensureFirebaseSession('config pasted in Settings').then((session) => {
+      if (session) uploadDiagnosticsLog('config pasted + session restored', { force: true });
+      pushState();
+    });
+  }
 }
 
 // ------------------------------------------------------------------ accounts
 function addAccount(name) {
-  if (ACCOUNTS.length >= 40) return null;
+  if (ACCOUNTS.length >= MAX_ACCOUNTS) {
+    logEvent('account-added', null, `account list is full (${MAX_ACCOUNTS} saved profiles, Lite) — remove one before adding`);
+    pushState();
+    return null;
+  }
   const id = nextAccountId();
+  nextAccountIdFloor = id + 1; // never reuse this id/partition later
   const acc = {
     color: PALETTE[(id - 1) % PALETTE.length], group: 'Main', id,
     name: (name && String(name).trim()) || `Muse ${id}`,
@@ -2210,7 +2414,7 @@ function addAccount(name) {
   ACCOUNTS.push(acc);
   priorityOrder.push(id);
   saveAccounts(); saveState();
-  syncTileLoading(); // sleeps until shown (v1.0.6)
+  syncTileLoading(); // v1.0.27 Lite: saved only, no view until shown/woken
   layoutViews();
   recordEvent('account_added', id);
   logEvent('account-added', id, `${acc.name} added`);
@@ -2223,6 +2427,12 @@ function removeAccount(id) {
   const acc = ACCOUNTS[idx];
   removeView(id);
   viewLoad.delete(id);
+  liteAwakeHidden.delete(id);
+  hiddenCreatedViews.delete(id);
+  liteWakePriority = liteWakePriority.filter(x => x !== id);
+  delete liteWakeNextAt[id];
+  nextAccountIdFloor = Math.max(nextAccountIdFloor || 0, id + 1); // never reuse id/partition
+  if (accountNameSightings[id]) delete accountNameSightings[id];
   ACCOUNTS.splice(idx, 1);
   priorityOrder = priorityOrder.filter(x => x !== id);
   alwaysAllow.delete(id);
@@ -2264,11 +2474,19 @@ function renameAccount(id, name, color, group) {
 let accountNameScanAt = {}; // id -> last scan timestamp
 // v1.0.26 (Hermes live v1.0.25): Muse 3 became "Scheduled task" and
 // Muse 4 became "you" from chat-area assistant labels. Generic /
-// chat-derived labels are NEVER account names. Stable identity
-// sources (profile/avatar/tooltip/element/storage/meta/title) win;
-// assistant/composer labels only apply when corroborated by an
-// identity source or stable across scans >=60s apart. Otherwise the
-// sidebar falls back to "Muse N".
+// chat-derived labels are NEVER account names (blocklist below).
+// v1.0.27 (Hermes QA v1.0.26): the v1.0.26 corroboration rule was too
+// strict — AiSolution / MD 02 were ALSO lost and Muse 1/2 fell back
+// to generic. New rule: a DISTINCTIVE label (not blocklisted incl.
+// you/Scheduled task/Idle/Main chat/task/chat/review/approval words,
+// 2-40 chars, has a letter, not a sentence) sticks when EITHER it is
+// seen in 2 consecutive tile-scans, OR a scan label and a chat-
+// identity element agree in the same scan (composer-adjacent label ==
+// assistant/identity element, or any identity source). No profile
+// source is required for a distinctive label. A first sighting
+// schedules one rescan so the second consecutive scan actually
+// happens instead of waiting for the 5-minute timer. Manual rename
+// always wins; false saved auto names are cleared.
 const BLOCKED_ACCOUNT_NAMES = new Set([
   'you', 'me', 'user', 'users', 'assistant', 'agent', 'ai', 'bot', 'system',
   'scheduled task', 'scheduled tasks', 'task', 'tasks', 'stop task',
@@ -2284,6 +2502,26 @@ const BLOCKED_ACCOUNT_NAMES = new Set([
   'history', 'apps', 'grid', 'search', 'notification', 'notifications',
   'sign in', 'log in', 'login', 'send', 'voice', 'microphone',
   'attach file', 'dictate a message', 'composer', 'scheduled',
+  // v1.0.27 Hermes QA: Muse 4 was misnamed "for" from chat text.
+  // Single common words are never account names.
+  'for', 'the', 'and', 'with', 'from', 'this', 'that', 'then', 'than',
+  'there', 'here', 'what', 'when', 'where', 'which', 'while', 'will',
+  'would', 'could', 'should', 'have', 'has', 'had', 'are', 'was',
+  'were', 'been', 'being', 'your', 'yours', 'our', 'ours', 'their',
+  'them', 'they', 'she', 'her', 'hers', 'him', 'his', 'its', 'it',
+  'not', 'but', 'all', 'any', 'can', 'did', 'does', 'done', 'get',
+  'got', 'how', 'into', 'just', 'like', 'more', 'most', 'much',
+  'new', 'now', 'off', 'old', 'one', 'only', 'other', 'out', 'over',
+  'own', 'same', 'see', 'some', 'such', 'take', 'too', 'two', 'use',
+  'used', 'using', 'very', 'want', 'way', 'well', 'who', 'why',
+  'yes', 'yet', 'about', 'after', 'again', 'also', 'back', 'because',
+  'before', 'below', 'between', 'both', 'each', 'few', 'first',
+  'good', 'great', 'help', 'keep', 'know', 'last', 'later', 'let',
+  'lets', 'look', 'make', 'many', 'may', 'might', 'must', 'need',
+  'next', 'once', 'open', 'per', 'please', 'right', 'said', 'say',
+  'says', 'see', 'set', 'show', 'since', 'still', 'sure', 'thank',
+  'thanks', 'thing', 'think', 'through', 'time', 'try', 'under',
+  'until', 'upon', 'via', 'work', 'working', 'year', 'years',
 ]);
 const BLOCKED_NAME_WORDS = /\b(task|tasks|chat|chats|review|approval|approvals)\b/i;
 function validAccountDisplayName(raw, src) {
@@ -2312,37 +2550,115 @@ function validAccountDisplayName(raw, src) {
       && lower.split(' ').some(w => BLOCKED_ACCOUNT_NAMES.has(w))) return null;
   return s;
 }
-const IDENTITY_NAME_SOURCES = new Set(['profile', 'tooltip', 'element', 'storage', 'meta', 'title']);
-let accountNameSightings = {}; // id -> Map(name -> {first,last,sources:Set})
-function nameStableMs() {
-  return Number(process.env.MUSE_MULTI_NAME_STABLE_MS) || 60000; // test hook
+const IDENTITY_NAME_SOURCES = new Set(['profile', 'tooltip', 'element', 'header', 'storage', 'meta', 'title']); // stable sources only — never assistant/chat
+// Distinctive = a label that can only plausibly be a person's/account
+// name: passes the blocklist validation, has a letter, is not the
+// generic "Muse N", and is not a sentence fragment.
+function isDistinctiveAccountName(raw, src) {
+  const s = validAccountDisplayName(raw, src || 'assistant');
+  if (!s) return null;
+  if (!/\p{L}/u.test(s)) return null; // must contain a letter (MD 02 ok, 1234 not)
+  if (/^Muse \d+$/i.test(s)) return null; // generic fallback, not a name
+  if (s.endsWith('.')) return null; // sentence punctuation
+  const words = s.split(' ');
+  if (words.every(w => BLOCKED_ACCOUNT_NAMES.has(w.toLowerCase()))) return null;
+  if (words.length >= 3
+      && /\b(the|and|your|please|thanks|thank|hello|this|that|with|from|for|are|was|will)\b/i.test(s)) {
+    return null; // reads like a sentence, not a name
+  }
+  return s;
 }
-function recordNameSighting(id, name, src) {
+let accountNameSightings = {}; // id -> Map(name -> {first,last,sources:Set,scanIds:Set,streak})
+let accountNameScanState = {}; // id -> {scanId, names:Set, streaks:Map, prevNames:Set, prevStreaks:Map}
+let nameScanCounter = 0;
+let accountNameRescanTimers = {}; // id -> timer (second consecutive scan)
+function nameStableMs() {
+  return Number(process.env.MUSE_MULTI_NAME_STABLE_MS) || 60000; // test hook (extra path only)
+}
+function nameRescanMs() {
+  return Number(process.env.MUSE_MULTI_NAME_RESCAN_MS) || 12000; // test hook
+}
+// One scan = one observation of the tile (a scanAccountName DOM scan,
+// or a tile-scan label list). Callers that produce both from the same
+// observation pass the same scanId so it counts once, not twice.
+function beginNameScan(id, scanId) {
+  const sid = scanId || `scan-${++nameScanCounter}`;
+  const cur = accountNameScanState[id];
+  if (!cur || cur.scanId !== sid) {
+    accountNameScanState[id] = {
+      scanId: sid,
+      prevNames: cur ? cur.names : new Set(),
+      prevStreaks: cur ? cur.streaks : new Map(),
+      names: new Set(),
+      streaks: new Map(),
+    };
+  }
+  return sid;
+}
+function recordNameSighting(id, name, src, scanId) {
+  const sid = beginNameScan(id, scanId);
+  const st = accountNameScanState[id];
+  if (!st.names.has(name)) {
+    st.names.add(name);
+    // Consecutive-scan streak: present in the previous scan too?
+    st.streaks.set(name, st.prevNames.has(name)
+      ? (st.prevStreaks.get(name) || 1) + 1 : 1);
+  }
   if (!accountNameSightings[id]) accountNameSightings[id] = new Map();
   const now = Date.now();
   let e = accountNameSightings[id].get(name);
-  if (!e) { e = { first: now, last: now, sources: new Set() }; accountNameSightings[id].set(name, e); }
+  if (!e) {
+    e = { first: now, last: now, sources: new Set(), scanIds: new Set(), streak: 1 };
+    accountNameSightings[id].set(name, e);
+  }
   e.last = now;
+  e.streak = st.streaks.get(name) || 1;
+  e.scanIds.add(sid);
   if (src) e.sources.add(src);
   return e;
 }
 function nameCorroborated(id, name) {
   const e = accountNameSightings[id] && accountNameSightings[id].get(name);
   if (!e) return false;
+  // Identity source (profile/tooltip/element/storage/meta/title): the
+  // scan and an identity element agree.
   for (const src of e.sources) if (IDENTITY_NAME_SOURCES.has(src)) return true;
+  // v1.0.27 Hermes correction: assistant/chat text is NEVER an
+  // identity source. The composer-adjacent label counts only when
+  // distinctive AND stable across scans (AiSolution / MD 02 pattern):
+  // seen in 2 consecutive tile-scans.
+  if ((e.streak || 0) >= 2
+      && [...e.sources].some(src => src === 'composer' || src === 'header')) return true;
+  // Extra legacy path: same label stable over time.
   return Date.now() - e.first >= nameStableMs();
+}
+// After a first distinctive sighting, make the second consecutive
+// scan happen soon (the v1.0.26 failure was waiting on timers that
+// might not fire for a shown-but-OFF account).
+function scheduleNameRescan(id) {
+  if (accountNameRescanTimers[id]) return;
+  const acc = ACCOUNTS.find(a => a.id === id);
+  if (!acc || acc.autoName || acc.nameSource === 'manual') return;
+  const timer = setTimeout(() => {
+    delete accountNameRescanTimers[id];
+    accountNameScanAt[id] = 0; // bypass the unnamed throttle once
+    scanAccountName(id);
+  }, nameRescanMs());
+  if (timer.unref) timer.unref();
+  accountNameRescanTimers[id] = timer;
 }
 // Clear false auto names saved by older versions (manual untouched).
 function clearFalseAutoNames(reason) {
   let cleared = 0;
   for (const acc of ACCOUNTS) {
     if (acc.nameSource === 'manual' || !acc.autoName) continue;
-    if (!validAccountDisplayName(acc.autoName, 'assistant')) {
+    if (!isDistinctiveAccountName(acc.autoName, 'composer')) {
       logEvent('account-name', acc.id,
         `Muse ${acc.id} false auto name "${acc.autoName}" cleared (${reason || 'upgrade'}) — back to Muse ${acc.id}`);
       acc.autoName = null;
       if (acc.nameSource === 'auto') acc.nameSource = null;
       if (accountNameSightings[acc.id]) accountNameSightings[acc.id].clear();
+      delete accountNameScanState[acc.id];
       cleared += 1;
     }
   }
@@ -2355,7 +2671,7 @@ function accountDisplayName(acc) {
   return acc.autoName || acc.name;
 }
 let accountNameCandidatesSeen = {}; // id -> last logged candidate set
-async function scanAccountName(id) {
+async function scanAccountName(id, scanId) {
   const acc = ACCOUNTS.find(a => a.id === id);
   const view = views.get(id);
   if (!acc || !view || acc.nameSource === 'manual') return null;
@@ -2383,28 +2699,9 @@ async function scanAccountName(id) {
       for (const el of document.querySelectorAll('[role="tooltip"], [data-tooltip], [class*="tooltip" i]')) {
         push(el.innerText, 'tooltip');
       }
-      // 2b) v1.0.25 chat-area assistant identity labels — the visible
-      //     name under/beside the assistant avatar in the chat UI
-      //     (screenshots: "AiSolution" under avatar, "LinkedIn
-      //     Engagement" tooltip, "MD 02"). Sender/author/assistant
-      //     shaped elements + short leaf text next to an avatar image.
-      for (const el of document.querySelectorAll(
-        '[data-testid*="assistant" i], [data-testid*="sender" i], [data-testid*="author" i], [data-testid*="agent-name" i], [class*="assistant-name" i], [class*="sender-name" i], [class*="author-name" i], [class*="agent-name" i], [class*="name-chip" i], [class*="identity" i]')) {
-        push(clean(el.getAttribute('aria-label') || el.innerText), 'assistant');
-      }
-      for (const img of document.querySelectorAll('img')) {
-        let box = img.parentElement;
-        for (let up = 0; up < 3 && box; up++) {
-          for (const leaf of box.querySelectorAll('*')) {
-            if (leaf.children.length) continue;
-            if (/^(button|a|time|svg|path)$/i.test(leaf.tagName)) continue;
-            if (leaf.closest && leaf.closest('button, a, [role="button"]')) continue;
-            const txt = (leaf.innerText || '').trim();
-            if (txt && txt.length >= 2 && txt.length <= 40) push(txt, 'assistant');
-          }
-          box = box.parentElement;
-        }
-      }
+      // 2b) v1.0.27 Hermes correction: assistant/chat-area labels
+      // are NOT identity (Muse 4 was misnamed "for" from chat text).
+      // No sender/author/assistant/avatar-adjacent leaf scraping.
       // 2c) v1.0.25 real tile-scan evidence: account name appears in
       //     control-label order right after composer controls
       //     (Message / Attach / Dictate a message -> "MD 02" /
@@ -2422,7 +2719,7 @@ async function scanAccountName(id) {
         }
         let lastComposer = -1;
         labels.forEach((l, i) => {
-          if (/^(message|attach.*|dictate.*|send|voice|microphone)$/i.test(l)) lastComposer = i;
+          if (/^(message|attach.*|dictate.*)$/i.test(l)) lastComposer = i;
         });
         if (lastComposer >= 0 && labels[lastComposer + 1]) push(labels[lastComposer + 1], 'composer');
         if (labels.length) push(labels[labels.length - 1], 'composer');
@@ -2475,26 +2772,36 @@ async function scanAccountName(id) {
       return out.slice(0, 60);
     })()`);
   } catch { return null; }
-  // Prefer profile-area candidates; validate strictly (2-40 chars, no
-  // email/@, no chat sentences — validAccountDisplayName).
-  const rank = { profile: 0, tooltip: 1, assistant: 2, composer: 3, element: 4, header: 5, storage: 6, meta: 7, title: 8 };
+  // Prefer identity candidates; validate strictly (distinctive only:
+  // 2-40 chars, has a letter, no email/@, no chat sentences, no
+  // blocklisted/generic label — isDistinctiveAccountName).
+  const rank = { profile: 0, tooltip: 1, element: 2, header: 3, composer: 4, storage: 5, meta: 6, title: 7 };
   const valid = [];
   for (const cand of found || []) {
-    const name = validAccountDisplayName(cand && cand.v, cand && cand.src);
+    const name = isDistinctiveAccountName(cand && cand.v, cand && cand.src);
     if (!name) continue;
     const src = (cand && cand.src) || '?';
     const existing = valid.find(v => v.name === name);
     if (existing) {
       existing.count += 1; // repeated label = likelier identity
+      existing.sources.add(src);
       if ((rank[src] ?? 9) < (rank[existing.src] ?? 9)) existing.src = src;
     } else {
-      valid.push({ name, src, count: 1 });
+      valid.push({ name, src, count: 1, sources: new Set([src]) });
     }
   }
-  // v1.0.26: record sightings; assistant/composer/header labels need
-  // corroboration (identity source or >=60s stability) before applying.
-  for (const v of valid) recordNameSighting(id, v.name, v.src);
-  valid.sort((a, b) => (rank[a.src] ?? 9) - (rank[b.src] ?? 9) || b.count - a.count);
+  // v1.0.27: record this scan's sightings (one scanId for the whole
+  // observation); a distinctive label applies when corroborated by
+  // identity agreement or 2 consecutive scans (nameCorroborated).
+  const sid = beginNameScan(id, scanId);
+  for (const v of valid) {
+    for (const src of v.sources) recordNameSighting(id, v.name, src, sid);
+    const e = accountNameSightings[id] && accountNameSightings[id].get(v.name);
+    v.streak = e ? e.streak : 1;
+    v.identity = [...v.sources].some(src => IDENTITY_NAME_SOURCES.has(src));
+  }
+  valid.sort((a, b) => (b.identity - a.identity)
+    || (rank[a.src] ?? 9) - (rank[b.src] ?? 9) || b.count - a.count);
   const eligible = valid.filter(v => nameCorroborated(id, v.name));
   // Instrument: log what the real page offers (names only), once per
   // distinct set, so diagnostics settles where muse.ai keeps the name.
@@ -2506,13 +2813,25 @@ async function scanAccountName(id) {
       `Muse ${id} name candidates=[${candLine || 'none found on page'}]`);
   }
   const best = eligible[0];
-  if (!best) return null; // login page / uncorroborated chat label: keep Muse N / last known
+  if (!best) {
+    // First distinctive sighting only: schedule the second
+    // consecutive scan so the name sticks (AiSolution / MD 02).
+    if (valid.length && !acc.autoName) scheduleNameRescan(id);
+    return null; // login page / first sighting: keep Muse N / last known for now
+  }
+  // Preserve a verified name once accepted: auto detection never
+  // replaces a distinctive autoName (only a manual rename, or the
+  // false-name cleanup, changes it).
+  if (acc.autoName && acc.autoName !== best.name
+      && isDistinctiveAccountName(acc.autoName, 'profile')) {
+    return acc.autoName;
+  }
   if (acc.autoName !== best.name) {
     acc.autoName = best.name;
     if (acc.nameSource !== 'manual') acc.nameSource = 'auto';
     saveAccounts();
     scheduleProfileUpload();
-    logEvent('account-name', id, `Muse ${id} -> ${best.name} (${best.src})`);
+    logEvent('account-name', id, `Muse ${id} -> ${best.name} (${best.src}, streak ${best.streak || 1})`);
     pushState();
   }
   return best.name;
@@ -3117,27 +3436,27 @@ let tileScanTimer = null;
 // v1.0.25: real tile-scan labels end with the account name after the
 // composer controls ("Dictate a message", "MD 02"). Apply that label
 // as the auto name when strictly valid and not already set/manual.
-function applyComposerAdjacentName(id, labels) {
+function applyComposerAdjacentName(id, labels, scanId) {
   const acc = ACCOUNTS.find(a => a.id === id);
   if (!acc || acc.nameSource === 'manual' || acc.autoName) return;
   const list = (labels || []).map(l => String(l || '').trim());
   let lastComposer = -1;
   list.forEach((l, i) => {
-    if (/^(message|attach.*|dictate.*|send|voice|microphone)$/i.test(l)) lastComposer = i;
+    if (/^(message|attach.*|dictate.*)$/i.test(l)) lastComposer = i;
   });
   const cand = lastComposer >= 0 ? list[lastComposer + 1] : list[list.length - 1];
-  const name = validAccountDisplayName(cand, 'composer');
+  const name = isDistinctiveAccountName(cand, 'composer');
   if (!name) return;
-  // v1.0.26: composer-adjacent alone is not identity (false names
-  // "Scheduled task"/"you" came from chat labels). Apply only when
-  // corroborated by an identity source or stable >=60s across scans.
-  recordNameSighting(id, name, 'composer');
-  if (!nameCorroborated(id, name)) return;
+  // v1.0.27: distinctive composer-adjacent label applies on identity
+  // agreement or the 2nd consecutive tile-scan — no profile source
+  // required (v1.0.26 lost AiSolution/MD 02 by demanding more).
+  const e = recordNameSighting(id, name, 'composer', scanId);
+  if (!nameCorroborated(id, name)) { scheduleNameRescan(id); return; }
   acc.autoName = name;
   acc.nameSource = 'auto';
   saveAccounts();
   scheduleProfileUpload();
-  logEvent('account-name', id, `Muse ${id} -> ${name} (composer, corroborated)`);
+  logEvent('account-name', id, `Muse ${id} -> ${name} (composer, streak ${e.streak || 1})`);
   pushState();
 }
 async function scanTileLabels(id) {
@@ -3179,8 +3498,12 @@ async function scanTileLabels(id) {
 
 async function runTileScan() {
   if (!loggedIn) return;
+  const scanIds = {};
   for (const acc of ACCOUNTS) {
-    if (views.has(acc.id)) scanAccountName(acc.id); // throttled inside
+    if (views.has(acc.id)) {
+      scanIds[acc.id] = `tile-${++nameScanCounter}`;
+      scanAccountName(acc.id, scanIds[acc.id]); // throttled inside
+    }
   }
   for (const acc of ACCOUNTS) {
     if (!alwaysAllow.has(acc.id)) continue; // OFF accounts: no scan, no spam
@@ -3197,7 +3520,7 @@ async function runTileScan() {
       line,
     };
     logEvent('tile-scan', acc.id, line);
-    applyComposerAdjacentName(acc.id, res.labels || []); // v1.0.25
+    applyComposerAdjacentName(acc.id, res.labels || [], scanIds[acc.id]); // same observation as the name scan above
     maybeStartApprovalHunt(acc.id, res.labels || [], 'tile-scan'); // v1.0.18
   }
   pushState();
@@ -3841,9 +4164,12 @@ function resetSweepSchedule(from = Date.now()) {
     // Stagger across the interval so tiles never sweep all at once.
     sweepNextAt[acc.id] = from + Math.round(interval * (i + 1) / (on.length + 1));
   });
-  // Hidden ON accounts sweep by rotation (groups of 4); first group soon.
-  if (hiddenAlwaysAllowIds().length) {
-    hiddenRotationNextAt = Math.min(hiddenRotationNextAt || Infinity, from + 15000);
+  // v1.0.27 Lite: hidden ON accounts wake in rotation (see
+  // wakeHiddenAccount); make the next wake due soon after a reset.
+  for (const id of hiddenAlwaysAllowIds()) {
+    if (!liteWakeNextAt[id] || liteWakeNextAt[id] > from + 15000) {
+      liteWakeNextAt[id] = Math.min(liteWakeNextAt[id] || Infinity, from + 15000);
+    }
   }
 }
 function startApprovalSweepTimer() {
@@ -3851,38 +4177,27 @@ function startApprovalSweepTimer() {
   resetSweepSchedule();
   hiddenRotationNextAt = Date.now() + 15000;
   const tick = () => {
-    if (!loggedIn || !approvalSweep) return;
+    if (!loggedIn) return;
     const now = Date.now();
+    // v1.0.27 Lite rotation runs even when the periodic sweep toggle
+    // is OFF: the wake itself is the hidden account's direct-detection
+    // check (load + tile-scan); only the navigating sweep places are
+    // gated by the toggle (inside wakeHiddenAccount).
     ensureHiddenAlwaysAllowViews('sweep-timer');
-    // Hidden rotation: groups of 4, one group per periodic interval.
-    const hidden = hiddenAlwaysAllowIds().filter(id => views.has(id));
-    if (hidden.length && now >= hiddenRotationNextAt) {
-      hiddenRotationNextAt = now + sweepIntervalMs();
-      const groups = [];
-      for (let i = 0; i < hidden.length; i += 4) groups.push(hidden.slice(i, i + 4));
-      const group = groups[hiddenRotationIndex % groups.length];
-      hiddenRotationIndex += 1;
-      logEvent('hidden-account', null,
-        `rotation group=[${group.join(',')}] (${hiddenRotationIndex}/${groups.length} groups, ${hidden.length} hidden ON accounts, every ${approvalSweepMinutes} min)`);
-      group.forEach((id, i) => {
-        if (!sweepNextAt[id] || sweepNextAt[id] > now + i * HIDDEN_SWEEP_STAGGER_MS) {
-          sweepNextAt[id] = now + i * HIDDEN_SWEEP_STAGGER_MS;
-        }
-      });
-    }
+    if (!approvalSweep) return;
     const shown = visibleIds();
     for (const acc of ACCOUNTS) {
+      // Shown ON tiles sweep on their own schedule. Hidden ON accounts
+      // are swept by their rotation wake, never twice.
       if (!alwaysAllow.has(acc.id) || !views.has(acc.id)) continue;
+      if (!shown.includes(acc.id)) continue;
       if (!sweepNextAt[acc.id]) {
-        sweepNextAt[acc.id] = shown.includes(acc.id) ? now + sweepIntervalMs() : now + 15000;
+        sweepNextAt[acc.id] = now + sweepIntervalMs();
         continue;
       }
       if (now >= sweepNextAt[acc.id]) {
-        // Shown: every interval. Hidden: rotation reschedules it;
-        // park far ahead so only rotation/weak-indicator triggers it.
-        sweepNextAt[acc.id] = shown.includes(acc.id)
-          ? now + sweepIntervalMs() : now + sweepIntervalMs() * 30;
-        sweepApproval(acc.id, shown.includes(acc.id) ? 'periodic' : 'hidden-rotation');
+        sweepNextAt[acc.id] = now + sweepIntervalMs();
+        sweepApproval(acc.id, 'periodic');
       }
     }
   };
@@ -4255,7 +4570,7 @@ async function sweepApproval(id, reason) {
     }
     if (hiddenAccount) {
       if (approved) recordEvent('hidden_account_approved', id, `approved ${approved}`);
-      logEvent('hidden-account', id, `approved ${name}: ${approved} approval(s) in background; account returned to hidden offscreen`);
+      logEvent('hidden-account', id, `approved ${name}: ${approved} approval(s) in background; account sleeps again after its Lite wake check`);
       layoutViews({ push: false }); // re-park offscreen, shown tiles untouched
     } else {
       recoverTileView(id, 'sweep', true); // v1.0.23 re-assert bounds+visibility
@@ -4319,7 +4634,7 @@ function collectRamMetrics(reason) {
       tiles.push({
         id: acc.id,
         label: `Muse ${acc.id}`,
-        state: shown.has(acc.id) ? 'shown' : (alwaysAllow.has(acc.id) ? 'hidden' : 'parked'),
+        state: shown.has(acc.id) ? 'shown' : (liteAwakeHidden.has(acc.id) ? 'hidden' : 'parked'),
         ramMB: m && m.memory ? mb(m.memory.workingSetSize) : null,
         cpu: m && m.cpu ? Math.round(m.cpu.percentCPUUsage * 10) / 10 : null,
       });
@@ -4330,11 +4645,13 @@ function collectRamMetrics(reason) {
       if (sm && sm.memory) shellMB = mb(sm.memory.workingSetSize);
     } catch {}
     const totalMB = metrics.reduce((n, m) => n + (m.memory ? mb(m.memory.workingSetSize) : 0), 0);
-    lastRamMetrics = { at: new Date().toISOString(), shellMB, totalMB, tiles };
+    const lite = liteStats(); // v1.0.27 per-view + Lite model counts
+    lastRamMetrics = { at: new Date().toISOString(), shellMB, totalMB, tiles, lite };
     lastRamAt = Date.now();
     const parts = tiles.map(t => `${t.label} ${t.state} ${t.ramMB == null ? '?' : t.ramMB}MB`);
     logEvent('ram', null,
-      `${reason || 'check'}: shell ${shellMB == null ? '?' : shellMB}MB, total ${totalMB}MB, ${tiles.length} live view(s) [${parts.join(', ')}]`);
+      `${reason || 'check'}: shell ${shellMB == null ? '?' : shellMB}MB, total ${totalMB}MB, ${tiles.length} live view(s) [${parts.join(', ')}]; `
+      + `lite saved=${lite.saved} shown=${lite.shown}/${lite.maxShown} live=${lite.live} hiddenAwake=${lite.hiddenAwake} sleeping=${lite.sleeping}`);
     return lastRamMetrics;
   } catch (e) {
     logEvent('ram', null, `metrics failed: ${(e && e.message) || e}`);
@@ -4862,7 +5179,7 @@ async function returnToChatAfterApprove(id, via) {
   const autoFocus = autoFocusedForAllow[id];
   if (autoFocus) {
     delete autoFocusedForAllow[id];
-    layout = autoFocus.layout || 4;
+    layout = clampLayout(autoFocus.layout || 4);
     returnedToGrid = true;
   }
   if (returnedToGrid) logEvent('approve-returned', id, `${name}: returned to grid view`);
@@ -4886,6 +5203,18 @@ async function waitForReturnToFinish(id) {
 // clicked=false keeps it waiting with an honest verdict so the user can
 // approve inside the Muse page itself.
 async function manualApprove(id) {
+  // v1.0.27 Lite: a sleeping account has no view to click in. Wake it
+  // (load from its partition, login retained), then approve as usual.
+  if (!views.has(id) && ACCOUNTS.some(a => a.id === id)) {
+    logEvent('lite', id, `wake Muse ${id} for manual Approve (was sleeping)`);
+    startLoad(id, viewLoadState(id).status === 'failed');
+    const deadline = Date.now() + LITE_WAKE_LOAD_TIMEOUT_MS;
+    while (Date.now() < deadline && views.has(id)
+        && !['loaded', 'failed'].includes(viewLoadState(id).status)) {
+      await sleep(400);
+    }
+    layoutViews({ push: false });
+  }
   allowClickInProgress.add(id);
   let res;
   try { res = await tryAutoAllow(id); } finally { allowClickInProgress.delete(id); }
@@ -4945,6 +5274,14 @@ function maybeStartPendingCountdown(id) {
   if (!acc || !acc.needsAllow) return false;
   if (!alwaysAllow.has(id)) return false;
   if (pendingCountdowns.has(id)) return false;
+  if (!views.has(id)) {
+    // v1.0.27 Lite sleeping account: wake it first; direct detection
+    // on load starts the countdown against a real page.
+    if (!liteWakePriority.includes(id)) liteWakePriority.push(id);
+    liteWakeNextAt[id] = 0;
+    ensureHiddenAlwaysAllowViews('pending-countdown');
+    return false;
+  }
   startCountdown(id, defaultDelay(id));
   return true;
 }
@@ -5840,16 +6177,137 @@ async function installUpdate() {
 // Allow / toggle Always Allow — the work itself always runs on this PC.
 // For access from outside the home network, put the PC on Tailscale or a
 // Cloudflare Tunnel and use that URL instead. No Firebase is needed for this.
+// v1.0.27 mirror integration (mirror/PROTOCOL.md): pairing identity,
+// real priority/message hooks, pairing code for Settings, stable
+// persisted laptopId, revoke-all. The remote never receives Muse
+// cookies/tokens/passwords — companion.js whitelists state and the
+// laptop tile executes every command.
+let mirrorPairing = { code: null, expiresAt: null };
+let laptopIdCache = null;
+function loadOrCreateLaptopId() {
+  if (laptopIdCache) return laptopIdCache;
+  const file = path.join(app.getPath('userData'), 'muse-multi-laptop-id.json');
+  try {
+    const rec = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (rec && typeof rec.laptopId === 'string' && rec.laptopId) {
+      laptopIdCache = rec.laptopId;
+      return laptopIdCache;
+    }
+  } catch {}
+  laptopIdCache = 'laptop-' + crypto.randomBytes(8).toString('hex');
+  try {
+    fs.writeFileSync(file + '.tmp', JSON.stringify({ laptopId: laptopIdCache }, null, 2));
+    fs.renameSync(file + '.tmp', file);
+  } catch {}
+  return laptopIdCache;
+}
+function mirrorUserId() {
+  // The exact ID a remote must type to pair (shown in Settings).
+  return username || accountEmail || loginId || null;
+}
+function companionInfoPayload() {
+  return {
+    port: COMPANION_PORT,
+    token: companionToken,
+    url: `http://localhost:${COMPANION_PORT}`,
+    mirrorUrl: `http://localhost:${COMPANION_PORT}/mirror`,
+    pairingCode: mirrorPairing.code,
+    pairingExpiresAt: mirrorPairing.expiresAt,
+    laptopId: loadOrCreateLaptopId(),
+    userId: mirrorUserId(),
+  };
+}
+function sendCompanionInfo() {
+  if (win) win.webContents.send('companion-info', companionInfoPayload());
+}
+// Wake a sleeping account's view and wait until its page loaded
+// (login retained in its partition). Used by mirror message/comment
+// and manual Approve paths.
+async function ensureViewLoaded(id, reason) {
+  if (!ACCOUNTS.some(a => a.id === id)) return false;
+  if (views.has(id) && viewLoadState(id).status === 'loaded') return true;
+  logEvent('lite', id, `wake Muse ${id} for ${reason || 'action'} (was ${viewLoadState(id).status})`);
+  startLoad(id, viewLoadState(id).status === 'failed');
+  layoutViews({ push: false });
+  const deadline = Date.now() + LITE_WAKE_LOAD_TIMEOUT_MS;
+  while (Date.now() < deadline && views.has(id)
+      && !['loaded', 'failed'].includes(viewLoadState(id).status)) {
+    await sleep(300);
+  }
+  return views.has(id) && viewLoadState(id).status === 'loaded';
+}
+// Mirror message: fill the composer AND press Send in the tile,
+// then verify the composer cleared. Returns true only when sent.
+async function sendMessageInTile(id, text) {
+  const wasHidden = !visibleIds().includes(id);
+  if (!await ensureViewLoaded(id, 'mirror message')) return false;
+  try {
+    const filled = await fillComposer(id, text);
+    if (!filled) return false;
+    await sleep(300);
+    const view = views.get(id);
+    if (!view) return false;
+    let clicked = false;
+    try {
+      clicked = await view.webContents.executeJavaScript(`(() => {
+        const els = [...document.querySelectorAll('button, [role="button"], input[type="submit"]')];
+        const label = (el) => String(el.innerText || el.getAttribute('aria-label') || el.title || el.value || '').trim();
+        const send = els.find(el => /^(send|send message)$/i.test(label(el))
+          && el.getClientRects && el.getClientRects().length > 0 && !el.disabled);
+        if (!send) return false;
+        send.focus();
+        for (const t of ['pointerdown','mousedown','pointerup','mouseup']) {
+          try { send.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window })); } catch {}
+        }
+        send.click();
+        return true;
+      })()`);
+    } catch {}
+    if (!clicked) {
+      // No visible Send button: Enter in the focused composer.
+      try {
+        view.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
+        view.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
+        clicked = true;
+      } catch {}
+    }
+    await sleep(700);
+    let cleared = false;
+    try {
+      cleared = await view.webContents.executeJavaScript(`(() => {
+        const els = [...document.querySelectorAll('textarea, [contenteditable="true"]')];
+        const el = els.find(e => e.getClientRects && e.getClientRects().length > 0);
+        if (!el) return false;
+        const v = el.tagName === 'TEXTAREA' ? el.value : el.textContent;
+        return !String(v || '').trim();
+      })()`);
+    } catch {}
+    logEvent('mirror', id,
+      `message to Muse ${id}: filled yes, send ${clicked ? 'pressed' : 'not found'}, composer cleared ${cleared ? 'yes' : 'no'}`);
+    return !!(clicked && cleared);
+  } finally {
+    // A hidden account woken only for this message sleeps again
+    // (unless it is Always-Allow-ON in rotation or became shown).
+    if (wasHidden && !alwaysAllow.has(id)) sleepAccountView(id, 'mirror message done');
+  }
+}
 function startCompanion() {
+  if (companionServer) { sendCompanionInfo(); return; }
   try {
     const mod = require('./companion');
     companionServer = mod.start(COMPANION_PORT, companionToken, {
       getState: () => statePayload(),
-      allow: async (id) => { const v = views.get(id); if (!v) return false; return manualApprove(id); },
+      identity: () => ({ userId: mirrorUserId() }), // pairing ID enforced
+      allow: async (id) => manualApprove(id), // wakes a sleeping tile first
       alwaysAllow: (id, value) => {
-        if (value) { alwaysAllow.add(id); recordEvent('toggle_on', id); maybeStartPendingCountdown(id); }
-        else { alwaysAllow.delete(id); recordEvent('toggle_off', id); cancelCountdown(id, true); }
-        ensureHiddenAlwaysAllowViews('companion-toggle'); resetSweepSchedule();
+        if (value) {
+          alwaysAllow.add(id); recordEvent('toggle_on', id);
+          if (!visibleIds().includes(id) && !liteWakePriority.includes(id)) {
+            liteWakePriority.push(id); liteWakeNextAt[id] = 0;
+          }
+          maybeStartPendingCountdown(id);
+        } else { alwaysAllow.delete(id); recordEvent('toggle_off', id); cancelCountdown(id, true); }
+        ensureHiddenAlwaysAllowViews('companion-toggle'); syncTileLoading(); resetSweepSchedule();
         saveState(); layoutViews();
         return true;
       },
@@ -5858,13 +6316,43 @@ function startCompanion() {
         if (value) {
           ACCOUNTS.forEach(a => alwaysAllow.add(a.id));
           ACCOUNTS.forEach(a => maybeStartPendingCountdown(a.id));
-    for (const k of Object.keys(tileScanLatest)) delete tileScanLatest[k].indicatorSig; // v1.0.16, as above
+          for (const k of Object.keys(tileScanLatest)) delete tileScanLatest[k].indicatorSig;
+        } else {
+          alwaysAllow.clear();
+          for (const id of [...pendingCountdowns.keys()]) cancelCountdown(id, true);
         }
-        else alwaysAllow.clear();
+        ensureHiddenAlwaysAllowViews('companion-toggle-all');
+        syncTileLoading(); resetSweepSchedule();
         saveState(); layoutViews();
         return true;
       },
-      comment: async (id, text) => fillComposer(id, text),
+      priority: async (id, p) => {
+        const idx = priorityOrder.indexOf(id);
+        if (idx < 0) return false;
+        const dir = p && p.direction;
+        const to = dir === 'up' ? idx - 1 : dir === 'down' ? idx + 1
+          : (Number.isInteger(p && p.position) ? p.position : idx);
+        const clamped = Math.max(0, Math.min(priorityOrder.length - 1, to));
+        if (clamped !== idx) {
+          priorityOrder.splice(clamped, 0, priorityOrder.splice(idx, 1)[0]);
+          logEvent('mirror', id, `priority Muse ${id} moved ${idx + 1} -> ${clamped + 1} (mirror)`);
+        }
+        saveState(); syncTileLoading(); layoutViews();
+        return true;
+      },
+      message: async (id, text) => sendMessageInTile(id, text),
+      comment: async (id, text) => {
+        const wasHidden = !visibleIds().includes(id);
+        if (!await ensureViewLoaded(id, 'mirror comment')) return false;
+        const ok = await fillComposer(id, text);
+        if (wasHidden && !alwaysAllow.has(id)) sleepAccountView(id, 'mirror comment done');
+        return ok;
+      },
+      onPairingCode: (code, expiresAt) => {
+        mirrorPairing = { code, expiresAt };
+        logEvent('mirror', null, 'new pairing code shown in Settings -> Companion (expires in 10 min)');
+        sendCompanionInfo();
+      },
       // v1.0.19: companion activity counts (fixed command types only;
       // comment text is never recorded).
       onEvent: (type, id) => {
@@ -5875,8 +6363,22 @@ function startCompanion() {
           } catch {}
         }
       },
-    }, app.getVersion());
-    console.log(`Companion server on http://localhost:${COMPANION_PORT} (token ${companionToken})`);
+    }, app.getVersion(), { laptopId: loadOrCreateLaptopId() });
+    if (companionServer && typeof companionServer.on === 'function') {
+      companionServer.on('error', (e) => {
+        // e.g. port still held by a just-closed copy: say so, retry a
+        // few times instead of silently having no companion/mirror.
+        logEvent('mirror', null, `companion port ${COMPANION_PORT} error (${(e && e.code) || (e && e.message) || e}) — retrying`);
+        companionServer = null;
+        if ((startCompanion.retries = (startCompanion.retries || 0) + 1) <= 3) {
+          const t = setTimeout(() => startCompanion(), 5000);
+          if (t.unref) t.unref();
+        }
+      });
+    }
+    logEvent('mirror', null,
+      `companion + mirror on port ${COMPANION_PORT} (laptop ${loadOrCreateLaptopId()}); pairing code in Settings -> Companion`);
+    sendCompanionInfo();
   } catch (e) { console.error('companion server failed to start:', e.message); }
 }
 
@@ -5911,7 +6413,8 @@ ipcMain.on('cancel-auto-install', () => cancelAutoInstall()); // open pre-login,
 ipcMain.on('download-update', () => installUpdate()); // legacy channel name
 ipcMain.on('quit-and-install', () => installUpdate()); // legacy channel name
 onApp('set-layout', (_e, n) => {
-  if (![1, 4, 6, 9].includes(n) || n === layout) { layoutViews(); return; }
+  n = clampLayout(n); // v1.0.27 Lite: 1-4 shown max (old 6/9 -> 4)
+  if (n === layout) { layoutViews(); return; }
   const wasFullscreen = layout === 1;
   layout = n;
   try { if (eventCounts.recordLayout(eventStore, app.getVersion(), layout)) scheduleEventSave(); } catch {}
@@ -6032,13 +6535,18 @@ onApp('toggle-sleep', (_e, v) => { sleepInactive = v; saveState(); syncTileLoadi
 onApp('toggle-always-allow', (_e, { id, value }) => {
   recordEvent(value ? 'toggle_on' : 'toggle_off', id);
   if (value) {
-    alwaysAllow.add(id); maybeStartPendingCountdown(id);
+    alwaysAllow.add(id);
+    if (!visibleIds().includes(id) && !liteWakePriority.includes(id)) {
+      liteWakePriority.push(id); liteWakeNextAt[id] = 0; // check it soon (Lite rotation)
+    }
+    maybeStartPendingCountdown(id);
     // v1.0.16: let the next tile-indicator report log even if the same
     // indicator was seen while Always Allow was still OFF.
     if (tileScanLatest[id]) delete tileScanLatest[id].indicatorSig;
   }
   else { alwaysAllow.delete(id); cancelCountdown(id, true); }
   ensureHiddenAlwaysAllowViews('toggle');
+  syncTileLoading(); // v1.0.27: turned OFF while hidden -> sleeps (no view)
   resetSweepSchedule();
   saveState(); layoutViews();
   if (win) win.webContents.send('always-allow-changed', { id, value });
@@ -6188,8 +6696,19 @@ if (process.env.MUSE_MULTI_TEST_HOOKS === '1') {
   onApp('test-minimize', () => { if (win) win.minimize(); });
   onApp('test-restore', () => { if (win) { win.restore(); win.show(); } });
 }
-onApp('get-companion-info', () => {
-  if (win) win.webContents.send('companion-info', { port: COMPANION_PORT, token: companionToken, url: `http://localhost:${COMPANION_PORT}` });
+onApp('get-companion-info', () => { sendCompanionInfo(); });
+onApp('mirror-revoke-all', () => {
+  try {
+    if (companionServer && companionServer.mirror) companionServer.mirror.revokeAll();
+    logEvent('mirror', null, 'all paired mirror devices revoked from Settings');
+  } catch {}
+  sendCompanionInfo();
+});
+onApp('mirror-new-pairing-code', () => {
+  try {
+    if (companionServer && companionServer.mirror) companionServer.mirror.newPairingCode();
+  } catch {}
+  sendCompanionInfo();
 });
 onApp('allow-detected', (e, d) => {
   for (const [id, view] of views) {
@@ -6292,7 +6811,16 @@ app.on('certificate-error', (_event, webContents, url, error, certificate, callb
   }
   callback(false); // reject — never accept a certificate that does not verify
 });
-app.whenReady().then(createWindow);
+app.whenReady().then(() => {
+  createWindow();
+  // v1.0.27: after the PC sleeps/wakes, refresh the Firebase session
+  // (and flush pending uploads) instead of failing silently.
+  try {
+    if (powerMonitor && typeof powerMonitor.on === 'function') {
+      powerMonitor.on('resume', () => maybeRefreshFirebaseSession('system resume'));
+    }
+  } catch {}
+});
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
 app.on('before-quit', (event) => {
   if (!appCloseCounted) { appCloseCounted = true; recordEvent('app_close'); }

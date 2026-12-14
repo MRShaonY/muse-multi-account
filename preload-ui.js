@@ -80,6 +80,8 @@ contextBridge.exposeInMainWorld('museMulti', {
   installUpdate: () => ipcRenderer.send('install-update'),
   quitAndInstall: () => ipcRenderer.send('quit-and-install'),
   getCompanionInfo: () => ipcRenderer.send('get-companion-info'),
+  revokeMirrorAll: () => ipcRenderer.send('mirror-revoke-all'),
+  newMirrorPairingCode: () => ipcRenderer.send('mirror-new-pairing-code'),
   onState: (cb) => ipcRenderer.on('state', (_e, d) => cb(d)),
   onAllow: (cb) => ipcRenderer.on('allow-needed', (_e, d) => cb(d)),
   onAllowCleared: (cb) => ipcRenderer.on('allow-cleared', (_e, id) => cb(id)),

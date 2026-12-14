@@ -135,6 +135,7 @@ let countdowns = new Map(); // id -> seconds left
 let searchTerm = '';
 let settingsOpen = false;
 let selectedBulk = new Set();
+let sidebarLimit = 40; // v1.0.27 Lite: paged sidebar for up to 100 saved profiles
 let currentSetToSave = 'A';
 
 const $ = (id) => document.getElementById(id);
@@ -144,7 +145,7 @@ const listEl = $('accountList'), gridEl = $('grid'), statusEl = $('status'),
 function nameFor(id) { const a = state.accounts.find(x => x.id === id); return a ? a.name : `Muse ${id}`; }
 function baseNameFor(id) { const a = state.accounts.find(x => x.id === id); return (a && a.baseName) || `Muse ${id}`; }
 function colorForId(id) { const a = state.accounts.find(x => x.id === id); return a ? a.color : colorFor(id); }
-function visibleIds() { return state.layout === 1 ? [state.focusedId] : state.priorityOrder.slice(0, state.layout); }
+function visibleIds() { const n = Math.min(4, Math.max(1, state.layout || 4)); return n === 1 ? [state.focusedId] : state.priorityOrder.slice(0, n); } // v1.0.27 Lite max 4 shown
 function colsFor(n) { return n === 1 ? 'cols-1' : n <= 4 ? 'cols-2' : 'cols-3'; }
 function aaCount() { return state.alwaysAllow.length; }
 function aaState() { return aaCount() === 0 ? 'off' : aaCount() === state.accounts.length ? 'on' : 'partial'; }
@@ -186,7 +187,15 @@ function renderSidebar() {
     .map(x => x.id);
   const shownIds = visibleIds();
   $('accCount').textContent = state.accounts.length;
-  order.forEach((id, idx) => {
+  // v1.0.27 Lite paging: render at most sidebarLimit rows (search
+  // narrows first); shown / Always-Allow-ON / needs-Allow rows are
+  // always included so paging can never hide an active account.
+  const pinned = order.filter(id => shownIds.includes(id)
+    || state.alwaysAllow.includes(id) || state.needsAllow.includes(id));
+  const pageIds = [...pinned, ...order.filter(id => !pinned.includes(id))]
+    .slice(0, Math.max(sidebarLimit, pinned.length));
+  const pageSet = new Set(pageIds);
+  order.filter(id => pageSet.has(id)).forEach((id, idx) => {
     const a = state.accounts.find(x => x.id === id);
     if (!a) return;
     const d = document.createElement('div');
@@ -199,7 +208,7 @@ function renderSidebar() {
     d.draggable = true;
     d.innerHTML = `<div class="acc-line1"><span class="dot" style="background:${a.color}"></span>
       <span class="nm">${a.name}${a.name !== baseNameFor(id) ? ` <small class="base-name">${baseNameFor(id)}</small>` : ''}${state.starred.includes(id) ? ' ★' : ''}</span>
-      <span class="st">${need ? 'Allow!' : hiddenAa ? 'Hidden · auto-approving' : aa ? 'Always Allow ON' : 'Priority ' + (idx + 1)}</span></div>
+      <span class="st">${need ? 'Allow!' : hiddenAa ? 'Hidden · auto-checks' : shownIds.includes(id) ? 'Shown' : aa ? 'Always Allow ON' : 'Sleeping'}</span></div>
       <div class="acc-line2">
       <label class="aa-wrap" title="Always Allow — auto-click Allow after delay"><input type="checkbox" class="aa-check" ${aa ? 'checked' : ''} /><span class="aa-label">${compact ? '' : 'Always Allow'}</span></label>
       <select class="delay-sel advanced-only" title="Auto-allow delay (seconds)">${[3, 4, 5].map(s => `<option value="${s}" ${ (state.delays[id] || 5) === s ? 'selected' : ''}>${s}s</option>`).join('')}</select>
@@ -224,6 +233,13 @@ function renderSidebar() {
     };
     listEl.appendChild(d);
   });
+  if (order.length > pageIds.length) {
+    const more = document.createElement('button');
+    more.className = 'show-more';
+    more.textContent = `Show more accounts (${pageIds.length} of ${order.length})`;
+    more.onclick = () => { sidebarLimit += 40; renderSidebar(); };
+    listEl.appendChild(more);
+  }
 }
 
 function tileStatusText(vl) {
@@ -388,9 +404,10 @@ function renderTop() {
   btn.textContent = `Always Allow All · ${st === 'on' ? 'ON' : st === 'partial' ? 'PARTIAL' : 'OFF'} · ${aaCount()}/${state.accounts.length}`;
   document.querySelectorAll('#layouts button').forEach(b => b.classList.toggle('active', Number(b.dataset.layout) === state.layout));
   const vis = visibleIds();
+  const lite = state.lite || {};
   statusEl.textContent = state.layout === 1
     ? `${nameFor(state.focusedId)} fullscreen — Esc for grid`
-    : `${vis.length} shown · ${state.accounts.length - vis.length} in background · Always Allow ON: ${aaCount()}` +
+    : `${vis.length} shown · ${lite.sleeping != null ? lite.sleeping : state.accounts.length - vis.length} sleeping · Always Allow ON: ${aaCount()}` +
       (state.needsAllow.length ? ` · ⚠ ${state.needsAllow.length} need Allow` : ' · No Allow waiting');
   $('priorityMode').value = state.priorityMode;
   $('autoFront').checked = state.autoFront;
@@ -629,7 +646,7 @@ function renderDiagnostics() {
     ? `<div class="diag-sync">Running Muse Multi v${inst.version} · UI ${(state.diagnostics && state.diagnostics.ui && state.diagnostics.ui.uiVersion) || state.uiVersion || inst.version} (${(state.diagnostics && state.diagnostics.ui && state.diagnostics.ui.source) || 'bundled'}) from ${String(inst.installDir || '').replace(/</g, '&lt;')}${inst.writable ? '' : ' (folder not writable)'}${inst.warning ? '<br><b>' + String(inst.warning).replace(/</g, '&lt;') + '</b>' : ''}</div>`
     : '';
   const ram = state.diagnostics && state.diagnostics.ram;
-  const ramHtml = ram ? `<div class="diag-sync">RAM: shell ${ram.shellMB == null ? '?' : ram.shellMB}MB · total ${ram.totalMB == null ? '?' : ram.totalMB}MB · ${ram.tiles.map(t => `${t.label} ${t.state} ${t.ramMB == null ? '?' : t.ramMB}MB`).join(' · ')}</div>` : '';
+  const ramHtml = ram ? `<div class="diag-sync">RAM: shell ${ram.shellMB == null ? '?' : ram.shellMB}MB · total ${ram.totalMB == null ? '?' : ram.totalMB}MB · ${ram.tiles.map(t => `${t.label} ${t.state} ${t.ramMB == null ? '?' : t.ramMB}MB`).join(' · ')}${ram.lite ? ` · Lite saved ${ram.lite.saved}, shown ${ram.lite.shown}, live ${ram.lite.live}, sleeping ${ram.lite.sleeping}` : ''}</div>` : '';
   box.innerHTML = instHtml + ramHtml + sync + `<div class="diag-head"><span>Account</span><span>URL</span><span>Load state</span><span>Last error</span></div>` + rows;
   const logBox = $('logBox');
   if (logBox) {
@@ -772,7 +789,7 @@ function closeSettings() {
 // ------------------------------------------------------------------ events
 document.querySelectorAll('#layouts button').forEach(b => b.onclick = () => window.museMulti.setLayout(Number(b.dataset.layout)));
 $('aaAllBtn').onclick = () => window.museMulti.toggleAlwaysAllowAll(aaState() !== 'on');
-$('searchBox').oninput = (e) => { searchTerm = e.target.value; renderSidebar(); };
+$('searchBox').oninput = (e) => { searchTerm = e.target.value; sidebarLimit = 40; renderSidebar(); };
 $('settingsBtn').onclick = () => openSettings();
 // v1.0.15 Account: save User ID / change email (main validates + re-auths)
 $('saveUsernameBtn').onclick = () => {
@@ -861,11 +878,12 @@ $('copyDiagBtn').onclick = async () => {
 };
 $('simulateBtn').onclick = () => window.museMulti.simulateAllow(visibleIds()[0] || 1);
 $('addAccBtn').onclick = () => {
+  if (state.accounts.length >= 100) { window.alert('Account list is full (100 saved accounts). Remove one before adding.'); return; }
   const name = window.prompt('New account name:', `Muse ${state.accounts.length + 1}`);
   if (name !== null) window.museMulti.addAccount(name.trim() || undefined);
 };
 $('removeAccBtn').onclick = () => {
-  if (window.confirm(`Remove ${nameFor(state.focusedId)}? Its login will be lost from this app.`)) window.museMulti.removeAccount(state.focusedId);
+  if (window.confirm(`Remove ${nameFor(state.focusedId)} from the list? Its saved login stays on this PC but the account will not show.`)) window.museMulti.removeAccount(state.focusedId);
 };
 $('goToAllow').onclick = () => {
   const id = state.needsAllow[0]; if (!id) return;
@@ -905,8 +923,13 @@ $('authBtn').onclick = () => submitAuth();
 $('cloudReloginBtn').onclick = () => {
   // Config missing: the fix is pasting the config in Settings.
   // Session missing: the fix is one cloud re-login.
-  if ($('cloudBanner').dataset.mode === 'config') openSettings();
-  else window.museMulti.cloudRelogin();
+  if ($('cloudBanner').dataset.mode === 'config') {
+    openSettings();
+    const sec = $('cloudSetupSection');
+    if (sec) sec.scrollIntoView({ block: 'start' });
+    const ta = $('settingsCloudText');
+    if (ta) setTimeout(() => ta.focus(), 50);
+  } else window.museMulti.cloudRelogin();
 };
 $('settingsCloudSave').onclick = () => {
   $('settingsCloudMsg').textContent = 'Saving…';
@@ -943,7 +966,7 @@ window.museMulti.onCloudConfigResult((d) => {
     cloudBoxOpen = false;
     $('authCloudText').value = '';
     const sc = $('settingsCloudText'); if (sc) sc.value = '';
-    const sm = $('settingsCloudMsg'); if (sm) sm.textContent = 'Cloud config saved. Log in once from the banner to resume sync and log upload.';
+    const sm = $('settingsCloudMsg'); if (sm) sm.textContent = d.needsLogin ? 'Cloud config saved on this PC for good. Log in once from the banner to resume sync and log upload.' : 'Cloud config saved on this PC for good. Sync and log upload resume now.';
     setAuthError('');
     renderAuth();
   } else {
@@ -1062,7 +1085,15 @@ window.museMulti.onAlwaysAllowChanged((d) => {
 // Update state arrives with every state push (state.update); the old
 // one-off update events are no longer sent by main.
 window.museMulti.onCompanionInfo((d) => {
-  $('companionBox').innerHTML = `Open on any phone/laptop on this network: <b>${d.url}</b><br>Token (paste it there): <code>${d.token}</code><br><span class="hint">Work runs on this PC — the companion only shows and controls it. From outside home, use Tailscale or a Cloudflare Tunnel to this port (${d.port}). Firebase cloud sync is separate and optional.</span>`;
+  const esc = (x) => String(x == null ? '' : x).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  const exp = d.pairingExpiresAt ? new Date(d.pairingExpiresAt).toLocaleTimeString() : '';
+  $('companionBox').innerHTML =
+    `<b>Mirror (phone / other browser):</b> open <b>${esc(d.mirrorUrl || (d.url + '/mirror'))}</b> on this network, `
+    + `pair with Muse Multi ID <code>${esc(d.userId || '—')}</code> and pairing code <code style="font-size:16px">${esc(d.pairingCode || '—')}</code>`
+    + `${exp ? ` (expires ${exp}, one-time)` : ''}.<br>`
+    + `<span class="hint">Work runs on this PC — the mirror only sends commands; no Muse login is copied to the phone. `
+    + `From outside home, use Tailscale or a Cloudflare Tunnel to port ${d.port}. Laptop ID: <code>${esc(d.laptopId || '')}</code></span><br>`
+    + `Legacy companion: <b>${esc(d.url)}</b> · Token: <code>${esc(d.token)}</code>`;
 });
 window.museMulti.onAuthResult((d) => {
   authBusy = false;
@@ -1105,6 +1136,14 @@ window.museMulti.onAccountResult((d) => {
   if (d.ok && d.kind === 'email') { $('newEmailInput').value = ''; $('emailChangePassword').value = ''; }
 });
 window.museMulti.getCompanionInfo();
+if ($('revokeMirrorBtn')) $('revokeMirrorBtn').onclick = () => {
+  window.museMulti.revokeMirrorAll();
+  $('mirrorMsg').textContent = 'All paired mirror devices revoked. Pair again with a fresh code.';
+};
+if ($('newPairingCodeBtn')) $('newPairingCodeBtn').onclick = () => {
+  window.museMulti.newMirrorPairingCode();
+  $('mirrorMsg').textContent = 'New pairing code generated (old code no longer works).';
+};
 // v1.0.22 instant UI updates: toast after hot-swap, shell-ready ack for
 // rollback safety, and typing reports so a swap never interrupts input.
 let uiToastTimer = null;

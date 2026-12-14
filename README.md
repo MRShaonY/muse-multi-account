@@ -1,7 +1,16 @@
-# Muse Multi — v1.0.26 (Windows)
+# Muse Multi — v1.0.27 (Windows)
 
-10+ Muse accounts in one Windows window, behind one mandatory login. Split grid 1 / 4 / 6 / 9, priority, Allow brings to front, per-account Always Allow with 3/4/5-second delay, Always Allow All button, Firebase login + cloud profile sync (optional), per-account usage analysis, Chrome + Mobile Live Companions, fully automatic updates (download, install and restart by itself, 10s cancel grace), and an account-wide pending-approval finder for cards waiting in another chat.
+Up to 100 saved Muse accounts in one Windows window, behind one mandatory login. Lite: 1 or 4 shown tiles, other profiles sleep (login kept on disk), per-account Always Allow with 3/4/5-second delay, Always Allow All button, Firebase login + cloud profile sync (optional), per-account usage analysis, Chrome + Mobile Mirror companions, fully automatic updates (download, install and restart by itself, 10s cancel grace), and an account-wide pending-approval finder for cards waiting in another chat.
 
+
+## What's new in v1.0.27
+
+- **Account names stick — and chat text is never a name (Hermes QA v1.0.26).** Two live failures: Muse 1/2 fell back to generic (AiSolution / MD 02 lost by the too-strict v1.0.26 corroboration rule), and Muse 4 was misnamed "for" from assistant/chat text. Now: assistant/chat/sender labels are excluded as identity sources entirely. Identity comes only from stable sources (profile/avatar/tooltip/header/storage/meta/title — applied at once) plus the composer-adjacent label (the label after Message/Attach/Dictate, e.g. "Dictate a message" → "MD 02") only when it is distinctive (2–40 chars, has a letter, not a sentence, not blocklisted — blocklist now includes single common words: for, the, and, with, from, this, that, …) AND stable across 2 consecutive tile-scans. A first sighting schedules the rescan so the second scan actually happens. A verified name is preserved once accepted (auto detection never replaces it; manual rename still wins); otherwise the sidebar/tile honestly show "Muse N". False saved auto names are cleared on startup/profile download.
+- **Cloud config: one paste lasts forever.** Startup auto-imports a valid `firebase-config.json` found beside the exe / in the app folder / resources into userData (overwriting a placeholder there — the old copy-only-if-absent rule could lose it again on the next installer update). The dashboard banner's Set up button opens Settings → cloud setup, scrolls to it and focuses the paste box; after paste + one login, diagnostics upload resumes (mock-verified end to end). The Firebase session refreshes on app entry, update resume, system resume and window focus (near-expiry sessions refresh instead of failing uploads).
+- **Lite: 100 saved profiles, 1–4 active views.** Up to 100 accounts can be saved (sidebar search + paged list, add/remove in the simple UI; ids/partitions are never reused). Only 1 or 4 tiles are shown (old 6/9 layouts clamp to 4). Hidden Always-Allow-ON accounts no longer all stay live: they wake in rotation (layout 4 → 1 wake slot, layout 1 → up to 3; peak live views = shown + wake slots), run their approval check (direct detection + tile-scan + full sweep), then sleep — view closed, login kept in its `persist:muse-<id>` partition. Hidden OFF accounts have no view at all. Shown tiles stay live (no idle sleep). Honest trade-off: with very many hidden ON accounts the rotation cycle is longer than the check interval; the `[lite]` log line names the cycle estimate. Diagnostics RAM now carries per-view MB plus Lite counts (saved/shown/live/hidden-awake/sleeping) so RAM scales with live views, not saved profiles.
+- **Simple UI polish + sidebar toggle clipping fixed.** Main screen stays accounts + Always Allow + layout + update (search/add/remove are part of accounts and visible in simple mode; extras behind Advanced). Account rows no longer compress and clip the Always Allow toggle below the row at 4-tile layout.
+- **Mirror hooks wired (companion.js /mirror).** Pairing enforces the Muse Multi ID shown in Settings → Companion (pairing code + expiry shown there, one-time, 10 min), priority up/down really moves the account, mirror message fills the composer and presses Send in the laptop tile (verified cleared; sleeping tiles wake first and sleep again), stable persisted laptopId, and Settings has New pairing code + Revoke paired devices buttons. No Muse cookies/tokens/passwords ever leave the laptop (see `mirror/PROTOCOL.md`).
+- Honest caveat: real muse.ai name labels, real Firebase write after paste, and real Windows RAM/sleep behaviour still need the user-PC proof; this build was NOT published — prepared only, parent publishes with user permission.
 
 ## What's new in v1.0.26
 
@@ -180,7 +189,7 @@ Settings → **Usage report** counts how the app is working, like standard apps 
 
 ## Use
 
-- Top bar: 1 / 4 / 6 / 9 grid buttons, Always Allow All, Update available, language EN / বাংলা / Mixed, Dark / Light, Panels.
+- Top bar: 1 / 4 grid buttons (Lite, v1.0.27), Always Allow All, Update available, language EN / বাংলা / Mixed, Dark / Light, Panels.
 - Left list: click an account to open it, drag to reorder priority, double-click to rename, ★ to star. Per-account Always Allow switch + 3/4/5s delay selector on every row (when you have more than 10 accounts it shrinks to a colour-only switch: green = ON, grey = OFF).
 - Click a tile for fullscreen, Esc for grid. Ctrl+1…9 to switch accounts.
 - Settings (gear icon): priority/Sets/resets, behaviour toggles, Simulate Allow, comment templates, bulk comment, comment scheduler, Auto-Allow log, activity dashboard, daily summary, history, Usage report (per-account analysis + Copy report), Diagnostics, companion info, logged-in-as, automatic update download toggle, Check for updates, pop-out to second monitor.
@@ -189,7 +198,7 @@ Settings → **Usage report** counts how the app is working, like standard apps 
 ## Limits (honest)
 
 - Allow detection is heuristic — if Muse changes its button text, update the lists in `preload-allow.js` / `main.js`.
-- 10 WebViews at once use real RAM; 16GB recommended. "Sleep inactive tiles" in the sidebar throttles background views.
+- Lite (v1.0.27): only shown tiles (1–4) plus one hidden Always-Allow rotation wake are live WebViews; up to 100 saved profiles sleep with logins kept in their partitions. RAM scales with live views, not saved profiles (per-view MB in Settings → Diagnostics).
 - Very fast activity across many accounts from one device can occasionally trigger Muse verification.
 - Unsigned installer shows SmartScreen on first run (see Install).
 - In-app update needs a published GitHub Release the app can see signed-out (public repo — see Publishing above). Without it, the app works fully and reports the check honestly in Settings.

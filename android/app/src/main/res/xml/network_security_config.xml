@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- LAN/Tailscale mirror is plain HTTP on port 4780; cleartext is allowed so
+     the phone can reach the laptop. Outside home, use Tailscale/Tunnel HTTPS. -->
+<network-security-config><base-config cleartextTrafficPermitted="true" /></network-security-config>

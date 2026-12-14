@@ -54,12 +54,13 @@
     <button id="updateBtn" title="Check for updates">Check for updates</button>
     <button id="settingsBtn" title="Settings">⚙ Settings</button>
   </div>
-  <div class="search-row advanced-only"><input id="searchBox" type="search" placeholder="Search accounts…" /></div>
+  <div class="search-row"><input id="searchBox" type="search" placeholder="Search accounts…" /></div>
   <div class="side-label"><span data-i18n="accounts">Accounts</span> · <span id="accCount">10</span></div>
   <div id="accountList"></div>
-  <div class="side-foot advanced-only">
+  <div class="side-foot">
     <button id="addAccBtn">+ Add account</button>
     <button id="removeAccBtn">− Remove current account</button>
+    <p class="hint" id="liteHint">Lite: up to 100 saved accounts, 1–4 shown. Others sleep — login stays saved.</p>
   </div>
 </aside>
 
@@ -68,8 +69,6 @@
     <div class="layouts" id="layouts">
       <button data-layout="1">1</button>
       <button data-layout="4" class="active">4</button>
-      <button data-layout="6">6</button>
-      <button data-layout="9">9</button>
     </div>
     <button id="aaAllBtn" class="aa-all off" title="One click: Always Allow for ALL accounts">Always Allow All · OFF · 0/10</button>
     <div id="status">—</div>
@@ -184,8 +183,10 @@
         <div id="debugBox">No detection events yet.</div>
       </section>
       <section class="advanced-only" id="companionSection">
-        <h3>Companion (Chrome + Mobile)</h3>
+        <h3>Companion (Chrome + Mobile Mirror)</h3>
         <div id="companionBox">Loading…</div>
+        <div class="row"><button id="newPairingCodeBtn">New pairing code</button><button id="revokeMirrorBtn">Revoke paired devices</button></div>
+        <p class="hint" id="mirrorMsg"></p>
       </section>
       <section>
         <h3>App</h3>

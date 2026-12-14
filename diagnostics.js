@@ -116,7 +116,18 @@ function buildDiagnosticsDoc({ version, uiVersion, platform, lines, eventSummary
       at: String(ram.at || ''),
       shellMB: Number.isFinite(ram.shellMB) ? ram.shellMB : null,
       totalMB: Number.isFinite(ram.totalMB) ? ram.totalMB : null,
-      tiles: ram.tiles.slice(0, 40).map(t => ({
+      // v1.0.27 Lite model counts (numbers only): saved profiles vs
+      // shown/live/sleeping views — RAM scales with live, not saved.
+      lite: ram.lite && typeof ram.lite === 'object' ? {
+        saved: Number(ram.lite.saved) || 0,
+        shown: Number(ram.lite.shown) || 0,
+        live: Number(ram.lite.live) || 0,
+        hiddenAwake: Number(ram.lite.hiddenAwake) || 0,
+        sleeping: Number(ram.lite.sleeping) || 0,
+        maxShown: Number(ram.lite.maxShown) || 4,
+        maxAccounts: Number(ram.lite.maxAccounts) || 100,
+      } : null,
+      tiles: ram.tiles.slice(0, 12).map(t => ({
         id: Number(t.id) || null,
         label: sanitizeLogLine(String(t.label || '').slice(0, 24), secrets),
         state: ['shown', 'hidden', 'parked'].includes(t.state) ? t.state : 'parked',
