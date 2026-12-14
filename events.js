@@ -1,4 +1,4 @@
-// Muse Multi v1.0.12 — local event counting for the Usage report.
+// Muse Multi v1.0.13 — local event counting for the Usage report.
 //
 // Counts only, plus the user's own account labels (for example "Muse 1")
 // so the report can break approvals down per account. This module has no
@@ -167,6 +167,21 @@ function sanitizeStore(raw, appVersion, todayKey = localDateKey()) {
       : 'Not uploaded yet.',
     pendingUpdateVersion: typeof input.pendingUpdateVersion === 'string'
       ? input.pendingUpdateVersion.slice(0, 32)
+      : null,
+    // v1.0.13 failure honesty: consecutive failed update installs and
+    // the last failure, so the UI can say "Update failed to install —
+    // click to retry" instead of silently looping on "Update ready".
+    updateFailStreak: Number.isInteger(input.updateFailStreak) && input.updateFailStreak > 0
+      ? Math.min(input.updateFailStreak, 999)
+      : 0,
+    lastUpdateFailure: input.lastUpdateFailure && typeof input.lastUpdateFailure === 'object'
+      && typeof input.lastUpdateFailure.version === 'string'
+      ? {
+        version: input.lastUpdateFailure.version.slice(0, 32),
+        at: typeof input.lastUpdateFailure.at === 'string' ? input.lastUpdateFailure.at.slice(0, 40) : null,
+        count: Number.isInteger(input.lastUpdateFailure.count) && input.lastUpdateFailure.count > 0
+          ? Math.min(input.lastUpdateFailure.count, 999) : 1,
+      }
       : null,
   };
 }

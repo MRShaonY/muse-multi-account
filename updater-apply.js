@@ -1,9 +1,12 @@
-// Muse Multi — update apply step (v1.0.6). Plain Node, no Electron APIs:
-// main.js copies this file to a temp folder and spawns the app exe with
-// ELECTRON_RUN_AS_NODE=1 to run it, then quits. The exe itself is still
-// running (as this script), so replacing it relies on Windows allowing
-// a running exe/DLL to be RENAMED: locked files are renamed aside
-// (.update-old) before the new file is copied in.
+// Muse Multi — update apply step (v1.0.6; Windows path replaced in
+// v1.0.13). Plain Node, no Electron APIs. On WINDOWS this script is no
+// longer used: running it AS the install exe held Muse Multi.exe /
+// icudtl.dat / v8_context_snapshot.bin open, copies over them failed,
+// rollback failed too, and the update looped (user log 2026-12-14).
+// Windows now uses a generated PowerShell script (updater.js
+// buildPowerShellApplyScript) run by powershell.exe from temp. This JS
+// path remains for non-Windows and the VM tests; main.js copies it to
+// temp (preferring the staged update's copy) and spawns it detached.
 //
 // Steps: wait for the app process to exit → back up every file that will
 // be replaced into <install>/.update-backup-<version>/ → copy the staged
@@ -120,6 +123,16 @@ function main() {
       copied += 1;
     }
     log(`copied ${copied} files, preserved ${preserved} user config file(s)`);
+    // Verify the installed package really is the new version before
+    // declaring success (same marker check as the PowerShell path).
+    const asar = path.join(INSTALL, 'resources', 'app.asar');
+    let markerOk = false;
+    try {
+      const buf = fs.readFileSync(asar);
+      markerOk = buf.includes(`"version": "${VERSION}"`) || buf.includes(`"version":"${VERSION}"`);
+    } catch {}
+    if (!markerOk) throw new Error(`installed app.asar does not carry the v${VERSION} version marker`);
+    log(`verified installed version marker v${VERSION}`);
   } catch (e) {
     log(`ERROR during copy: ${(e && e.message) || e} — rolling back from backup`);
     for (const { existed, rel } of replaced) {
@@ -132,6 +145,11 @@ function main() {
     log('rollback done — previous version restored');
     relaunch();
     process.exit(1);
+  }
+  // Best-effort cleanup of renamed-aside leftovers; the app's startup
+  // cleanup catches anything still locked here.
+  for (const { rel } of replaced) {
+    try { fs.rmSync(path.join(INSTALL, rel) + '.update-old', { force: true }); } catch {}
   }
   log(`update to v${VERSION} applied OK (backup kept at ${backupDir})`);
   relaunch();

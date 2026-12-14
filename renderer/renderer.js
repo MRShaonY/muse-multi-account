@@ -1,4 +1,4 @@
-// Muse Multi v1.0.12 renderer — login gate, simple main screen, Settings panel.
+// Muse Multi v1.0.13 renderer — login gate, simple main screen, Settings panel.
 // English-first, EN / বাংলা / Mixed switcher. All state comes from
 // main.js via the 'state' event; this file only renders.
 'use strict';
@@ -15,6 +15,7 @@ const I18N = {
     updDownloading: '⬆ Downloading update…', updReady: '⬆ Update ready — Restart to update',
     updAvailable: '⬆ Update available — click to update', updFailed: 'Update check failed — retry',
     updApplying: 'Installing update — app will reopen…',
+    updInstallFailed: '⬆ Update failed to install — click to retry',
   },
   bn: {
     accounts: 'অ্যাকাউন্ট', priorityMode: 'Priority মোড', sets: 'সেট', autoFront: 'Allow এলে অটো সামনে আনবে',
@@ -28,6 +29,7 @@ const I18N = {
     updDownloading: '⬆ Update download হচ্ছে…', updReady: '⬆ Update ready — Restart করে update করুন',
     updAvailable: '⬆ Update আছে — click করে update করুন', updFailed: 'Update check fail — আবার চেষ্টা করুন',
     updApplying: 'Update বসছে — অ্যাপ আবার খুলবে…',
+    updInstallFailed: '⬆ Update বসেনি — click করে আবার চেষ্টা করুন',
   },
   mixed: {
     accounts: 'Accounts', priorityMode: 'Priority মোড', sets: 'Sets', autoFront: 'Allow এলে auto সামনে আনবে',
@@ -41,6 +43,7 @@ const I18N = {
     updDownloading: '⬆ Update download হচ্ছে…', updReady: '⬆ Update ready — Restart করে update করুন',
     updAvailable: '⬆ Update available — click করে update করুন', updFailed: 'Update check failed — retry করুন',
     updApplying: 'Update install হচ্ছে — অ্যাপ আবার খুলবে…',
+    updInstallFailed: '⬆ Update install fail — click করে retry করুন',
   },
 };
 const t = (key) => (I18N[state.language] || I18N.en)[key] || I18N.en[key] || key;
@@ -222,6 +225,7 @@ function updateLabel(u) {
     case 'ready': return `${t('updReady')}${u.version ? ' (v' + u.version + ')' : ''}`;
     case 'available': return `${t('updAvailable')}${u.version ? ' (v' + u.version + ')' : ''}`;
     case 'applying': return t('updApplying');
+    case 'install-failed': return `${t('updInstallFailed')}${u.version ? ' (v' + u.version + ')' : ''}`;
     case 'error': return t('updFailed');
     default: return t('updCheck'); // idle / no-release: click checks again
   }
@@ -232,7 +236,7 @@ function renderUpdate() {
   btn.classList.remove('hidden');
   btn.className = u.status === 'ready' ? 'upd-ready'
     : u.status === 'available' ? 'upd-available'
-    : u.status === 'error' ? 'upd-error' : '';
+    : (u.status === 'error' || u.status === 'install-failed') ? 'upd-error' : '';
   btn.disabled = ['checking', 'downloading', 'applying'].includes(u.status);
   btn.textContent = updateLabel(u);
   const checked = u.lastCheckedAt ? ` (checked ${new Date(u.lastCheckedAt).toLocaleTimeString()})` : '';
@@ -320,11 +324,13 @@ function renderAuth() {
   // check plainly; the Check link re-checks manually.
   const u = state.update || {};
   const ub = $('authUpdateBtn');
-  const showBtn = ['available', 'downloading', 'ready', 'applying'].includes(u.status);
+  const showBtn = ['available', 'downloading', 'ready', 'applying', 'install-failed'].includes(u.status);
   ub.classList.toggle('hidden', !showBtn);
   if (showBtn) {
-    ub.disabled = !['available', 'ready'].includes(u.status);
-    ub.textContent = u.status === 'ready'
+    ub.disabled = !['available', 'ready', 'install-failed'].includes(u.status);
+    ub.textContent = u.status === 'install-failed'
+      ? `⬆ Update failed to install: v${u.version} — click to retry`
+      : u.status === 'ready'
       ? `⬆ Update ready: v${u.version} — Restart to update`
       : u.status === 'available'
         ? `⬆ Update available: v${u.version} — Update`
@@ -641,7 +647,7 @@ $('popoutBtn').onclick = () => window.museMulti.popoutAccount(state.focusedId);
 $('checkUpdateBtn').onclick = () => { $('updateStatus').textContent = 'Checking…'; window.museMulti.checkForUpdates(); };
 $('updateBtn').onclick = () => {
   const st = (state.update || {}).status;
-  if (st === 'ready' || st === 'available') window.museMulti.installUpdate();
+  if (st === 'ready' || st === 'available' || st === 'install-failed') window.museMulti.installUpdate();
   else if (!['checking', 'downloading', 'applying'].includes(st)) window.museMulti.checkForUpdates();
 };
 document.addEventListener('keydown', (e) => {

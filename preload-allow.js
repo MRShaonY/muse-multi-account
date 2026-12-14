@@ -29,7 +29,7 @@
 // looked for "allow"/"approve", so it never flagged the Review link and
 // the app said "No Allow waiting" while the user approved manually.
 // So the matcher now has TWO kinds, Approve first, Review second:
-//   - kind 'approve': label *contains* "allow" or "approve" (< 60 chars),
+//   - kind 'approve': label is a SHORT approval label (v1.0.13, below),
 //     candidates <button>, [role="button"], <input type=button|submit>.
 //   - kind 'review': label is EXACTLY "review" (case-insensitive,
 //     trimmed). The Review control is a text link, so <a> IS a candidate
@@ -60,15 +60,33 @@ function textsOf(el) {
   return [el.innerText, el.getAttribute('aria-label'), el.getAttribute('title'), el.value];
 }
 
+// v1.0.13 false positive (user log 2026-12-14): Muse 3 kept detecting
+// "সব ১০টা approve, ১৭ ডিসেম্বর সাজিয়ে দিন" — a long chat label that
+// merely CONTAINS the word approve — and auto-allowed it twice. A real
+// approval button label is short and STARTS with allow/approve (or
+// always allow/approve): "Allow", "Approve", "Always allow",
+// "Allow once", "Approve for this task". Long labels, labels with
+// sentence punctuation, and labels where allow/approve appears
+// mid-sentence never match. Keep in sync with main.js.
+function isApprovalLabel(s) {
+  if (!s || s.length > 32) return false;
+  const core = s.replace(/^[\s\S]*?(?=(?:always )?(?:allow|approve)(?: |$))/, (m) => (/^[a-z]/.test(m) ? m : ''));
+  if (core !== s && /^[a-z]/.test(s)) return false; // allow/approve mid-label
+  const bare = core.replace(/[.!]+$/, '');
+  if (/[,;:!?]/.test(bare)) return false; // sentence punctuation inside
+  if (bare.split(' ').length > 5) return false;
+  return /^(always )?(allow|approve)( |$)/.test(bare);
+}
+
 // Strict: returns the matched label, or '' when this is not a clickable
 // approval control of the given kind.
 function matchesKind(el, kind) {
   if (!el || el.offsetParent === null) return ''; // hidden
   for (const v of textsOf(el)) {
-    const t = (v || '').trim().toLowerCase();
+    const t = (v || '').trim().replace(/\s+/g, ' ').toLowerCase();
     if (kind === 'review') {
       if (t === 'review') return t; // exact — "Review" is a common word
-    } else if (t.length > 0 && t.length < 60 && (t.includes('allow') || t.includes('approve'))) {
+    } else if (isApprovalLabel(t)) {
       return t;
     }
   }

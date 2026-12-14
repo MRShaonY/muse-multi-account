@@ -1,4 +1,5 @@
-// Muse Multi — in-app updater (v1.0.6; check route fixed in v1.0.11).
+// Muse Multi — in-app updater (v1.0.6; check route fixed in v1.0.11;
+// Windows apply fixed in v1.0.13 — see spawnApply below).
 //
 // User requirement (2026-12-13): no more manual zip downloads. When an
 // update exists, an "Update available" button appears at the top-right of
@@ -17,10 +18,11 @@
 //      Content-Length, then the extracted staging is validated: exe +
 //      resources/app.asar carrying the expected version marker)
 //   3. extract to a temp staging folder
-//   4. hand over to updater-apply.js (detached; the exe runs it as plain
-//      Node via ELECTRON_RUN_AS_NODE and locked files are renamed aside):
-//      app to exit, backs up the current files, copies the new ones over,
+//   4. hand over to a detached apply step that waits for the app to
+//      exit, backs up the current files, copies the new ones over,
 //      restores from backup on any failure, and relaunches the app.
+//      On Windows that step is a generated PowerShell script in temp
+//      (v1.0.13); elsewhere it is updater-apply.js run as plain Node.
 // userData (Muse logins, settings, login gate) is never touched, and an
 // existing firebase-config.json / accounts.json beside the exe is
 // preserved (the release zip ships placeholders/defaults for those).
@@ -250,18 +252,290 @@ function findStagingRoot(stagingDir) {
   return stagingDir; // apply script validates and rolls back if wrong
 }
 
-// Spawn the detached apply step and return; the caller then quits the app.
-// The apply script runs from temp copies (exe + script) so nothing in the
-// install folder is locked while files are replaced.
-function spawnApply({ exePath, installDir, logPath, pid, relaunchCmd, stagingDir, version }) {
+// ------------------------------------------------------------------
+// Apply step (v1.0.13 fix — the update-apply loop).
+//
+// ROOT CAUSE (user's real log, 2026-12-14, three failed applies
+// v1.0.11 -> v1.0.12): the apply step ran AS the install exe
+// (ELECTRON_RUN_AS_NODE, runner = exePath in place), so the apply
+// process itself held Muse Multi.exe / icudtl.dat /
+// v8_context_snapshot.bin open and mapped. Copying over those files
+// failed ("UNKNOWN: unknown error, copyfile ...icudtl.dat"), rollback
+// could not restore them either (EBUSY), the old version relaunched,
+// the staged update was still "ready", and the user looped forever.
+//
+// FIX: on Windows the apply step is a generated PowerShell script in
+// temp, run detached via powershell.exe. No process from the install
+// folder exists while files are copied. The script waits for the app
+// pid to exit, backs up, renames each destination aside before
+// copying (retries with backoff), preserves firebase-config.json +
+// accounts.json beside the exe, verifies the installed app.asar
+// version marker, rolls back on any failure, relaunches, and logs
+// every step to muse-multi.log with the [updater] prefix.
+// Non-Windows (and the VM tests) keep the JS updater-apply.js path.
+//
+// STAGED LOGIC FIRST: the apply logic is read from the STAGED
+// update's resources/app.asar when available (updater.js generator on
+// Windows, updater-apply.js elsewhere), so a future apply fix takes
+// effect on the very update that carries it instead of one version
+// later. Any failure falls back to the installed copy.
+function psQuote(value) {
+  return "'" + String(value == null ? '' : value).replace(/'/g, "''") + "'";
+}
+
+// Minimal asar reader: extract one file's bytes from an .asar archive
+// (header JSON at offset 16; file data after 8 + headerSize). Returns
+// a Buffer or null. Used to read the staged update's apply logic.
+function extractAsarFile(asarPath, innerPath) {
+  const prevNoAsar = process.noAsar;
+  process.noAsar = true;
+  try {
+    const buf = fs.readFileSync(asarPath);
+    if (buf.length < 16) return null;
+    const headerSize = buf.readUInt32LE(4);
+    const jsonLen = buf.readUInt32LE(12);
+    if (16 + jsonLen > buf.length) return null;
+    let node = JSON.parse(buf.slice(16, 16 + jsonLen).toString('utf8'));
+    for (const part of String(innerPath).split('/')) {
+      node = node && node.files ? node.files[part] : null;
+      if (!node) return null;
+    }
+    if (node.unpacked || node.offset == null || typeof node.size !== 'number') return null;
+    const start = 8 + headerSize + Number(node.offset);
+    if (start < 0 || start + node.size > buf.length) return null;
+    return buf.slice(start, start + node.size);
+  } catch { return null; } finally { process.noAsar = prevNoAsar; }
+}
+
+// Generate the Windows PowerShell apply script. Pure string building
+// (unit-testable on the VM; real Windows copy/rename behaviour is
+// only proven on the user's PC). ASCII only, so PowerShell 5.1 reads
+// it correctly without a BOM. All paths are embedded single-quoted
+// (apostrophes doubled) and used with -LiteralPath.
+function buildPowerShellApplyScript(opts) {
+  const o = opts || {};
+  const lines = [
+    '# Muse Multi update apply (generated by updater.js) - runs under',
+    '# powershell.exe from temp, never from the install folder, so no',
+    '# install file is held open while the new version copies over.',
+    "$ErrorActionPreference = 'Continue'",
+    'Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue',
+    `$PidToWait = ${Number(o.pid) || 0}`,
+    `$Staging = ${psQuote(o.stagingDir)}`,
+    `$Install = ${psQuote(o.installDir)}`,
+    `$Version = ${psQuote(o.version || 'new')}`,
+    `$LogPath = ${psQuote(o.logPath)}`,
+    `$RelaunchExe = ${psQuote(o.exePath)}`,
+    `$RelaunchCmd = ${psQuote(o.relaunchCmd)}`,
+    "$Preserve = @('firebase-config.json', 'accounts.json')",
+    'if ($Staging.Length -gt 3) { $Staging = $Staging.TrimEnd([char[]]@(92, 47)) }',
+    'if ($Install.Length -gt 3) { $Install = $Install.TrimEnd([char[]]@(92, 47)) }',
+    '$script:LastCopyError = \'\'',
+    'function Log([string]$Msg) {',
+    '  $line = (Get-Date).ToUniversalTime().ToString(\'yyyy-MM-ddTHH:mm:ss.fff"Z"\') + \' [updater] \' + $Msg',
+    '  try { [IO.File]::AppendAllText($LogPath, $line + "`r`n", (New-Object Text.UTF8Encoding($false))) } catch {}',
+    '  Write-Host $line',
+    '}',
+    'function Ensure-Dir([string]$Dir) {',
+    '  if ($Dir -and -not (Test-Path -LiteralPath $Dir)) { New-Item -ItemType Directory -Force -Path $Dir | Out-Null }',
+    '}',
+    'function Remove-WithRetry([string]$Path) {',
+    '  for ($i = 0; $i -lt 10; $i++) {',
+    '    try {',
+    '      if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force -Recurse -ErrorAction Stop }',
+    '      return $true',
+    '    } catch { Start-Sleep -Milliseconds (300 * ($i + 1)) }',
+    '  }',
+    '  return $false',
+    '}',
+    '# Rename a destination file aside before replacing it (Windows allows',
+    '# renaming even a locked exe/DLL); retries cover slow handle release.',
+    'function Rename-Aside([string]$Dest) {',
+    '  if (-not (Test-Path -LiteralPath $Dest)) { return $true }',
+    "  $aside = $Dest + '.update-old'",
+    '  [void](Remove-WithRetry $aside)',
+    '  for ($i = 0; $i -lt 10; $i++) {',
+    '    try {',
+    '      Rename-Item -LiteralPath $Dest -NewName ([IO.Path]::GetFileName($aside)) -Force -ErrorAction Stop',
+    '      Log "renamed locked file aside: $Dest"',
+    '      return $true',
+    '    } catch { Start-Sleep -Milliseconds (300 * ($i + 1)) }',
+    '  }',
+    '  return $false',
+    '}',
+    'function Copy-WithRetry([string]$Src, [string]$Dest) {',
+    '  Ensure-Dir ([IO.Path]::GetDirectoryName($Dest))',
+    '  for ($i = 0; $i -lt 10; $i++) {',
+    '    try {',
+    '      if (Test-Path -LiteralPath $Dest) {',
+    '        if (-not (Rename-Aside $Dest)) { throw "could not rename aside: $Dest" }',
+    '      }',
+    '      Copy-Item -LiteralPath $Src -Destination $Dest -Force -ErrorAction Stop',
+    '      return $true',
+    '    } catch {',
+    '      $script:LastCopyError = $_.Exception.Message',
+    '      Start-Sleep -Milliseconds ([Math]::Min(500 * ($i + 1), 3000))',
+    '    }',
+    '  }',
+    '  return $false',
+    '}',
+    'function Relaunch {',
+    '  try {',
+    '    if ($RelaunchCmd) {',
+    "      Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', $RelaunchCmd -WindowStyle Hidden",
+    '      Log "relaunched via command: $RelaunchCmd"',
+    '    } elseif ($RelaunchExe) {',
+    '      Start-Process -FilePath $RelaunchExe -WorkingDirectory $Install',
+    '      Log "relaunched $RelaunchExe"',
+    '    }',
+    '  } catch { Log "relaunch failed: $($_.Exception.Message) - start Muse Multi manually" }',
+    '}',
+    'Log "apply start (powershell): version=$Version staging=$Staging install=$Install pid=$PidToWait"',
+    'if (-not (Test-Path -LiteralPath $Staging) -or -not (Test-Path -LiteralPath $Install)) {',
+    "  Log 'ERROR: staging or install folder missing - nothing changed.'",
+    '  exit 1',
+    '}',
+    '# Wait for the app to exit (max ~60s) so its files unlock.',
+    '$deadline = (Get-Date).AddSeconds(60)',
+    'while ((Get-Date) -lt $deadline) {',
+    '  if (-not (Get-Process -Id $PidToWait -ErrorAction SilentlyContinue)) { break }',
+    '  Start-Sleep -Milliseconds 400',
+    '}',
+    'if (Get-Process -Id $PidToWait -ErrorAction SilentlyContinue) {',
+    "  Log 'ERROR: app did not exit within 60s - update not applied, nothing changed.'",
+    '  exit 1',
+    '}',
+    'Start-Sleep -Milliseconds 600',
+    '$files = @(Get-ChildItem -LiteralPath $Staging -Recurse -File -Force | ForEach-Object { $_.FullName.Substring($Staging.Length).TrimStart([char[]]@(92, 47)) })',
+    'if ($files.Count -eq 0) {',
+    "  Log 'ERROR: staging folder is empty - nothing changed.'",
+    '  exit 1',
+    '}',
+    "$backupDir = Join-Path $Install ('.update-backup-' + $Version)",
+    '$replaced = @()',
+    '$failed = $null',
+    'try {',
+    '  [void](Remove-WithRetry $backupDir)',
+    '  foreach ($rel in $files) {',
+    '    $dest = Join-Path $Install $rel',
+    '    $existed = Test-Path -LiteralPath $dest',
+    '    if ($existed) {',
+    '      if (-not (Copy-WithRetry $dest (Join-Path $backupDir $rel))) { throw "backup failed: $rel ($script:LastCopyError)" }',
+    '    }',
+    '    $replaced += [pscustomobject]@{ Rel = $rel; Existed = $existed }',
+    '  }',
+    '  Log "backed up $(@($replaced | Where-Object { $_.Existed }).Count) existing files to $backupDir"',
+    '  $copied = 0',
+    '  $preserved = 0',
+    '  foreach ($rel in $files) {',
+    '    $dest = Join-Path $Install $rel',
+    '    $dirPart = [IO.Path]::GetDirectoryName($rel)',
+    '    $isRoot = (-not $dirPart)',
+    '    if ($isRoot -and ($Preserve -contains [IO.Path]::GetFileName($rel)) -and (Test-Path -LiteralPath $dest)) {',
+    '      $preserved += 1',
+    '      continue',
+    '    }',
+    '    if (-not (Copy-WithRetry (Join-Path $Staging $rel) $dest)) { throw "copy failed: $rel ($script:LastCopyError)" }',
+    '    $copied += 1',
+    '  }',
+    '  Log "copied $copied files, preserved $preserved user config file(s)"',
+    '  # Verify the installed package really is the new version.',
+    "  $asar = Join-Path $Install 'resources\\app.asar'",
+    '  $markerOk = $false',
+    '  if (Test-Path -LiteralPath $asar) {',
+    '    $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($asar))',
+    '    if ($text.Contains(\'"version": "\' + $Version + \'"\') -or $text.Contains(\'"version":"\' + $Version + \'"\')) { $markerOk = $true }',
+    '  }',
+    '  if (-not $markerOk) { throw "installed app.asar does not carry the v$Version version marker" }',
+    '  Log "verified installed version marker v$Version"',
+    '} catch { $failed = $_.Exception.Message }',
+    'if ($failed) {',
+    '  Log "ERROR during copy: $failed - rolling back from backup"',
+    '  foreach ($r in $replaced) {',
+    '    $dest = Join-Path $Install $r.Rel',
+    '    try {',
+    '      if ($r.Existed) {',
+    '        if (-not (Copy-WithRetry (Join-Path $backupDir $r.Rel) $dest)) { Log "rollback could not restore $($r.Rel): $script:LastCopyError" }',
+    '      } else { [void](Remove-WithRetry $dest) }',
+    '    } catch { Log "rollback could not restore $($r.Rel): $($_.Exception.Message)" }',
+    '  }',
+    "  Log 'rollback done - previous version restored'",
+    '  Relaunch',
+    '  exit 1',
+    '}',
+    '# Best-effort cleanup of renamed-aside leftovers (startup cleanup in',
+    '# the app catches anything still locked here).',
+    'foreach ($rel in $files) {',
+    "  $aside = (Join-Path $Install $rel) + '.update-old'",
+    '  if (Test-Path -LiteralPath $aside) { [void](Remove-WithRetry $aside) }',
+    '}',
+    'Log "update to v$Version applied OK (backup kept at $backupDir)"',
+    'Relaunch',
+    'exit 0',
+    '',
+  ];
+  return lines.join('\r\n');
+}
+
+// Prepare the detached apply step without spawning it (testable).
+// Returns { kind, command, args, env, scriptPath, source, tmp, logPath }
+// where source is 'staged' when the apply logic came from the staged
+// update's app.asar, else 'installed'.
+function prepareApply(opts) {
+  const { exePath, installDir, logPath, pid, relaunchCmd, stagingDir, version } = opts || {};
+  const platform = (opts && opts.platform) || process.platform;
   const tmp = fs.mkdtempSync(path.join(require('os').tmpdir(), 'muse-multi-update-'));
-  const applySrc = path.join(__dirname, 'updater-apply.js');
-  const applyCopy = path.join(tmp, 'updater-apply.js');
-  fs.copyFileSync(applySrc, applyCopy);
-  // Run the exe IN PLACE as plain Node. A temp copy of the exe cannot
-  // run (its DLLs/paks live beside the original). The apply script
-  // renames locked files aside before replacing them, which Windows
-  // allows even for a running exe.
+  const log = logPath || path.join(tmp, 'update.log');
+  const asarPath = stagingDir ? path.join(stagingDir, 'resources', 'app.asar') : null;
+
+  if (platform === 'win32') {
+    // Prefer the staged version's script generator so apply fixes take
+    // effect on the update that carries them. The staged updater.js is
+    // our own release code (staging already validated: exe + asar
+    // version marker); it only requires Node builtins. Any failure
+    // (old staging without the generator, unreadable asar) falls back
+    // to the installed generator.
+    let generator = buildPowerShellApplyScript;
+    let source = 'installed';
+    try {
+      const buf = asarPath ? extractAsarFile(asarPath, 'updater.js') : null;
+      if (buf) {
+        const stagedPath = path.join(tmp, 'updater-staged.js');
+        fs.writeFileSync(stagedPath, buf);
+        const staged = require(stagedPath);
+        if (staged && typeof staged.buildPowerShellApplyScript === 'function') {
+          const probe = staged.buildPowerShellApplyScript({
+            exePath, installDir, logPath: log, pid, relaunchCmd, stagingDir, version,
+          });
+          if (typeof probe === 'string' && probe.includes('apply start (powershell)')) {
+            generator = () => probe;
+            source = 'staged';
+          }
+        }
+      }
+    } catch { /* fall back to installed generator */ }
+    const scriptPath = path.join(tmp, 'apply-update.ps1');
+    fs.writeFileSync(scriptPath, generator({
+      exePath, installDir, logPath: log, pid, relaunchCmd, stagingDir, version,
+    }));
+    const env = { ...process.env };
+    delete env.ELECTRON_RUN_AS_NODE;
+    return {
+      args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
+      command: 'powershell.exe', env, kind: 'powershell', logPath: log,
+      scriptPath, source, tmp,
+    };
+  }
+
+  // Non-Windows: JS apply step, staged copy preferred.
+  let applyCopy = path.join(tmp, 'updater-apply.js');
+  let source = 'installed';
+  let wrote = false;
+  try {
+    const buf = asarPath ? extractAsarFile(asarPath, 'updater-apply.js') : null;
+    if (buf && buf.length) { fs.writeFileSync(applyCopy, buf); wrote = true; source = 'staged'; }
+  } catch { /* fall back below */ }
+  if (!wrote) fs.copyFileSync(path.join(__dirname, 'updater-apply.js'), applyCopy);
   let runner = process.execPath;
   const env = { ...process.env };
   if (exePath && fs.existsSync(exePath) && process.versions.electron) {
@@ -273,15 +547,56 @@ function spawnApply({ exePath, installDir, logPath, pid, relaunchCmd, stagingDir
     '--staging', stagingDir,
     '--install', installDir,
     '--version', String(version || ''),
-    '--log', logPath || path.join(tmp, 'update.log')];
+    '--log', log];
   if (relaunchCmd) args.push('--relaunch-cmd', relaunchCmd);
   else if (exePath) args.push('--relaunch', exePath);
-  const child = spawn(runner, args, { detached: true, env, stdio: 'ignore', windowsHide: true });
+  return { args, command: runner, env, kind: 'node', logPath: log, scriptPath: applyCopy, source, tmp };
+}
+
+// Spawn the detached apply step and return; the caller then quits the app.
+function spawnApply(opts) {
+  const prepared = prepareApply(opts);
+  try {
+    fs.appendFileSync(prepared.logPath,
+      `${new Date().toISOString()} [updater] apply via ${prepared.kind} (script source: ${prepared.source})\n`);
+  } catch {}
+  const child = spawn(prepared.command, prepared.args, {
+    detached: true, env: prepared.env, stdio: 'ignore', windowsHide: true,
+  });
   child.on('error', (e) => {
-    try { fs.appendFileSync(logPath || path.join(tmp, 'update.log'), `${new Date().toISOString()} [updater] spawn failed: ${(e && e.message) || e}\n`); } catch {}
+    try { fs.appendFileSync(prepared.logPath, `${new Date().toISOString()} [updater] spawn failed: ${(e && e.message) || e}\n`); } catch {}
   });
   child.unref();
-  return tmp;
+  return prepared.tmp;
+}
+
+// Startup cleanup (v1.0.13): remove renamed-aside leftovers
+// (*.update-old / *.old-*) and stale .update-backup-* folders from the
+// install folder, e.g. after a failed apply whose rollback could not
+// delete locked files. Best-effort; returns how many items were removed.
+function cleanupInstallLeftovers(installDir) {
+  let removed = 0;
+  if (!installDir || !fs.existsSync(installDir)) return 0;
+  const walk = (dir) => {
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      const full = path.join(dir, e.name);
+      try {
+        if (e.isDirectory() && e.name.startsWith('.update-backup-')) {
+          fs.rmSync(full, { force: true, recursive: true });
+          removed += 1;
+        } else if (e.isDirectory()) {
+          walk(full);
+        } else if (e.isFile() && (e.name.endsWith('.update-old') || /\.old-[^/\\]*$/.test(e.name))) {
+          fs.rmSync(full, { force: true });
+          removed += 1;
+        }
+      } catch { /* still locked; next startup retries */ }
+    }
+  };
+  walk(installDir);
+  return removed;
 }
 
 // Validate an extracted staging folder before it is staged/applied
@@ -322,6 +637,8 @@ function validateStaging(root, version) {
 
 module.exports = {
   UPDATE_API_URL, UPDATE_DOWNLOAD_BASE, UPDATE_LATEST_URL, UPDATE_OWNER, UPDATE_REPO,
-  checkForUpdate, checkViaApi, checkViaRedirect, downloadAsset, extractZip,
-  findStagingRoot, isNewer, parseSemver, pickAsset, spawnApply, validateStaging,
+  buildPowerShellApplyScript, checkForUpdate, checkViaApi, checkViaRedirect,
+  cleanupInstallLeftovers, downloadAsset, extractAsarFile, extractZip,
+  findStagingRoot, isNewer, parseSemver, pickAsset, prepareApply, spawnApply,
+  validateStaging,
 };

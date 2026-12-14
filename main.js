@@ -1,4 +1,4 @@
-// Muse Multi v1.0.12 — Windows Electron app.
+// Muse Multi v1.0.13 — Windows Electron app.
 // One isolated WebContentsView per Muse account, each with its own session
 // partition persist:muse-<id>. Logins live in the partition (Electron
 // userData), NOT in the app folder, so updating the app never logs anyone out.
@@ -89,7 +89,7 @@ let templates = [
 let language = 'en'; // en | bn | mixed
 let theme = 'dark'; // dark | light
 let autoDownloadUpdates = true; // v1.0.10: download in background, restart only on user click
-let eventStore = eventCounts.sanitizeStore(null, '1.0.12');
+let eventStore = eventCounts.sanitizeStore(null, '1.0.13');
 let eventSaveTimer = null;
 let eventUploadTimer = null;
 let eventUploadInFlight = null;
@@ -154,6 +154,18 @@ let companionServer = null;
 // an update exists and honestly in Settings otherwise.
 let updateState = { autoDownload: true, lastCheckedAt: null, message: 'Not checked yet.', progress: null, status: 'idle', version: null };
 let stagedUpdate = null; // { version, stagingRoot, asset } downloaded + extracted, waiting for Restart click
+// v1.0.13 failure honesty: set on launch when a pending update did NOT
+// install (apply rolled back). The update control then says "Update
+// failed to install — click to retry" instead of silently showing
+// "Update ready" again in a loop (user log 2026-12-14, 3 failed
+// applies). { version, count } — count is consecutive failures.
+let updateInstallFailure = null;
+function updateFailureMessage(version, count) {
+  const base = `Update v${version} failed to install — click to retry. Nothing was changed; you are still on v${app.getVersion()}.`;
+  return count >= 2
+    ? `${base} If it keeps failing, download the Muse-Multi-Setup-${version}-firebase.zip and extract it over the app folder (app closed first) — logins and settings are preserved.`
+    : base;
+}
 let autoDownloadInFlight = null; // version currently downloading in background
 let updateNotifiedVersion = null;
 let updateCheckTimer = null;
@@ -491,10 +503,33 @@ function loadEventStore() {
   if (eventStore.pendingUpdateVersion) {
     if (eventStore.pendingUpdateVersion === app.getVersion()) {
       eventCounts.recordCount(eventStore, app.getVersion(), 'update_installed');
+      eventStore.updateFailStreak = 0;
+      eventStore.lastUpdateFailure = null;
+      updateInstallFailure = null;
     } else {
+      // Apply rolled back (or never ran): count it, remember the
+      // streak, and surface it honestly in the update control.
       eventCounts.recordCount(eventStore, app.getVersion(), 'update_fail');
+      eventStore.updateFailStreak = (eventStore.updateFailStreak || 0) + 1;
+      eventStore.lastUpdateFailure = {
+        version: eventStore.pendingUpdateVersion,
+        at: new Date().toISOString(),
+        count: eventStore.updateFailStreak,
+      };
+      updateInstallFailure = {
+        version: eventStore.pendingUpdateVersion,
+        count: eventStore.updateFailStreak,
+      };
     }
     eventStore.pendingUpdateVersion = null;
+  } else if (eventStore.lastUpdateFailure
+    && updater.isNewer(eventStore.lastUpdateFailure.version, app.getVersion())) {
+    // A previous launch already recorded the failure; keep showing it
+    // until the update installs or a newer version supersedes it.
+    updateInstallFailure = {
+      version: eventStore.lastUpdateFailure.version,
+      count: eventStore.lastUpdateFailure.count || eventStore.updateFailStreak || 1,
+    };
   }
   saveEventStore();
 }
@@ -852,6 +887,16 @@ function createWindow() {
   win.webContents.on('unresponsive', () => recordEvent('crash_or_hang'));
   // v1.0.9: update check runs at startup, before login — if a newer
   // release exists, the Update button shows on the login screen.
+  // v1.0.13: clear renamed-aside / stale backup leftovers from any
+  // failed apply (best-effort; never blocks startup).
+  try {
+    const installDir = process.env.MUSE_MULTI_INSTALL_DIR
+      || (app.isPackaged ? path.dirname(app.getPath('exe')) : null);
+    if (installDir) {
+      const removed = updater.cleanupInstallLeftovers(installDir);
+      if (removed) logEvent('update-cleanup', null, `removed ${removed} update leftover item(s) from the install folder`);
+    }
+  } catch {}
   restoreStagedUpdate();
   startUpdateChecker();
   startEventUploadTimer();
@@ -1163,12 +1208,24 @@ async function clickControl(id, kind) {
       function textsOf(el) {
         return [el.innerText, el.getAttribute('aria-label'), el.getAttribute('title'), el.value];
       }
+      // v1.0.13: short approval labels only (keep in sync with
+      // preload-allow.js). A long chat label containing "approve"
+      // mid-sentence is NOT an approval button.
+      function isApprovalLabel(s) {
+        if (!s || s.length > 32) return false;
+        const core = s.replace(/^[\s\S]*?(?=(?:always )?(?:allow|approve)(?: |$))/, (m) => (/^[a-z]/.test(m) ? m : ''));
+        if (core !== s && /^[a-z]/.test(s)) return false;
+        const bare = core.replace(/[.!]+$/, '');
+        if (/[,;:!?]/.test(bare)) return false;
+        if (bare.split(' ').length > 5) return false;
+        return /^(always )?(allow|approve)( |$)/.test(bare);
+      }
       function matchLabel(el) {
         if (!el || el.offsetParent === null) return '';
         for (const v of textsOf(el)) {
-          const s = (v || '').trim().toLowerCase();
+          const s = (v || '').trim().replace(/\\s+/g, ' ').toLowerCase();
           if (KIND === 'review') { if (s === 'review') return s; }
-          else if (s.length > 0 && s.length < 60 && (s.includes('allow') || s.includes('approve'))) return s;
+          else if (isApprovalLabel(s)) return s;
         }
         return '';
       }
@@ -1258,8 +1315,22 @@ async function clickApproval(id) {
         }
         return '';
       }
+      // Toggle detection unchanged (strict both-words, < 60 chars).
       const isAlwaysAllow = (s) => s.includes('always') && s.includes('allow');
-      const isPlainApprove = (s) => (s.includes('allow') || s.includes('approve')) && !isAlwaysAllow(s);
+      // v1.0.13: BUTTON labels must be short approval labels starting
+      // with allow/approve (keep in sync with preload-allow.js) — a
+      // long chat label containing "approve" is not a button to click.
+      function isApprovalLabel(s) {
+        if (!s || s.length > 32) return false;
+        const core = s.replace(/^[\s\S]*?(?=(?:always )?(?:allow|approve)(?: |$))/, (m) => (/^[a-z]/.test(m) ? m : ''));
+        if (core !== s && /^[a-z]/.test(s)) return false;
+        const bare = core.replace(/[.!]+$/, '');
+        if (/[,;:!?]/.test(bare)) return false;
+        if (bare.split(' ').length > 5) return false;
+        return /^(always )?(allow|approve)( |$)/.test(bare);
+      }
+      const isAlwaysAllowButton = (s) => isApprovalLabel(s) && s.startsWith('always ');
+      const isPlainApprove = (s) => isApprovalLabel(s) && !isAlwaysAllowButton(s);
       function stateOf(el) {
         if (typeof el.checked === 'boolean' && (el.type === 'checkbox' || el.getAttribute('role') === 'checkbox' || el.getAttribute('role') === 'switch')) return el.checked;
         for (const attr of ['aria-checked', 'aria-pressed', 'aria-selected']) {
@@ -1287,7 +1358,7 @@ async function clickApproval(id) {
             el.getAttribute('role') === 'switch' || el.getAttribute('role') === 'checkbox';
           if (isToggle) continue;
           if (!found.alwaysButton) {
-            const label = ownLabel(el, isAlwaysAllow);
+            const label = ownLabel(el, isAlwaysAllowButton);
             if (label) { found.alwaysButton = { el, label }; continue; }
           }
           if (!found.plain) {
@@ -1494,7 +1565,15 @@ async function pageState(id) {
         title: document.title || '',
         hasComposer,
         hasReview: labels.some(l => l === 'review'),
-        hasApprove: labels.some(l => l.length > 0 && l.length < 60 && (l.includes('allow') || l.includes('approve'))),
+        hasApprove: labels.some(l => {
+          const s = l.replace(/\\s+/g, ' ');
+          if (!s || s.length > 32) return false;
+          const core = s.replace(/^[\s\S]*?(?=(?:always )?(?:allow|approve)(?: |$))/, (m) => (/^[a-z]/.test(m) ? m : ''));
+          if (core !== s && /^[a-z]/.test(s)) return false;
+          const bare = core.replace(/[.!]+$/, '');
+          return !/[,;:!?]/.test(bare) && bare.split(' ').length <= 5
+            && /^(always )?(allow|approve)( |$)/.test(bare);
+        }),
         permissionMarkers,
         permissionOnly: permissionMarkers && !hasComposer,
         textLength: text.length,
@@ -2055,6 +2134,14 @@ function restoreStagedUpdate() {
   }
   stagedUpdate = { asset: ready.asset || null, stagingRoot: ready.stagingRoot, version: ready.version };
   lastAvailableVersion = ready.version;
+  if (updateInstallFailure && updateInstallFailure.version === ready.version) {
+    setUpdateState({
+      message: updateFailureMessage(ready.version, updateInstallFailure.count),
+      progress: null, status: 'install-failed', version: ready.version, asset: ready.asset || null,
+    });
+    logEvent('update-install-failed', null, `v${ready.version} failed to install ${updateInstallFailure.count} time(s) — showing retry, not a silent ready loop`);
+    return;
+  }
   setUpdateState({
     message: `Update ready: v${ready.version}. Click Restart to update when you are ready — nothing restarts by itself.`,
     progress: null, status: 'ready', version: ready.version, asset: ready.asset || null,
@@ -2065,10 +2152,17 @@ async function downloadUpdateInBackground(res) {
   const { version, asset } = res;
   if (!version || !asset) return false;
   if (stagedUpdate && stagedUpdate.version === version) {
-    setUpdateState({
-      message: `Update ready: v${version}. Click Restart to update when you are ready — nothing restarts by itself.`,
-      progress: null, status: 'ready', version, asset,
-    });
+    if (updateInstallFailure && updateInstallFailure.version === version) {
+      setUpdateState({
+        message: updateFailureMessage(version, updateInstallFailure.count),
+        progress: null, status: 'install-failed', version, asset,
+      });
+    } else {
+      setUpdateState({
+        message: `Update ready: v${version}. Click Restart to update when you are ready — nothing restarts by itself.`,
+        progress: null, status: 'ready', version, asset,
+      });
+    }
     return true;
   }
   if (autoDownloadInFlight) return false;
@@ -2102,11 +2196,19 @@ async function downloadUpdateInBackground(res) {
     fs.mkdirSync(base, { recursive: true });
     fs.writeFileSync(path.join(base, 'ready.json'), JSON.stringify(stagedUpdate, null, 2));
     recordEvent('update_downloaded_auto');
-    setUpdateState({
-      asset,
-      message: `Update ready: v${version}. Click Restart to update when you are ready — nothing restarts by itself.`,
-      progress: null, status: 'ready', version,
-    });
+    if (updateInstallFailure && updateInstallFailure.version === version) {
+      setUpdateState({
+        asset,
+        message: updateFailureMessage(version, updateInstallFailure.count),
+        progress: null, status: 'install-failed', version,
+      });
+    } else {
+      setUpdateState({
+        asset,
+        message: `Update ready: v${version}. Click Restart to update when you are ready — nothing restarts by itself.`,
+        progress: null, status: 'ready', version,
+      });
+    }
     logEvent('update-ready', null, `v${version} downloaded automatically and staged — waiting for Restart click`);
     notify('Update ready', `Muse Multi v${version} is downloaded. Click Restart to update when you are ready.`);
     return true;
@@ -2129,7 +2231,7 @@ async function downloadUpdateInBackground(res) {
 async function checkUpdates(manual) {
   if (updateState.status === 'downloading' || updateState.status === 'applying') return;
   recordEvent('update_check');
-  const hadReady = updateState.status === 'ready' && stagedUpdate;
+  const hadReady = (updateState.status === 'ready' || updateState.status === 'install-failed') && stagedUpdate;
   if (!hadReady) setUpdateState({ status: 'checking' });
   const res = await updater.checkForUpdate(app.getVersion());
   const at = new Date().toISOString();
@@ -2139,12 +2241,27 @@ async function checkUpdates(manual) {
       recordEvent('update_available');
     }
     logEvent('update-available', null, `v${res.version} available (${res.asset.name}, ${res.asset.size ? `${res.asset.size} bytes` : 'size from server'}) [${res.detail || res.route || 'check'}]`);
+    if (updateInstallFailure && updater.isNewer(res.version, updateInstallFailure.version)) {
+      // A newer release supersedes the failed one: fresh start.
+      updateInstallFailure = null;
+      eventStore.updateFailStreak = 0;
+      eventStore.lastUpdateFailure = null;
+      saveEventStore();
+    }
     if (stagedUpdate && stagedUpdate.version === res.version) {
-      setUpdateState({
-        asset: res.asset, lastCheckedAt: at,
-        message: `Update ready: v${res.version}. Click Restart to update when you are ready — nothing restarts by itself.`,
-        progress: null, status: 'ready', version: res.version,
-      });
+      if (updateInstallFailure && updateInstallFailure.version === res.version) {
+        setUpdateState({
+          asset: res.asset, lastCheckedAt: at,
+          message: updateFailureMessage(res.version, updateInstallFailure.count),
+          progress: null, status: 'install-failed', version: res.version,
+        });
+      } else {
+        setUpdateState({
+          asset: res.asset, lastCheckedAt: at,
+          message: `Update ready: v${res.version}. Click Restart to update when you are ready — nothing restarts by itself.`,
+          progress: null, status: 'ready', version: res.version,
+        });
+      }
       return;
     }
     if (stagedUpdate && stagedUpdate.version !== res.version) cleanupStagedUpdate(stagedUpdate.version);
@@ -2209,8 +2326,10 @@ function applyStagedUpdate(version, stagingRoot, installDir) {
   setTimeout(() => app.quit(), 600);
 }
 async function installUpdate() {
-  const ready = updateState.status === 'ready' && stagedUpdate;
-  if (!ready && (updateState.status !== 'available' || !updateState.asset)) return;
+  // 'install-failed' is the retry click after a rolled-back apply:
+  // with staging present it re-applies; without, it re-downloads.
+  const ready = (updateState.status === 'ready' || updateState.status === 'install-failed') && stagedUpdate;
+  if (!ready && !((updateState.status === 'available' || updateState.status === 'install-failed') && updateState.asset)) return;
   const version = ready ? stagedUpdate.version : updateState.version;
   const asset = ready ? stagedUpdate.asset : updateState.asset;
   const installDir = process.env.MUSE_MULTI_INSTALL_DIR || path.dirname(app.getPath('exe'));
@@ -2224,8 +2343,8 @@ async function installUpdate() {
       applyStagedUpdate(version, stagedUpdate.stagingRoot, installDir);
     } catch (e) {
       recordEvent('update_fail');
-      const msg = `Update failed: ${(e && e.message) || e} Nothing was changed — click Restart to update to try again.`;
-      setUpdateState({ message: msg, progress: null, status: 'ready', version, asset });
+      const msg = `Update failed: ${(e && e.message) || e} Nothing was changed — click to retry.`;
+      setUpdateState({ message: msg, progress: null, status: 'install-failed', version, asset });
       logEvent('update-failed', null, msg);
     }
     return;
