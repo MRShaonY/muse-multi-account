@@ -1,4 +1,4 @@
-// Muse Multi v1.0.16 renderer — login gate, simple main screen, Settings panel.
+// Muse Multi v1.0.17 renderer — login gate, simple main screen, Settings panel.
 // English-first, EN / বাংলা / Mixed switcher. All state comes from
 // main.js via the 'state' event; this file only renders.
 'use strict';
@@ -17,6 +17,8 @@ const I18N = {
     updAvailable: '⬆ Update available — click to update', updFailed: 'Update check failed — retry',
     updApplying: 'Installing update — app will reopen…',
     updInstallFailed: '⬆ Update failed to install — click to retry',
+    updBlocked: '⬆ Update ready — reinstall needed (admin folder)',
+    updBlockedBanner: 'Update v{version} is ready, but the install folder needs admin permission, so the app cannot update itself here. Reinstall Muse Multi choosing "Only for me", or run the new installer — logins and settings are preserved.',
     settings: 'Settings', account: 'Account', currentEmail: 'Email', userId: 'User ID',
     saveUserId: 'Save User ID', newEmail: 'New email', currentPassword: 'Current password', changeEmail: 'Change email',
     userIdHint: '3-30 characters: letters, numbers, dot, underscore or hyphen. After saving, you can log in with your email or this User ID. On a brand-new PC, log in with email once first — then the User ID works there too.',
@@ -39,6 +41,8 @@ const I18N = {
     updAvailable: '⬆ Update আছে — click করে update করুন', updFailed: 'Update check fail — আবার চেষ্টা করুন',
     updApplying: 'Update বসছে — অ্যাপ আবার খুলবে…',
     updInstallFailed: '⬆ Update বসেনি — click করে আবার চেষ্টা করুন',
+    updBlocked: '⬆ Update ready — আবার install লাগবে (admin folder)',
+    updBlockedBanner: 'v{version} update ready, কিন্তু install folder-এ admin অনুমতি লাগে, তাই অ্যাপ এখানে নিজে update হতে পারবে না। Muse Multi আবার install করুন "Only for me" বেছে নিয়ে, অথবা নতুন installer চালান — login আর settings সব থাকবে।',
     settings: 'Settings', account: 'অ্যাকাউন্ট', currentEmail: 'Email', userId: 'User ID',
     saveUserId: 'User ID save করুন', newEmail: 'নতুন email', currentPassword: 'বর্তমান password', changeEmail: 'Email বদলান',
     userIdHint: '৩-৩০ অক্ষর: letter, number, dot, underscore বা hyphen। Save করার পর email দিয়েও login হবে, এই User ID দিয়েও হবে। একদম নতুন PC-তে প্রথমবার email দিয়ে login করুন — তারপর User ID-ও চলবে।',
@@ -61,6 +65,8 @@ const I18N = {
     updAvailable: '⬆ Update available — click করে update করুন', updFailed: 'Update check failed — retry করুন',
     updApplying: 'Update install হচ্ছে — অ্যাপ আবার খুলবে…',
     updInstallFailed: '⬆ Update install fail — click করে retry করুন',
+    updBlocked: '⬆ Update ready — reinstall লাগবে (admin folder)',
+    updBlockedBanner: 'Update v{version} ready, কিন্তু install folder-এ admin permission লাগে, তাই app এখানে নিজে update হতে পারবে না। Muse Multi reinstall করুন "Only for me" choose করে, অথবা নতুন installer run করুন — login আর settings preserved থাকবে।',
     settings: 'Settings', account: 'Account', currentEmail: 'Email', userId: 'User ID',
     saveUserId: 'User ID save করুন', newEmail: 'New email', currentPassword: 'Current password', changeEmail: 'Email change করুন',
     userIdHint: '3-30 characters: letters, numbers, dot, underscore বা hyphen। Save করার পর email দিয়েও login হবে, User ID দিয়েও হবে। Brand-new PC-তে প্রথমবার email দিয়ে login করুন — তারপর User ID চলবে।',
@@ -256,6 +262,7 @@ function updateLabel(u) {
     case 'available': return `${t('updAvailable')}${u.version ? ' (v' + u.version + ')' : ''}`;
     case 'applying': return t('updApplying');
     case 'install-failed': return `${t('updInstallFailed')}${u.version ? ' (v' + u.version + ')' : ''}`;
+    case 'install-blocked': return `${t('updBlocked')}${u.version ? ' (v' + u.version + ')' : ''}`;
     case 'error': return t('updFailed');
     default: return t('updCheck'); // idle / no-release: click checks again
   }
@@ -266,7 +273,7 @@ function renderUpdate() {
   btn.classList.remove('hidden');
   btn.className = (u.status === 'ready' || u.status === 'countdown') ? 'upd-ready'
     : u.status === 'available' ? 'upd-available'
-    : (u.status === 'error' || u.status === 'install-failed') ? 'upd-error' : '';
+    : (u.status === 'error' || u.status === 'install-failed' || u.status === 'install-blocked') ? 'upd-error' : '';
   btn.disabled = ['checking', 'downloading', 'applying'].includes(u.status);
   btn.textContent = updateLabel(u);
   const checked = u.lastCheckedAt ? ` (checked ${new Date(u.lastCheckedAt).toLocaleTimeString()})` : '';
@@ -277,13 +284,15 @@ function renderUpdate() {
   // postpones to the next check cycle / next launch.
   const ub2 = $('updateBanner');
   if (ub2) {
-    const show = u.status === 'countdown';
+    // v1.0.17: banner also for install-blocked (admin install folder).
+    const show = u.status === 'countdown' || u.status === 'install-blocked';
     ub2.classList.toggle('hidden', !show);
     if (show) {
-      $('updateBannerText').textContent = t('updBanner')
+      $('updateBannerText').textContent = (u.status === 'install-blocked' ? t('updBlockedBanner') : t('updBanner'))
         .replace('{version}', u.version || '')
         .replace('{sec}', u.countdownSec != null ? u.countdownSec : '');
       $('updateBannerCancel').textContent = t('updCancel');
+      $('updateBannerCancel').classList.toggle('hidden', u.status === 'install-blocked');
     }
   }
 }
@@ -389,11 +398,13 @@ function renderAuth() {
   // check plainly; the Check link re-checks manually.
   const u = state.update || {};
   const ub = $('authUpdateBtn');
-  const showBtn = ['available', 'downloading', 'ready', 'countdown', 'applying', 'install-failed'].includes(u.status);
+  const showBtn = ['available', 'downloading', 'ready', 'countdown', 'applying', 'install-failed', 'install-blocked'].includes(u.status);
   ub.classList.toggle('hidden', !showBtn);
   if (showBtn) {
-    ub.disabled = !['available', 'ready', 'countdown', 'install-failed'].includes(u.status);
-    ub.textContent = u.status === 'install-failed'
+    ub.disabled = !['available', 'ready', 'countdown', 'install-failed', 'install-blocked'].includes(u.status);
+    ub.textContent = u.status === 'install-blocked'
+      ? `⬆ Update v${u.version} ready — install folder needs admin; reinstall "Only for me"`
+      : u.status === 'install-failed'
       ? `⬆ Update failed to install: v${u.version} — click to retry`
       : u.status === 'countdown'
       ? `⬆ Updating to v${u.version} in ${u.countdownSec != null ? u.countdownSec : ''}s — Cancel`
@@ -752,7 +763,7 @@ $('checkUpdateBtn').onclick = () => { $('updateStatus').textContent = 'Checking�
 $('updateBtn').onclick = () => {
   const st = (state.update || {}).status;
   if (st === 'countdown') window.museMulti.cancelAutoInstall();
-  else if (st === 'ready' || st === 'available' || st === 'install-failed') window.museMulti.installUpdate();
+  else if (st === 'ready' || st === 'available' || st === 'install-failed' || st === 'install-blocked') window.museMulti.installUpdate();
   else if (!['checking', 'downloading', 'applying'].includes(st)) window.museMulti.checkForUpdates();
 };
 document.addEventListener('keydown', (e) => {

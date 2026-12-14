@@ -1,4 +1,4 @@
-# Muse Multi — v1.0.16 (Windows)
+# Muse Multi — v1.0.17 (Windows)
 
 10+ Muse accounts in one Windows window, behind one mandatory login. Split grid 1 / 4 / 6 / 9, priority, Allow brings to front, per-account Always Allow with 3/4/5-second delay, Always Allow All button, Firebase login + cloud profile sync (optional), per-account usage analysis, Chrome + Mobile Live Companions, fully automatic updates (download, install and restart by itself, 10s cancel grace).
 
@@ -42,7 +42,7 @@
 
 ## Install (Windows)
 
-1. Download `Muse-Multi-Setup-1.0.16.zip` (portable — unzip and run `Muse Multi.exe`) from the GitHub Releases page (or use the installer file given to you).
+1. Download `Muse-Multi-Setup-1.0.17.zip` (portable — unzip and run `Muse Multi.exe`) from the GitHub Releases page (or use the installer file given to you).
 2. Run it. If Windows SmartScreen appears (unsigned build): **More info → Run anyway** — normal for a self-built app. A code-signing certificate (~$200–400/year) would remove this warning; it is optional.
 3. First run: create your Muse Multi login (see Login above), then log in once per tile in Muse. After that the Muse logins persist, and each launch asks only for your Muse Multi login.
 
@@ -135,6 +135,15 @@ Settings → **Usage report** counts how the app is working, like standard apps 
 - Unsigned installer shows SmartScreen on first run (see Install).
 - In-app update needs a published GitHub Release the app can see signed-out (public repo — see Publishing above). Without it, the app works fully and reports the check honestly in Settings.
 - Firebase sync and remote companions need the setup steps above; without them the app is local-only, which is the default.
+
+## What's new in v1.0.17
+
+- **Countdown-restart loop fixed.** Real log (2026-12-14): Muse 2 delay 5s, the Allow card was re-detected every ~5 seconds and every re-detection restarted the auto-allow countdown — with delay equal to the rescan interval it never finished (118 detections, zero auto-allowed). A countdown already running is now never restarted; re-detections log `[allow-ignored] countdown already running` and the click happens at the original deadline. Cancel still works; the next distinct approval starts fresh.
+- **Click-effectiveness verification + focus + real mouse.** The inline chat Allow card was auto-allowed twice yet stayed visible, and the user's first manual click on it did not take (likely it only focused the tile). Now the tile view is focused before clicking and plain Allow cards are clicked with real mouse input events (`plain-allow+mouse`); Always-allow toggle/button cards keep the DOM flow. After every auto click the card is re-scanned (~2.5s): gone/"Allowed" = resolved; still present = `[allow-click-ineffective]` and one retry with the other method. Still present after the retry: auto-click pauses for that exact request for 10 minutes, the Allow flag/badge stays visible, and the banner says to approve it in the chat — no click loop. Click lines log the view focus state.
+- **Update check every 30 minutes + on window focus** (was every 6 hours — a release published just after a check sat unseen; focus checks are debounced to at most one per 5 minutes). Startup and manual checks unchanged.
+- **Install-folder writable guard.** Per-machine installs (e.g. `C:\Program Files`, where normal users cannot write) can never self-update: before any apply — force countdown or manual Restart click — the app probe-writes the install folder. Not writable = no quit, no apply; a plain banner (EN/বাংলা/Mixed) says the update is ready but the install folder needs admin permission and to reinstall choosing **"Only for me"** or run the new installer (logins/settings preserved), and the log records `[updater] install dir not writable`. Each check cycle re-probes, so it recovers by itself if the folder becomes writable.
+- **Apply heartbeat.** The update helper writes a heartbeat file as its first action; the app quits only after seeing it (max 5s). No heartbeat = the helper never started — the update aborts, the app stays open and shows the failed state instead of closing silently and never restarting.
+- Everything else unchanged: core multiple accounts + background auto-allow, force update, login skip after update, sidebar Settings/Update, User ID login, diagnostics upload.
 
 ## What's new in v1.0.16
 

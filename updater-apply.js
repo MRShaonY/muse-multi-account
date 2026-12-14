@@ -35,6 +35,7 @@ const INSTALL = args.install;
 const VERSION = args.version || 'new';
 const LOG = args.log;
 const RESULT = args.result; // v1.0.15 explicit {version, ok, error, at}
+const HEARTBEAT = args.heartbeat; // v1.0.17 first-action heartbeat file
 const PRESERVE = new Set(['firebase-config.json', 'accounts.json']);
 
 function log(msg) {
@@ -73,7 +74,9 @@ function copyFileEnsured(src, dest) {
 }
 
 function main() {
-  log(`apply start: version=${VERSION} staging=${STAGING} install=${INSTALL} pid=${PID}`);
+  // v1.0.17 heartbeat FIRST: main.js quits only after seeing this file.
+  try { if (HEARTBEAT) fs.writeFileSync(HEARTBEAT, new Date().toISOString()); } catch {}
+  log(`apply start: version=${VERSION} staging=${STAGING} install=${INSTALL} pid=${PID} heartbeat=written`);
   if (!STAGING || !INSTALL || !fs.existsSync(STAGING) || !fs.existsSync(INSTALL)) {
     log('ERROR: staging or install folder missing — nothing changed.');
     writeResult(false, 'staging or install folder missing');

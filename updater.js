@@ -326,6 +326,7 @@ function buildPowerShellApplyScript(opts) {
     `$Version = ${psQuote(o.version || 'new')}`,
     `$LogPath = ${psQuote(o.logPath)}`,
     `$ResultPath = ${psQuote(o.resultPath)}`,
+    `$HeartbeatPath = ${psQuote(o.heartbeatPath)}`,
     `$RelaunchExe = ${psQuote(o.exePath)}`,
     `$RelaunchCmd = ${psQuote(o.relaunchCmd)}`,
     "$Preserve = @('firebase-config.json', 'accounts.json')",
@@ -411,7 +412,11 @@ function buildPowerShellApplyScript(opts) {
     '  Relaunch',
     '  exit 1',
     '}',
-    'Log "apply start (powershell): version=$Version staging=$Staging install=$Install pid=$PidToWait"',
+    '# v1.0.17 heartbeat: FIRST action — main.js quits only after seeing',
+    '# this file; no heartbeat in 5s means this script never started and',
+    '# the app stays open instead of closing silently.',
+    'try { if ($HeartbeatPath) { [IO.File]::WriteAllText($HeartbeatPath, (Get-Date).ToUniversalTime().ToString(\'o\')) } } catch {}',
+    'Log "apply start (powershell): version=$Version staging=$Staging install=$Install pid=$PidToWait heartbeat=written"',
     'if (-not (Test-Path -LiteralPath $Staging) -or -not (Test-Path -LiteralPath $Install)) {',
     "  Log 'ERROR: staging or install folder missing - nothing changed.'",
     "  Write-Result $false 'staging or install folder missing'",
@@ -518,6 +523,7 @@ function prepareApply(opts) {
   const platform = (opts && opts.platform) || process.platform;
   const tmp = fs.mkdtempSync(path.join(require('os').tmpdir(), 'muse-multi-update-'));
   const log = logPath || path.join(tmp, 'update.log');
+  const heartbeatPath = path.join(tmp, 'apply-heartbeat.txt'); // v1.0.17
   const asarPath = stagingDir ? path.join(stagingDir, 'resources', 'app.asar') : null;
 
   if (platform === 'win32') {
@@ -537,9 +543,12 @@ function prepareApply(opts) {
         const staged = require(stagedPath);
         if (staged && typeof staged.buildPowerShellApplyScript === 'function') {
           const probe = staged.buildPowerShellApplyScript({
-            exePath, installDir, logPath: log, pid, relaunchCmd, resultPath, stagingDir, version,
+            exePath, heartbeatPath, installDir, logPath: log, pid, relaunchCmd, resultPath, stagingDir, version,
           });
-          if (typeof probe === 'string' && probe.includes('apply start (powershell)')) {
+          // v1.0.17: staged generator must also write the heartbeat, else
+          // fall back to the installed generator (which does).
+          if (typeof probe === 'string' && probe.includes('apply start (powershell)')
+              && probe.includes('HeartbeatPath')) {
             generator = () => probe;
             source = 'staged';
           }
@@ -548,13 +557,13 @@ function prepareApply(opts) {
     } catch { /* fall back to installed generator */ }
     const scriptPath = path.join(tmp, 'apply-update.ps1');
     fs.writeFileSync(scriptPath, generator({
-      exePath, installDir, logPath: log, pid, relaunchCmd, resultPath, stagingDir, version,
+      exePath, heartbeatPath, installDir, logPath: log, pid, relaunchCmd, resultPath, stagingDir, version,
     }));
     const env = { ...process.env };
     delete env.ELECTRON_RUN_AS_NODE;
     return {
       args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
-      command: 'powershell.exe', env, kind: 'powershell', logPath: log,
+      command: 'powershell.exe', env, heartbeatPath, kind: 'powershell', logPath: log,
       scriptPath, source, tmp,
     };
   }
@@ -581,9 +590,10 @@ function prepareApply(opts) {
     '--version', String(version || ''),
     '--log', log];
   if (resultPath) args.push('--result', resultPath);
+  args.push('--heartbeat', heartbeatPath); // v1.0.17
   if (relaunchCmd) args.push('--relaunch-cmd', relaunchCmd);
   else if (exePath) args.push('--relaunch', exePath);
-  return { args, command: runner, env, kind: 'node', logPath: log, scriptPath: applyCopy, source, tmp };
+  return { args, command: runner, env, heartbeatPath, kind: 'node', logPath: log, scriptPath: applyCopy, source, tmp };
 }
 
 // Spawn the detached apply step and return; the caller then quits the app.
@@ -600,7 +610,24 @@ function spawnApply(opts) {
     try { fs.appendFileSync(prepared.logPath, `${new Date().toISOString()} [updater] spawn failed: ${(e && e.message) || e}\n`); } catch {}
   });
   child.unref();
-  return prepared.tmp;
+  prepared.childPid = child.pid || null;
+  return prepared; // v1.0.17: caller watches prepared.heartbeatPath
+}
+
+// v1.0.17 install-folder writable probe: per-machine installs (e.g.
+// C:\\Program Files, Users = ReadAndExecute) cannot be updated by the
+// non-elevated apply. Probe-write a temp file and remove it.
+function isInstallDirWritable(installDir) {
+  if (!installDir) return { ok: false, error: 'no install folder' };
+  const probe = path.join(installDir, `.muse-multi-update-write-test-${process.pid}`);
+  try {
+    fs.writeFileSync(probe, 'ok');
+    fs.rmSync(probe, { force: true });
+    return { ok: true, error: null };
+  } catch (e) {
+    try { fs.rmSync(probe, { force: true }); } catch {}
+    return { ok: false, error: (e && (e.code || e.message)) || String(e) };
+  }
 }
 
 // Startup cleanup (v1.0.13): remove renamed-aside leftovers
@@ -671,7 +698,7 @@ function validateStaging(root, version) {
 module.exports = {
   UPDATE_API_URL, UPDATE_DOWNLOAD_BASE, UPDATE_LATEST_URL, UPDATE_OWNER, UPDATE_REPO,
   buildPowerShellApplyScript, checkForUpdate, checkViaApi, checkViaRedirect,
-  cleanupInstallLeftovers, downloadAsset, extractAsarFile, extractZip,
+  cleanupInstallLeftovers, downloadAsset, extractAsarFile, extractZip, isInstallDirWritable,
   findStagingRoot, isNewer, parseSemver, pickAsset, prepareApply, spawnApply,
   validateStaging,
 };

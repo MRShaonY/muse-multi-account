@@ -1,4 +1,4 @@
-// Muse Multi v1.0.16 — Windows Electron app.
+// Muse Multi v1.0.17 — Windows Electron app.
 // One isolated WebContentsView per Muse account, each with its own session
 // partition persist:muse-<id>. Logins live in the partition (Electron
 // userData), NOT in the app folder, so updating the app never logs anyone out.
@@ -159,6 +159,9 @@ let lastApprovedAt = {}; // id -> timestamp of the last SUCCESSFUL approve
 // Detections within 30s of a successful approve are ignored — a genuinely
 // new request is re-detected by the next scan after the window expires.
 let suppressedLogAt = {}; // id -> timestamp of the last "ignored re-detection" log (avoid history spam)
+let countdownIgnoredLogAt = {}; // id -> last "countdown already running" log (v1.0.17, throttled)
+let ineffectiveSuppress = {}; // id -> { fingerprint, until } v1.0.17 click-ineffective suppression (10 min)
+let ineffectiveLogAt = {}; // id -> last suppression log (throttled)
 let pendingAllowFingerprint = {}; // id -> fingerprint of the request currently being handled
 let lastApprovedFingerprint = {}; // id -> fingerprint of the last approved request (same-request suppression)
 let chatReturnState = {}; // id -> { href, historyLength, capturedAt } remembered BEFORE clicking Review
@@ -199,6 +202,12 @@ function updateFailureMessage(version, count, error) {
 let autoDownloadInFlight = null; // version currently downloading in background
 let updateNotifiedVersion = null;
 let updateCheckTimer = null;
+// v1.0.17: update check every 30 min (was 6h — a release published just
+// after a check sat unseen for hours, user 2026-12-14) + on window focus,
+// debounced so focus flapping cannot hammer the check (min 5 min apart).
+const UPDATE_CHECK_INTERVAL_MS = Number(process.env.MUSE_MULTI_UPDATE_CHECK_MS) || 30 * 60 * 1000;
+const UPDATE_FOCUS_DEBOUNCE_MS = Number(process.env.MUSE_MULTI_UPDATE_FOCUS_DEBOUNCE_MS) || 5 * 60 * 1000;
+let lastUpdateCheckStartedAt = 0;
 let settingsOpen = false; // v1.0.4: while the Settings modal is open,
 // the views must be hidden — a WebContentsView is a native overlay that
 // sits ON TOP of all renderer DOM, so a positioned view would cover the
@@ -1092,6 +1101,7 @@ function createWindow() {
   });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   win.on('resize', layoutViews);
+  win.on('focus', () => { maybeCheckUpdatesOnFocus(); }); // v1.0.17
   win.webContents.on('render-process-gone', () => recordEvent('crash_or_hang'));
   win.webContents.on('unresponsive', () => recordEvent('crash_or_hang'));
   // v1.0.9: update check runs at startup, before login — if a newer
@@ -1836,21 +1846,22 @@ async function clickApproval(id) {
 async function tryAutoAllow(id) {
   await waitForReturnToFinish(id); // approve -> return -> next request, in order
   await captureChatReturnState(id); // remember the chat BEFORE clicking Review
-  const direct = await clickApproval(id);
+  const direct = await clickApprovalSmart(id); // v1.0.17 focus + mouse-first
   if (direct && direct.clicked) {
-    return { clicked: true, label: direct.label, stage: 'approve', allowPath: direct.path, toggleLabel: direct.toggleLabel || null };
+    return { clicked: true, label: direct.label, stage: 'approve', allowPath: direct.path, method: direct.method || null, toggleLabel: direct.toggleLabel || null };
   }
   if (direct && direct.toggleFailed) {
     return { clicked: false, label: direct.label, stage: 'none', allowPath: direct.path, toggleFailed: true };
   }
+  focusTileView(id); // v1.0.17
   const reviewLabel = await clickControl(id, 'review');
   if (!reviewLabel) return { clicked: false, label: null, stage: 'none' };
   const deadline = Date.now() + 5000;
   await sleep(1500);
   while (Date.now() < deadline) {
-    const res = await clickApproval(id);
+    const res = await clickApprovalSmart(id); // v1.0.17
     if (res && res.clicked) {
-      return { clicked: true, label: res.label, reviewLabel, stage: 'review-then-approve', allowPath: res.path, toggleLabel: res.toggleLabel || null };
+      return { clicked: true, label: res.label, reviewLabel, stage: 'review-then-approve', allowPath: res.path, method: res.method || null, toggleLabel: res.toggleLabel || null };
     }
     if (res && res.toggleFailed) {
       return { clicked: false, label: res.label, reviewLabel, stage: 'review-opened', allowPath: res.path, toggleFailed: true };
@@ -1858,6 +1869,193 @@ async function tryAutoAllow(id) {
     await sleep(500);
   }
   return { clicked: false, label: reviewLabel, reviewClicked: true, stage: 'review-opened' };
+}
+
+
+// v1.0.17 click-effectiveness verification (live evidence 2026-12-14:
+// Muse 2 inline chat Allow card auto-allowed twice, plain-allow, yet the
+// card with Allow/Deny stayed visible minutes later, re-detected every
+// ~5s — the DOM click was ineffective on that inline card type, or
+// identical requests repeated). After an auto click, re-scan after
+// ~2.5s: button gone / "Allowed" text = resolved. Same card still
+// present = [allow-click-ineffective], retry ONCE with real mouse input
+// (scrollIntoView + webContents.sendInputEvent at the button center).
+// Still present after the retry: stop clicking that fingerprint for
+// 10 min, keep the Allow flag/badge so the user sees it — no click loop.
+const CLICK_VERIFY_WAIT_MS = Number(process.env.MUSE_MULTI_CLICK_VERIFY_MS) || 2500;
+const INEFFECTIVE_SUPPRESS_MS = Number(process.env.MUSE_MULTI_INEFFECTIVE_SUPPRESS_MS) || 10 * 60 * 1000;
+async function probeApprovalCard(id, scroll) {
+  const view = views.get(id);
+  if (!view) return null;
+  try {
+    return await view.webContents.executeJavaScript(`(async () => {
+      const SCROLL = ${scroll ? 'true' : 'false'};
+      const SEL = 'button, [role="button"], input[type="button"], input[type="submit"]';
+      function isRendered(el) {
+        try {
+          if (!el.getClientRects || el.getClientRects().length === 0) return false;
+          const cs = (el.ownerDocument.defaultView || window).getComputedStyle(el);
+          return cs.display !== 'none' && cs.visibility !== 'hidden';
+        } catch { return true; }
+      }
+      function isApprovalLabel(s) {
+        if (!s || s.length > 32) return false;
+        const core = s.replace(/^[\\s\\S]*?(?=(?:always )?(?:allow|approve)(?: |$))/, (mm) => (/^[a-z]/.test(mm) ? mm : ''));
+        if (core !== s && /^[a-z]/.test(s)) return false;
+        const bare = core.replace(/[.!]+$/, '');
+        if (/[,;:!?]/.test(bare)) return false;
+        if (bare.split(' ').length > 5) return false;
+        return /^(always )?(allow|approve)( |$)/.test(bare);
+      }
+      function fingerprintOf(el, label) {
+        let best = ''; let node = el;
+        for (let depth = 0; depth < 7 && node; depth++, node = node.parentElement) {
+          const t = ((node.innerText || node.textContent || '') + '').replace(/\\s+/g, ' ').trim();
+          if (t.length >= 30 && t.length <= 500) best = t;
+          if (t.length > 500) break;
+        }
+        const core = (best || label || '').toLowerCase()
+          .replace(/allowed|declined|review|approve|decline|allow|just now|\\d+\\s*(m|min|h|hr|s|sec)\\s*ago|a task needs/g, ' ')
+          .replace(/[^a-z0-9]+/g, ' ').replace(/\\s+/g, ' ').trim();
+        let h = 5381;
+        for (let i = 0; i < core.length; i++) h = (((h << 5) + h) + core.charCodeAt(i)) >>> 0;
+        return h.toString(36) + ':' + core.length;
+      }
+      function scanRoot(root, offsetX, offsetY) {
+        if (!root || !root.querySelectorAll) return null;
+        for (const el of root.querySelectorAll(SEL)) {
+          if (!isRendered(el)) continue;
+          const vals = [el.innerText, el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.value];
+          for (const v of vals) {
+            const s = (v || '').trim().replace(/\\s+/g, ' ').toLowerCase();
+            if (isApprovalLabel(s)) return { el, label: s, offsetX, offsetY };
+          }
+        }
+        for (const el of root.querySelectorAll('*')) {
+          if (el.shadowRoot) { const hit = scanRoot(el.shadowRoot, offsetX, offsetY); if (hit) return hit; }
+        }
+        return null;
+      }
+      let hit = scanRoot(document, 0, 0);
+      if (!hit) {
+        for (const f of document.querySelectorAll('iframe')) {
+          try {
+            if (f.contentDocument) {
+              const fr = f.getBoundingClientRect();
+              hit = scanRoot(f.contentDocument, fr.left, fr.top);
+              if (hit) break;
+            }
+          } catch {}
+        }
+      }
+      const allowedText = /allowed\\s*·/i.test(document.body ? (document.body.innerText || '') : '');
+      let hasAlwaysControls = false;
+      try {
+        for (const el of document.querySelectorAll('button, [role="button"], [role="switch"], [role="checkbox"], input[type="checkbox"]')) {
+          const s = ((el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '') + '').trim().toLowerCase();
+          if (s.length < 60 && s.includes('always') && s.includes('allow')) { hasAlwaysControls = true; break; }
+        }
+      } catch {}
+      if (!hit) return { present: false, allowedText, hasAlwaysControls };
+      const fingerprint = fingerprintOf(hit.el, hit.label);
+      let x = null; let y = null;
+      if (SCROLL) {
+        try { hit.el.scrollIntoView({ block: 'center', inline: 'center' }); } catch {}
+        await new Promise(r => setTimeout(r, 350));
+        const rect = hit.el.getBoundingClientRect();
+        x = Math.round(hit.offsetX + rect.left + rect.width / 2);
+        y = Math.round(hit.offsetY + rect.top + rect.height / 2);
+      }
+      return { present: true, allowedText, hasAlwaysControls, label: hit.label, fingerprint, x, y };
+    })()`);
+  } catch { return null; }
+}
+function sameCard(probe, fingerprint) {
+  if (!probe || !probe.present) return false;
+  if (!fingerprint || !probe.fingerprint) return true; // unknown: button still there counts
+  return probe.fingerprint === fingerprint;
+}
+// Verify an auto click actually resolved the card; retry once with real
+// mouse input; suppress the fingerprint 10 min if still ineffective.
+// Mutates/returns res: clicked=false + stage 'click-ineffective' when
+// suppressed, so the caller keeps the Allow flag and shows the banner.
+
+// v1.0.17 (live finding 2026-12-14): the user's first manual click on
+// the Muse 2 Allow card did not take (cursor not-clickable), the second
+// worked — likely the first click only focused the WebContentsView.
+// So: focus the tile view before clicking, and prefer REAL mouse input
+// events for plain Allow cards; DOM click remains for Always-allow
+// toggle/button cards (toggle state handling) and as the retry method.
+function focusTileView(id) {
+  const view = views.get(id);
+  if (!view) return 'no-view';
+  let before = 'unknown';
+  try { before = view.webContents.isFocused() ? 'focused' : 'unfocused'; } catch {}
+  try { view.webContents.focus(); } catch {}
+  let after = 'unknown';
+  try { after = view.webContents.isFocused() ? 'focused' : 'unfocused'; } catch {}
+  return `${before}->${after}`;
+}
+async function mouseClickApproval(id) {
+  const located = await probeApprovalCard(id, true);
+  const view = views.get(id);
+  if (!located || !located.present || located.x == null || !view) return null;
+  try {
+    view.webContents.sendInputEvent({ type: 'mouseMove', x: located.x, y: located.y });
+    view.webContents.sendInputEvent({ type: 'mouseDown', x: located.x, y: located.y, button: 'left', clickCount: 1 });
+    await sleep(80);
+    view.webContents.sendInputEvent({ type: 'mouseUp', x: located.x, y: located.y, button: 'left', clickCount: 1 });
+  } catch { return null; }
+  return located;
+}
+async function clickApprovalSmart(id) {
+  const acc = ACCOUNTS.find(a => a.id === id);
+  const name = acc ? acc.name : 'Muse ' + id;
+  const focusState = focusTileView(id);
+  const probe = await probeApprovalCard(id, false);
+  if (probe && probe.present && !probe.hasAlwaysControls) {
+    const located = await mouseClickApproval(id);
+    if (located) {
+      logEvent('allow-click', id, `${name}: mouse click on "${located.label}" at (${located.x},${located.y}) [view focus: ${focusState}]`);
+      return { clicked: true, path: 'plain-allow+mouse', label: located.label, method: 'mouse' };
+    }
+  }
+  const res = await clickApproval(id);
+  if (res && res.clicked) {
+    logEvent('allow-click', id, `${name}: DOM click on "${res.label}" [view focus: ${focusState}]`);
+    return { ...res, method: 'dom' };
+  }
+  return res;
+}
+async function verifyAutoClick(id, res) {
+  const acc = ACCOUNTS.find(a => a.id === id);
+  const name = acc ? acc.name : 'Muse ' + id;
+  const fingerprint = pendingAllowFingerprint[id] || null;
+  await sleep(CLICK_VERIFY_WAIT_MS);
+  let probe = await probeApprovalCard(id, false);
+  if (!sameCard(probe, fingerprint)) return res; // resolved (gone / Allowed / new card)
+  const retryMethod = res.method === 'mouse' ? 'DOM' : 'real mouse input';
+  logEvent('allow-click-ineffective', id, `${name}: Allow button "${probe.label}" still present ${Math.round(CLICK_VERIFY_WAIT_MS / 1000)}s after auto click — retrying once with ${retryMethod}`);
+  focusTileView(id);
+  if (res.method === 'mouse') {
+    const retry = await clickApproval(id);
+    logEvent('allow-click-retry', id, `${name}: DOM retry ${retry && retry.clicked ? `clicked "${retry.label}"` : 'found no button'}`);
+  } else {
+    const located = await mouseClickApproval(id);
+    if (located) logEvent('allow-click-retry', id, `${name}: mouse retry sent at (${located.x},${located.y}) on "${located.label}"`);
+    else logEvent('allow-click-ineffective', id, `${name}: mouse retry could not locate the button`);
+  }
+  await sleep(CLICK_VERIFY_WAIT_MS);
+  probe = await probeApprovalCard(id, false);
+  if (!sameCard(probe, fingerprint)) {
+    logEvent('allow-click-retry', id, `${name}: ${retryMethod} retry resolved the card`);
+    return { ...res, allowPath: `${res.allowPath || 'plain-allow'}+${res.method === 'mouse' ? 'dom' : 'mouse'}-retry` };
+  }
+  const until = Date.now() + INEFFECTIVE_SUPPRESS_MS;
+  ineffectiveSuppress[id] = { fingerprint: fingerprint || (probe && probe.fingerprint) || null, until };
+  logEvent('allow-click-ineffective', id, `${name}: card still present after mouse retry — auto-click paused for this request for ${Math.round(INEFFECTIVE_SUPPRESS_MS / 60000)} min; Allow flag kept, approve it in the chat`);
+  notify(`${name} Allow needs you`, 'The Allow button is still there after two auto clicks. Approve it in the chat — auto-click is paused for this request for 10 minutes.');
+  return { ...res, clicked: false, stage: 'click-ineffective' };
 }
 
 // Diagnostic: what buttons does the Muse page actually show right now?
@@ -2413,6 +2611,7 @@ async function manualApprove(id) {
     if (pendingAllowFingerprint[id]) lastApprovedFingerprint[id] = pendingAllowFingerprint[id];
     delete pendingAllowFingerprint[id];
     cancelCountdown(id, true);
+    delete ineffectiveSuppress[id]; // v1.0.17
     touchActivity(id, 'allow');
     logEvent('manual-approved', id, `${acc ? acc.name : 'Muse ' + id} approved manually${res.stage === 'review-then-approve' ? ' (Review clicked, then Approve clicked)' : ' (button clicked)'} [allow-path: ${res.allowPath || 'plain-allow'}]`);
     saveState();
@@ -2460,7 +2659,14 @@ function maybeStartPendingCountdown(id) {
 }
 
 function startCountdown(id, delaySec) {
-  cancelCountdown(id, true);
+  // v1.0.17 COUNTDOWN-RESTART LOOP FIX (user diagnostics log 2026-12-14:
+  // Muse 2 delay 5s, allow-detected every ~5.03s, 118 detections, zero
+  // auto-allowed — every re-detection restarted the countdown, and with
+  // delay == rescan interval it never completed). A countdown already
+  // running for this account is NEVER restarted; it completes at its
+  // original deadline. Cancel still works (cancelCountdown removes the
+  // entry, so a later detection starts fresh).
+  if (pendingCountdowns.has(id)) return false;
   const endsAt = Date.now() + delaySec * 1000;
   const timer = setInterval(() => {
     const left = Math.ceil((endsAt - Date.now()) / 1000);
@@ -2475,6 +2681,7 @@ function startCountdown(id, delaySec) {
   }, 250);
   pendingCountdowns.set(id, { delay: delaySec, endsAt, timer });
   if (win) win.webContents.send('auto-allow-tick', { delay: delaySec, id, left: delaySec });
+  return true;
 }
 function cancelCountdown(id, silent) {
   const c = pendingCountdowns.get(id);
@@ -2487,7 +2694,8 @@ function cancelCountdown(id, silent) {
 async function finishAutoAllow(id, delaySec) {
   allowClickInProgress.add(id);
   try {
-  const res = await tryAutoAllow(id);
+  let res = await tryAutoAllow(id);
+  if (res.clicked) res = await verifyAutoClick(id, res); // v1.0.17
   const clicked = res.clicked;
   autoAllowLog.push({ allowPath: res.allowPath || null, at: new Date().toISOString(), clicked, delay: delaySec, id, label: res.label || null, stage: res.stage });
   if (autoAllowLog.length > 50) autoAllowLog = autoAllowLog.slice(-50);
@@ -2526,6 +2734,8 @@ async function finishAutoAllow(id, delaySec) {
   // leaving "needs Allow" hanging.
   const message = res.stage === 'review-opened'
     ? 'Review opened — no Approve button appeared yet; approve it in the chat'
+    : res.stage === 'click-ineffective'
+    ? 'Allow button is still there after two auto clicks — approve it in the chat; auto-click paused for this request for 10 minutes'
     : null;
   noButton[id] = { at: new Date().toISOString(), buttons, message };
   logEvent('auto-allow-no-button', id, `${acc ? acc.name : 'Muse ' + id} — auto-allow ${res.toggleFailed ? 'found the Always allow toggle but it would not turn on, so nothing was approved' : 'found no button'}${res.stage === 'review-opened' && !res.toggleFailed ? ' (Review was clicked, no Approve appeared within 5s)' : ''} [allow-path: ${res.allowPath || 'none'}]. Visible buttons: ${buttons.length ? buttons.join(' | ') : '(none found)'}`);
@@ -2560,7 +2770,34 @@ async function handleAllow(id, simulated, fingerprint) {
     }
     return;
   }
-  if (acc.needsAllow && !simulated && !pendingCountdowns.has(id)) return; // already flagged
+  // v1.0.17 click-ineffective suppression: this exact card survived a
+  // DOM click + a real mouse retry. Do not loop clicks — keep the Allow
+  // flag/badge visible and wait out the 10 min (or the user approves).
+  const suppressed = ineffectiveSuppress[id];
+  if (!simulated && suppressed && Date.now() < suppressed.until
+      && (!fingerprint || !suppressed.fingerprint || fingerprint === suppressed.fingerprint)) {
+    acc.needsAllow = true;
+    if (!queue.some(q => q.id === id)) queue.push({ at: new Date().toISOString(), id, snoozedUntil: null });
+    if (!ineffectiveLogAt[id] || Date.now() - ineffectiveLogAt[id] > 60000) {
+      ineffectiveLogAt[id] = Date.now();
+      logEvent('allow-ignored', id, `${acc.name}: detection ignored — auto-click paused for this request (click ineffective), ${Math.ceil((suppressed.until - Date.now()) / 60000)} min left; approve it in the chat`);
+    }
+    layoutViews();
+    return;
+  }
+  if (suppressed && Date.now() >= suppressed.until) delete ineffectiveSuppress[id];
+  // v1.0.17: a countdown (or the click itself) is already running for
+  // this pending approval — re-detections (periodic rescan, Review ->
+  // Allow transition) must NOT restart it. Ignore and let the original
+  // deadline complete. A distinct approval after completion starts fresh.
+  if (pendingCountdowns.has(id) || allowClickInProgress.has(id)) {
+    if (!countdownIgnoredLogAt[id] || Date.now() - countdownIgnoredLogAt[id] > 30000) {
+      countdownIgnoredLogAt[id] = Date.now();
+      logEvent('allow-ignored', id, `${acc.name}: detection ignored — countdown already running, not restarting it`);
+    }
+    return;
+  }
+  if (acc.needsAllow && !simulated) return; // already flagged
   if (!simulated) recordEvent('allow_detected', id);
   if (fingerprint) pendingAllowFingerprint[id] = fingerprint;
   captureChatReturnState(id); // remember the chat while the Review card is on it
@@ -2708,6 +2945,9 @@ function maybeScheduleAutoInstall() {
   if (autoInstallPostponedVersion === version) return; // Cancel pressed
   if (updateInstallFailure && updateInstallFailure.version === version) return;
   if (!app.isPackaged && !process.env.MUSE_MULTI_INSTALL_DIR) return;
+  // v1.0.17: never count down to an apply that cannot write the install
+  // folder — banner instead, app stays open.
+  if (!guardInstallWritable(version, stagedUpdate.asset, currentInstallDir())) return;
   autoInstallCountdownEndsAt = Date.now() + AUTO_INSTALL_DELAY_MS;
   const tick = () => {
     if (!stagedUpdate || stagedUpdate.version !== version || !autoInstallUpdates) {
@@ -2897,11 +3137,12 @@ async function downloadUpdateInBackground(res) {
 }
 async function checkUpdates(manual) {
   if (['downloading', 'applying', 'countdown'].includes(updateState.status)) return;
+  lastUpdateCheckStartedAt = Date.now(); // v1.0.17 focus debounce
   // A Cancel postpones automatic install to the NEXT check cycle: this
   // check is that cycle, so the postponement expires here.
   if (autoInstallPostponedVersion) autoInstallPostponedVersion = null;
   recordEvent('update_check');
-  const hadReady = (updateState.status === 'ready' || updateState.status === 'install-failed') && stagedUpdate;
+  const hadReady = (['ready', 'install-failed', 'install-blocked'].includes(updateState.status)) && stagedUpdate;
   if (!hadReady) setUpdateState({ status: 'checking' });
   const res = await updater.checkForUpdate(app.getVersion());
   const at = new Date().toISOString();
@@ -2966,6 +3207,13 @@ async function checkUpdates(manual) {
   // update is still ready, automatic install reschedules now — even when
   // this check itself found nothing newer than the staged version.
   if (updateState.status === 'ready' && stagedUpdate) maybeScheduleAutoInstall();
+  // v1.0.17: a blocked update re-probes on each check cycle — if the
+  // folder became writable, it goes ready and auto-install reschedules.
+  if (updateState.status === 'install-blocked' && stagedUpdate
+      && updater.isInstallDirWritable(currentInstallDir()).ok) {
+    setUpdateState({ message: `Update ready: v${stagedUpdate.version}.`, progress: null, status: 'ready', version: stagedUpdate.version });
+    maybeScheduleAutoInstall();
+  }
 }
 let updateCheckerStarted = false;
 function startUpdateChecker() {
@@ -2976,9 +3224,48 @@ function startUpdateChecker() {
   if (updateCheckerStarted) return;
   updateCheckerStarted = true;
   setTimeout(() => checkUpdates(false), 1000);
-  updateCheckTimer = setInterval(() => checkUpdates(false), 6 * 60 * 60 * 1000);
+  // v1.0.17: every 30 min, not 6h.
+  updateCheckTimer = setInterval(() => checkUpdates(false), UPDATE_CHECK_INTERVAL_MS);
 }
-function applyStagedUpdate(version, stagingRoot, installDir) {
+// v1.0.17: also check when the window regains focus, at most once per
+// UPDATE_FOCUS_DEBOUNCE_MS (5 min) so focus flapping cannot spam checks.
+// Manual/startup checks are unchanged and reset the debounce clock.
+function maybeCheckUpdatesOnFocus() {
+  if (!updateCheckerStarted) return false;
+  if (Date.now() - lastUpdateCheckStartedAt < UPDATE_FOCUS_DEBOUNCE_MS) return false;
+  checkUpdates(false);
+  return true;
+}
+// v1.0.17 install-folder writable guard (user 2026-12-14: per-machine
+// install in C:\\Program Files — Users have ReadAndExecute only, so the
+// non-elevated apply could never write there; the app quit, nothing
+// installed, no restart). Before ANY apply (force countdown or manual
+// Restart click) probe-write the install folder; if not writable, do
+// NOT quit/apply — show a plain banner and log it.
+function currentInstallDir() {
+  return process.env.MUSE_MULTI_INSTALL_DIR || path.dirname(app.getPath('exe'));
+}
+function installBlockedMessage(version) {
+  return `Update v${version} is ready, but the install folder needs admin permission, so the app cannot update itself here. Reinstall Muse Multi choosing "Only for me", or run the new installer — logins and settings are preserved.`;
+}
+function blockUpdateNotWritable(version, asset, installDir, error) {
+  clearAutoInstallTimer();
+  setUpdateState({
+    asset: asset || updateState.asset || null, countdownSec: null,
+    message: installBlockedMessage(version), progress: null,
+    status: 'install-blocked', version,
+  });
+  logEvent('updater', null, `install dir not writable: ${installDir}${error ? ` (${error})` : ''} — update v${version} NOT applied, app stays open; reinstall "Only for me" or run the installer`);
+  notify('Update needs reinstall', installBlockedMessage(version));
+}
+// Returns true when apply may proceed; false after showing the banner.
+function guardInstallWritable(version, asset, installDir) {
+  const probe = updater.isInstallDirWritable(installDir);
+  if (probe.ok) return true;
+  blockUpdateNotWritable(version, asset, installDir, probe.error);
+  return false;
+}
+async function applyStagedUpdate(version, stagingRoot, installDir) {
   setUpdateState({ message: `Installing v${version} — the app will close and reopen by itself…`, progress: null, status: 'applying', version });
   logEvent('update-apply', null, `handing over to updater-apply (install=${installDir}) and quitting`);
   eventStore.pendingUpdateVersion = version; // counted installed/failed next launch
@@ -2987,8 +3274,9 @@ function applyStagedUpdate(version, stagingRoot, installDir) {
   // click) — only now write the one-time resume token, so a cancelled
   // or postponed update never skips a login.
   writeResumeToken(version);
+  let prepared;
   try {
-    updater.spawnApply({
+    prepared = updater.spawnApply({
       exePath: app.getPath('exe'),
       installDir,
       logPath: logFilePath(),
@@ -3004,13 +3292,39 @@ function applyStagedUpdate(version, stagingRoot, installDir) {
     saveEventStore();
     throw e;
   }
+  // v1.0.17 apply heartbeat: the apply script writes a heartbeat file as
+  // its first action. The app quits ONLY after seeing it (max 5s). No
+  // heartbeat = the script never started (blocked/killed) — abort the
+  // update, stay open, show the failed state, instead of closing
+  // silently and never restarting (user 2026-12-14).
+  const heartbeatPath = prepared && prepared.heartbeatPath;
+  const heartbeatWaitMs = Number(process.env.MUSE_MULTI_APPLY_HEARTBEAT_MS) || 5000;
+  const deadline = Date.now() + heartbeatWaitMs;
+  let heartbeatSeen = false;
+  while (Date.now() < deadline) {
+    if (heartbeatPath && fs.existsSync(heartbeatPath)) { heartbeatSeen = true; break; }
+    await new Promise(r => setTimeout(r, 200));
+  }
+  if (!heartbeatSeen && heartbeatPath && fs.existsSync(heartbeatPath)) heartbeatSeen = true;
+  if (!heartbeatSeen) {
+    deleteResumeToken();
+    eventStore.pendingUpdateVersion = null;
+    saveEventStore();
+    const msg = `Update v${version} could not start installing (the update helper did not respond) — nothing was changed and the app stays open. Click to retry.`;
+    setUpdateState({ message: msg, progress: null, status: 'install-failed', version });
+    logEvent('updater', null, `apply heartbeat not seen within ${Math.round(heartbeatWaitMs / 1000)}s — aborting update v${version}, app NOT quitting`);
+    recordEvent('update_fail');
+    return false;
+  }
+  logEvent('updater', null, `apply heartbeat seen — quitting so v${version} can install`);
   saveState();
   setTimeout(() => app.quit(), 600);
+  return true;
 }
 async function installUpdate() {
   // 'install-failed' is the retry click after a rolled-back apply:
   // with staging present it re-applies; without, it re-downloads.
-  const ready = (['ready', 'countdown', 'install-failed'].includes(updateState.status)) && stagedUpdate;
+  const ready = (['ready', 'countdown', 'install-failed', 'install-blocked'].includes(updateState.status)) && stagedUpdate;
   if (ready) clearAutoInstallTimer(); // manual click / auto fire: countdown over
   if (!ready && !((updateState.status === 'available' || updateState.status === 'install-failed') && updateState.asset)) return;
   const version = ready ? stagedUpdate.version : updateState.version;
@@ -3020,10 +3334,13 @@ async function installUpdate() {
     setUpdateState({ message: 'In-app update works in the packaged app (the zip build), not in this dev run.', status: 'error' });
     return;
   }
+  // v1.0.17: manual Restart click gets the same writable guard as the
+  // force countdown — Program Files installs get the banner, no quit.
+  if (!guardInstallWritable(version, asset, installDir)) return;
   if (ready) {
     // His click: apply the already-downloaded staging and relaunch.
     try {
-      applyStagedUpdate(version, stagedUpdate.stagingRoot, installDir);
+      await applyStagedUpdate(version, stagedUpdate.stagingRoot, installDir);
     } catch (e) {
       recordEvent('update_fail');
       const msg = `Update failed: ${(e && e.message) || e} Nothing was changed — click to retry.`;
@@ -3048,7 +3365,7 @@ async function installUpdate() {
     await updater.extractZip(zipPath, stagingDir);
     const root = updater.findStagingRoot(stagingDir);
     updater.validateStaging(root, version); // exe + asar version marker
-    applyStagedUpdate(version, root, installDir);
+    await applyStagedUpdate(version, root, installDir);
   } catch (e) {
     recordEvent('update_fail');
     const msg = `Update failed: ${(e && e.message) || e} Nothing was changed — click Update to try again.`;
