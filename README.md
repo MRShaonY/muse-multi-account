@@ -1,4 +1,4 @@
-# Muse Multi — v1.0.10 (Windows)
+# Muse Multi — v1.0.11 (Windows)
 
 10+ Muse accounts in one Windows window, behind one mandatory login. Split grid 1 / 4 / 6 / 9, priority, Allow brings to front, per-account Always Allow with 3/4/5-second delay, Always Allow All button, Firebase login + cloud profile sync (optional), per-account usage analysis, Chrome + Mobile Live Companions, automatic update download with restart on your click.
 
@@ -39,7 +39,7 @@
 
 ## Install (Windows)
 
-1. Download `Muse-Multi-Setup-1.0.10.zip` (portable — unzip and run `Muse Multi.exe`) from the GitHub Releases page (or use the installer file given to you).
+1. Download `Muse-Multi-Setup-1.0.11.zip` (portable — unzip and run `Muse Multi.exe`) from the GitHub Releases page (or use the installer file given to you).
 2. Run it. If Windows SmartScreen appears (unsigned build): **More info → Run anyway** — normal for a self-built app. A code-signing certificate (~$200–400/year) would remove this warning; it is optional.
 3. First run: create your Muse Multi login (see Login above), then log in once per tile in Muse. After that the Muse logins persist, and each launch asks only for your Muse Multi login.
 
@@ -53,7 +53,7 @@ npm start
 ## Updating — your data is safe
 
 - Your data (Muse logins in the partitions, account list, settings, Always Allow flags, templates) lives in Electron **userData** (`%APPDATA%\Muse Multi`), separate from the app folder. Installing a newer version over the old one does NOT log you out and does NOT erase settings.
-- **In-app update (v1.0.10 behaviour):** the app checks GitHub Releases automatically (on startup before login, every 6 hours, and Settings → "Check for updates"). When a new version is out, it **downloads and stages automatically in the background** — on the login screen or inside, without interrupting tiles — then shows **"⬆ Update ready: vX.Y.Z — Restart to update"** at the **top-right** and on the login screen. **Restart/install happens only when you click that button; the app never restarts by itself.** If the background download fails, the button falls back to "Update available" (click downloads + installs) and retries on the next check. Settings → App has **"Download updates automatically"** (default ON); OFF restores click-to-download. A staged update survives closing the app; partial downloads are cleaned and re-downloaded. Your logins/settings and your `firebase-config.json` are preserved; if anything fails mid-install it rolls back to the previous version.
+- **In-app update (v1.0.11 behaviour):** the app checks GitHub Releases automatically (on startup before login, every 6 hours, and Settings → "Check for updates"). When a new version is out, it **downloads and stages automatically in the background** — on the login screen or inside, without interrupting tiles — then shows **"⬆ Update ready: vX.Y.Z — Restart to update"** at the **top-right** and on the login screen. **Restart/install happens only when you click that button; the app never restarts by itself.** If the background download fails, the button falls back to "Update available" (click downloads + installs) and retries on the next check. Settings → App has **"Download updates automatically"** (default ON); OFF restores click-to-download. A staged update survives closing the app; partial downloads are cleaned and re-downloaded. Your logins/settings and your `firebase-config.json` are preserved; if anything fails mid-install it rolls back to the previous version. The check reads the `github.com/…/releases/latest` redirect (not `api.github.com`, whose 60-requests/hour-per-IP limit blocked checks on shared IPs with HTTP 403); if a check ever fails, Settings says so in plain words and it retries automatically.
 - **Manual update:** unzip the new portable zip over the old folder (app closed first). Same result.
 - The ONLY ways to lose data: a full uninstall with "delete user data" ticked, or deleting `%APPDATA%\Muse Multi` by hand. Never change `persist:muse-<id>` partition names in an update — that would log that account out.
 
@@ -120,6 +120,11 @@ Settings → **Usage report** counts how the app is working, like standard apps 
 - Unsigned installer shows SmartScreen on first run (see Install).
 - In-app update needs a published GitHub Release the app can see signed-out (public repo — see Publishing above). Without it, the app works fully and reports the check honestly in Settings.
 - Firebase sync and remote companions need the setup steps above; without them the app is local-only, which is the default.
+
+## What's new in v1.0.11
+
+- **Update check fixed — no more "GitHub answered HTTP 403".** The check used `api.github.com`, which allows only 60 unauthenticated requests per hour per IP; on a shared NAT IP that quota is used up by other people, so every check failed and no Update button ever appeared. The app now reads the latest version from the `github.com/…/releases/latest` redirect (no rate limit) and downloads the fixed-name `Muse-Multi-Setup-<version>.zip` asset. The API is only a fallback if that route itself fails. Downloaded updates are verified by size, successful extract, and the version marker inside the app package before anything is applied. If both routes fail, Settings shows a plain "Update check failed — it will retry automatically" (details in `muse-multi.log`), never a raw HTTP code.
+- Everything else unchanged: automatic background download, "Update ready — Restart to update" on the first screen and inside, restart only on your click, event counting + per-account analysis, login gate, instant loading, auto-allow.
 
 ## What's new in v1.0.10
 

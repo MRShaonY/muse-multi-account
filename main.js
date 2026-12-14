@@ -1,4 +1,4 @@
-// Muse Multi v1.0.10 — Windows Electron app.
+// Muse Multi v1.0.11 — Windows Electron app.
 // One isolated WebContentsView per Muse account, each with its own session
 // partition persist:muse-<id>. Logins live in the partition (Electron
 // userData), NOT in the app folder, so updating the app never logs anyone out.
@@ -89,7 +89,7 @@ let templates = [
 let language = 'en'; // en | bn | mixed
 let theme = 'dark'; // dark | light
 let autoDownloadUpdates = true; // v1.0.10: download in background, restart only on user click
-let eventStore = eventCounts.sanitizeStore(null, '1.0.10');
+let eventStore = eventCounts.sanitizeStore(null, '1.0.11');
 let eventSaveTimer = null;
 let eventUploadTimer = null;
 let eventUploadInFlight = null;
@@ -1998,13 +1998,20 @@ function startScheduler() {
 // background download fails, it falls back to the old behaviour
 // ("Update available", click downloads + installs) and retries on the
 // next check cycle. Settings can turn automatic download off.
+// v1.0.11: the check no longer depends on api.github.com (unauthenticated
+// 60/hour-per-IP rate limit — on the user's shared NAT IP every check
+// failed with HTTP 403 and no Update button appeared). updater.js reads
+// the github.com/releases/latest redirect for the latest tag instead;
+// the API is only a fallback. Failure status text is plain words; the
+// route + HTTP codes go to the log.
 // The portable build cannot use electron-updater, so updater.js checks
 // GitHub Releases, downloads the Muse-Multi-Setup-<version>.zip asset
-// with progress, verifies its size, extracts it, and hands over to
-// updater-apply.js (detached) which waits for this app to exit, backs
-// up, copies over the install folder, rolls back on failure, and
-// relaunches. userData and an existing firebase-config.json/accounts.json
-// beside the exe are preserved.
+// with progress, verifies its size, extracts it, validates the staging
+// (exe + asar version marker), and hands over to updater-apply.js
+// (detached) which waits for this app to exit, backs up, copies over
+// the install folder, rolls back on failure, and relaunches. userData
+// and an existing firebase-config.json/accounts.json beside the exe are
+// preserved.
 let lastAvailableVersion = null;
 function setUpdateState(patch) {
   updateState = { ...updateState, ...patch, autoDownload: autoDownloadUpdates };
@@ -2079,7 +2086,7 @@ async function downloadUpdateInBackground(res) {
       asset, message: `Downloading update v${version} in the background…`,
       progress: 0, status: 'downloading', version,
     });
-    logEvent('update-download-auto', null, `downloading ${asset.name} (${asset.size} bytes) in background`);
+    logEvent('update-download-auto', null, `downloading ${asset.name} (${asset.size ? `${asset.size} bytes` : 'size from server'}) in background`);
     let lastPct = -1;
     await updater.downloadAsset(asset, partialPath, (received, total) => {
       const pct = total ? Math.floor((received / total) * 100) : null;
@@ -2089,6 +2096,7 @@ async function downloadUpdateInBackground(res) {
     setUpdateState({ message: `Preparing update v${version}…`, progress: 100, status: 'downloading', version, asset });
     await updater.extractZip(zipPath, stagingDir);
     const root = updater.findStagingRoot(stagingDir);
+    updater.validateStaging(root, version); // exe + asar version marker
     try { fs.rmSync(zipPath, { force: true }); } catch {}
     stagedUpdate = { asset, stagingRoot: root, version };
     fs.mkdirSync(base, { recursive: true });
@@ -2130,7 +2138,7 @@ async function checkUpdates(manual) {
       lastAvailableVersion = res.version;
       recordEvent('update_available');
     }
-    logEvent('update-available', null, `v${res.version} available (${res.asset.name}, ${res.asset.size} bytes)`);
+    logEvent('update-available', null, `v${res.version} available (${res.asset.name}, ${res.asset.size ? `${res.asset.size} bytes` : 'size from server'}) [${res.detail || res.route || 'check'}]`);
     if (stagedUpdate && stagedUpdate.version === res.version) {
       setUpdateState({
         asset: res.asset, lastCheckedAt: at,
@@ -2153,16 +2161,17 @@ async function checkUpdates(manual) {
   } else if (res.status === 'up-to-date') {
     if (hadReady) { setUpdateState({ lastCheckedAt: at }); return; }
     setUpdateState({ lastCheckedAt: at, message: `You are up to date (v${app.getVersion()}).`, progress: null, status: 'up-to-date', version: null });
-    logEvent('update-check', null, `up to date (latest release v${res.version})`);
+    logEvent('update-check', null, `up to date (latest release v${res.version}) [${res.detail || res.route || 'check'}]`);
   } else if (res.status === 'no-release') {
     if (hadReady) { setUpdateState({ lastCheckedAt: at }); return; }
     setUpdateState({ lastCheckedAt: at, message: 'No update release found yet. (If a release was published, the GitHub repo must be public for the app to see it without sign-in — see HANDOVER.)', progress: null, status: 'no-release', version: null });
-    logEvent('update-check', null, 'no release found (none published yet, or repo is private so the API returns 404)');
+    logEvent('update-check', null, `no release found [${res.detail || res.route || 'check'}]`);
   } else {
     recordEvent('update_check_fail');
     if (hadReady) { setUpdateState({ lastCheckedAt: at }); return; }
-    setUpdateState({ lastCheckedAt: at, message: `Update check failed: ${res.message || 'unknown error'}`, progress: null, status: 'error', version: null });
-    logEvent('update-check-failed', null, res.message || 'unknown error');
+    // Plain words in the UI; route + HTTP codes go to the log only.
+    setUpdateState({ lastCheckedAt: at, message: 'Update check failed — it will retry automatically. Press Check for updates to try again now.', progress: null, status: 'error', version: null });
+    logEvent('update-check-failed', null, res.detail || res.message || 'unknown error');
   }
   if (manual) logEvent('update-check', null, 'manual check');
 }
@@ -2226,7 +2235,7 @@ async function installUpdate() {
   const stagingDir = path.join(tmp, 'staging');
   try {
     setUpdateState({ message: `Downloading v${version}…`, progress: 0, status: 'downloading' });
-    logEvent('update-download', null, `downloading ${asset.name} (${asset.size} bytes)`);
+    logEvent('update-download', null, `downloading ${asset.name} (${asset.size ? `${asset.size} bytes` : 'size from server'})`);
     let lastPct = -1;
     await updater.downloadAsset(asset, zipPath, (received, total) => {
       const pct = total ? Math.floor((received / total) * 100) : null;
@@ -2236,6 +2245,7 @@ async function installUpdate() {
     setUpdateState({ message: `Extracting v${version}…`, progress: 100, status: 'downloading' });
     await updater.extractZip(zipPath, stagingDir);
     const root = updater.findStagingRoot(stagingDir);
+    updater.validateStaging(root, version); // exe + asar version marker
     applyStagedUpdate(version, root, installDir);
   } catch (e) {
     recordEvent('update_fail');

@@ -1,6 +1,6 @@
-# Muse Multi — Handover for any Muse agent (v1.0.10, Windows)
+# Muse Multi — Handover for any Muse agent (v1.0.11, Windows)
 
-Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.10. 10+ Muse accounts in one window behind one mandatory login, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
+Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.11. 10+ Muse accounts in one window behind one mandatory login, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
 
 ## Single source of truth
 - GitHub private repo (user chose GitHub, 2026-12-09). Proposed name: **`muse-multi-account`**. Repo does NOT exist yet — see README "GitHub setup" for the exact steps. This folder is the repo root.
@@ -314,3 +314,21 @@ User requirements (2026-12-14 13:14–13:16): count events like standard apps re
 - Honest caveats: live Firebase/Firestore rules and real muse.ai/Windows apply remain unproven on VM (mocks used); user confirms on his PC. Sign step fails on VM after pack as before; portable zip is the deliverable.
 - Deliverables: Muse-Multi-Setup-1.0.10-firebase.zip (real config beside exe, verified inside, never in GitHub), Muse-Multi-Setup-1.0.10.zip (PLAIN release asset, placeholder config — parent publishes release v1.0.10 via custom.github-releases), source zip.
 - Note: accounts.json defaults restored to Muse 1–10 with palette colors/groups (a prior VM test had left "Cloud One"/single-color defaults in the source copy).
+
+## Version 1.0.11 (2026-12-14) — update check must not depend on api.github.com (one fix)
+
+User screenshot (2026-12-14 14:12, v1.0.9 on his laptop): Settings showed "Update check failed: GitHub answered HTTP 403" and no Update button appeared. Cause: unauthenticated api.github.com allows 60 requests/hour PER IP; his shared NAT IP quota was exhausted by others. From the VM the API works — it is his IP being limited, not the release (v1.0.10 was published and verified live).
+
+### Fix (updater.js + main.js status/log only; core unchanged)
+- Primary check: GET `https://github.com/MRShaonY/muse-multi-account/releases/latest` WITHOUT following the redirect; parse the Location header `…/releases/tag/vX.Y.Z` for the latest version. No api.github.com, no rate limit. (Verified live from VM: 302 → Location `…/releases/tag/v1.0.10`; checkForUpdate('1.0.9') → available 1.0.10 via redirect.)
+- Asset URL constructed from the fixed naming convention: `…/releases/download/vX.Y.Z/Muse-Multi-Setup-X.Y.Z.zip`. Size unknown until download: verified against Content-Length, then `validateStaging()` requires `Muse Multi.exe` + `resources/app.asar` carrying the `"version": "X.Y.Z"` marker before staging/apply; rollback unchanged.
+- Fallback: redirect route fails → old API route; both fail → plain UI status "Update check failed — it will retry automatically. Press Check for updates to try again now." Route + HTTP codes go to `muse-multi.log` only (`[update-check-failed] redirect route: …; api route: … HTTP 403 (rate limit)`). No popup; retry on the normal 6h cycle / manual check.
+- Test hooks: `MUSE_MULTI_UPDATE_LATEST` (mock latest URL; download base derived by swapping `/latest` → `/download`), `MUSE_MULTI_UPDATE_API`, `MUSE_MULTI_UPDATE_DOWNLOAD_BASE`.
+- Bug found by testing: in the Electron main process, fs is asar-aware, so `existsSync`/`readFileSync` on the staged `app.asar` do not see the plain file (fake asar reported "missing"). `validateStaging()` toggles `process.noAsar` around the check and restores it (same trick as updater-apply.js).
+- Unchanged: auto-download in background, "Update ready — Restart to update" on first screen + inside, never auto-restart, event counting + per-account analysis, login gate, instant loading, auto-allow, partitions.
+
+### Testing (VM mocks + Xvfb/CDP Electron; real muse.ai/Windows apply unproven — user confirms on PC)
+- Updater unit/integration 14/14: mock redirect → v9.9.9 detected, asset URL constructed, API never called (403 irrelevant); download size-verified vs Content-Length, extract + staging validation pass; wrong version marker and missing exe rejected; already-latest → up-to-date; redirect 500 + API OK → fallback detects, detail logs both routes; both fail → error with both HTTP codes in detail, no asset; truncated download throws.
+- Electron 15/15: mock redirect + API 403 → auth screen "Update ready: v9.9.9 — Restart to update" pre-login (auto-downloaded, API call count 0), login created + entered, top-right Ready button inside, tiles rendered, auto-allow clicked fake Allow (allow-path logged, redirect route logged), click Restart applied staged v9.9.9 + relaunched (mock), firebase-config.json + accounts.json beside exe preserved. Both routes failing (500 + 403) → plain retry status, no raw HTTP codes in UI, no Update button, login + app fully usable, log carries route + codes.
+- node --check all JS; fresh asar verified (1.0.11, placeholder config). Sign step fails on VM after pack as before; portable zip is the deliverable.
+- Deliverables: Muse-Multi-Setup-1.0.11-firebase.zip (real config beside exe, verified inside, never in GitHub — user extracts this over his 1.0.9-firebase folder once), Muse-Multi-Setup-1.0.11.zip (PLAIN release asset, placeholder config — parent publishes release v1.0.11 via custom.github-releases), source zip.

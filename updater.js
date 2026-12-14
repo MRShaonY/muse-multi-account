@@ -1,4 +1,4 @@
-// Muse Multi — in-app updater (v1.0.6).
+// Muse Multi — in-app updater (v1.0.6; check route fixed in v1.0.11).
 //
 // User requirement (2026-12-13): no more manual zip downloads. When an
 // update exists, an "Update available" button appears at the top-right of
@@ -8,9 +8,14 @@
 // installer cannot be built on the Linux VM — see HANDOVER). electron-
 // updater cannot self-update a portable folder. So this module implements
 // the portable equivalent against GitHub Releases:
-//   1. check  GET /repos/<owner>/<repo>/releases/latest, compare semver
-//   2. download the Muse-Multi-Setup-<version>.zip asset (progress shown,
-//      byte size verified against the release metadata)
+//   1. check  GET github.com/<owner>/<repo>/releases/latest WITHOUT
+//      following the redirect; the Location header names the latest tag
+//      (…/releases/tag/vX.Y.Z). No api.github.com involved (see below).
+//      The asset URL is constructed from the fixed naming convention
+//      Muse-Multi-Setup-<version>.zip.
+//   2. download the asset (progress shown; byte count verified against
+//      Content-Length, then the extracted staging is validated: exe +
+//      resources/app.asar carrying the expected version marker)
 //   3. extract to a temp staging folder
 //   4. hand over to updater-apply.js (detached; the exe runs it as plain
 //      Node via ELECTRON_RUN_AS_NODE and locked files are renamed aside):
@@ -20,12 +25,14 @@
 // existing firebase-config.json / accounts.json beside the exe is
 // preserved (the release zip ships placeholders/defaults for those).
 //
-// HONEST LIMIT: the repo is private, and GitHub's API answers 404 to
-// unauthenticated requests for private repos. Until the repo is made
-// public (it contains no secrets — firebase-config.json is excluded) or
-// the release asset is hosted at a public URL, the checker will report
-// "no release found / repo not reachable without sign-in" in Settings and
-// stay quiet in the main UI. That is reported, never faked as "up to date".
+// Why not the GitHub API (v1.0.11 fix): unauthenticated api.github.com
+// allows only 60 requests/hour PER IP. On the user's laptop (shared NAT
+// IP) that quota was already exhausted by other people, so every check
+// failed with "GitHub answered HTTP 403" and no Update button ever
+// appeared (user screenshot 2026-12-14). The github.com redirect route
+// has no such quota. The API remains only as a fallback if the redirect
+// route itself fails (network), and both failures are reported plainly
+// in Settings (never faked as "up to date") with details in the log.
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -35,9 +42,15 @@ const { spawn, execFile } = require('child_process');
 
 const UPDATE_OWNER = 'MRShaonY';
 const UPDATE_REPO = 'muse-multi-account';
-// Test hook (VM mock release server); unset in normal use.
+// Test hooks (VM mock release server); unset in normal use.
+const UPDATE_LATEST_URL = process.env.MUSE_MULTI_UPDATE_LATEST
+  || `https://github.com/${UPDATE_OWNER}/${UPDATE_REPO}/releases/latest`;
 const UPDATE_API_URL = process.env.MUSE_MULTI_UPDATE_API
   || `https://api.github.com/repos/${UPDATE_OWNER}/${UPDATE_REPO}/releases/latest`;
+// Asset download base: …/releases/download (derived from the latest URL
+// so a mock server only needs the one override; explicit override wins).
+const UPDATE_DOWNLOAD_BASE = process.env.MUSE_MULTI_UPDATE_DOWNLOAD_BASE
+  || UPDATE_LATEST_URL.replace(/\/latest\/?$/, '/download');
 
 function parseSemver(v) {
   const m = String(v || '').trim().replace(/^v/i, '').match(/^(\d+)\.(\d+)\.(\d+)/);
@@ -71,7 +84,7 @@ function httpGet(url, headers, redirectsLeft) {
     const req = lib.get(u, { headers: { 'User-Agent': 'Muse-Multi-Updater', ...(headers || {}) } }, (res) => {
       if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirectsLeft > 0) {
         res.resume();
-        resolve(httpGet(res.headers.location, headers, redirectsLeft - 1));
+        resolve(httpGet(new URL(res.headers.location, u).href, headers, redirectsLeft - 1));
         return;
       }
       resolve(res);
@@ -81,46 +94,94 @@ function httpGet(url, headers, redirectsLeft) {
   });
 }
 
-// Returns one of:
-//   { status: 'available', version, asset: { name, url, size } }
-//   { status: 'up-to-date', version }         — latest release <= ours
-//   { status: 'no-release' }                  — 404: no release published
-//                                               yet, or the repo is
-//                                               private (API hides it)
-//   { status: 'error', message }              — offline / other failure
-async function checkForUpdate(currentVersion) {
+// Primary check (v1.0.11): github.com/…/releases/latest answers with a
+// redirect to …/releases/tag/vX.Y.Z. Read the Location header WITHOUT
+// following it — no api.github.com, so no 60/hour-per-IP rate limit.
+// The asset URL follows the fixed naming convention; size is unknown
+// until download (Content-Length + staging validation cover integrity).
+async function checkViaRedirect(currentVersion) {
+  let res;
+  try {
+    res = await httpGet(UPDATE_LATEST_URL, {}, 0);
+  } catch (e) {
+    return { detail: `redirect route: could not reach github.com (${(e && e.message) || e})`, route: 'redirect', status: 'error' };
+  }
+  res.resume();
+  const location = res.headers.location || '';
+  const m = String(location).match(/\/releases\/tag\/v?(\d+\.\d+\.\d+)/);
+  if (![301, 302, 303, 307, 308].includes(res.statusCode) || !m) {
+    return {
+      detail: `redirect route: github.com answered HTTP ${res.statusCode}${location ? ` (Location: ${location})` : ' with no redirect'}`,
+      route: 'redirect', status: 'error',
+    };
+  }
+  const version = m[1];
+  if (!isNewer(version, currentVersion)) {
+    return { detail: `redirect route: latest release is v${version}`, route: 'redirect', status: 'up-to-date', version };
+  }
+  const name = `Muse-Multi-Setup-${version}.zip`;
+  return {
+    asset: { name, size: 0, url: `${UPDATE_DOWNLOAD_BASE}/v${version}/${name}` },
+    detail: `redirect route: latest release is v${version}`,
+    route: 'redirect', status: 'available', version,
+  };
+}
+
+// Fallback check: the old api.github.com route (rate-limited per IP, so
+// only used when the redirect route itself fails).
+async function checkViaApi(currentVersion) {
   let res;
   try {
     res = await httpGet(UPDATE_API_URL, { Accept: 'application/vnd.github+json' }, 5);
   } catch (e) {
-    return { message: `Could not reach GitHub (${(e && e.message) || e}).`, status: 'error' };
+    return { detail: `api route: could not reach api.github.com (${(e && e.message) || e})`, route: 'api', status: 'error' };
   }
   const chunks = [];
   for await (const c of res) chunks.push(c);
   const body = Buffer.concat(chunks).toString('utf8');
-  if (res.statusCode === 404) return { status: 'no-release' };
+  if (res.statusCode === 404) return { detail: 'api route: HTTP 404 (no release, or repo private)', route: 'api', status: 'no-release' };
   if (res.statusCode !== 200) {
-    return { message: `GitHub answered HTTP ${res.statusCode}.`, status: 'error' };
+    return { detail: `api route: GitHub answered HTTP ${res.statusCode}${res.statusCode === 403 ? ' (rate limit)' : ''}`, route: 'api', status: 'error' };
   }
   let release;
-  try { release = JSON.parse(body); } catch { return { message: 'GitHub sent an unreadable reply.', status: 'error' }; }
+  try { release = JSON.parse(body); } catch { return { detail: 'api route: unreadable reply', route: 'api', status: 'error' }; }
   const version = String(release.tag_name || '').replace(/^v/i, '');
-  if (!parseSemver(version)) return { message: 'Latest release has no version tag.', status: 'error' };
-  if (!isNewer(version, currentVersion)) return { status: 'up-to-date', version };
+  if (!parseSemver(version)) return { detail: 'api route: latest release has no version tag', route: 'api', status: 'error' };
+  if (!isNewer(version, currentVersion)) return { detail: `api route: latest release is v${version}`, route: 'api', status: 'up-to-date', version };
   const asset = pickAsset(release);
   if (!asset || !asset.browser_download_url) {
-    return { message: `Release v${version} has no Muse-Multi-Setup-${version}.zip file attached.`, status: 'error', version };
+    return { detail: `api route: release v${version} has no Muse-Multi-Setup-${version}.zip attached`, route: 'api', status: 'error', version };
   }
   return {
     asset: { name: asset.name, size: asset.size || 0, url: asset.browser_download_url },
-    status: 'available',
-    version,
+    detail: `api route: latest release is v${version}`,
+    route: 'api', status: 'available', version,
   };
 }
 
-// Download with progress. Verifies the byte count against the release
-// metadata when a size is known; a short download is an error, never
-// applied.
+// Returns one of:
+//   { status: 'available', version, asset: { name, url, size }, route, detail }
+//   { status: 'up-to-date', version, route, detail }
+//   { status: 'no-release', route, detail }   — nothing published yet
+//   { status: 'error', route, detail }        — both routes failed;
+//                                               detail is for the log,
+//                                               UI shows a plain message
+async function checkForUpdate(currentVersion) {
+  const first = await checkViaRedirect(currentVersion);
+  if (first.status === 'available' || first.status === 'up-to-date') return first;
+  const second = await checkViaApi(currentVersion);
+  if (second.status !== 'error') {
+    return { ...second, detail: `${first.detail}; ${second.detail}` };
+  }
+  return {
+    detail: `${first.detail}; ${second.detail}`,
+    route: 'redirect+api', status: 'error',
+  };
+}
+
+// Download with progress. Verifies the byte count against the known
+// size (release metadata via the API route, or Content-Length on the
+// redirect route); a short download is an error, never applied.
 async function downloadAsset(asset, destPath, onProgress) {
   const res = await httpGet(asset.url, { Accept: 'application/octet-stream' }, 5);
   if (res.statusCode !== 200) {
@@ -223,8 +284,44 @@ function spawnApply({ exePath, installDir, logPath, pid, relaunchCmd, stagingDir
   return tmp;
 }
 
+// Validate an extracted staging folder before it is staged/applied
+// (v1.0.11: on the redirect route there is no API size metadata, so
+// integrity = complete download + successful extract + this check).
+// The staging root must contain the app exe and resources/app.asar, and
+// the asar must carry the expected version marker ("version": "X.Y.Z"
+// from the packaged package.json). Throws on any mismatch — the caller
+// falls back / rolls back, nothing is applied.
+function validateStaging(root, version) {
+  // In the Electron main process, fs is asar-aware: paths ending in
+  // .asar are treated as archives, so existsSync/readFileSync on the
+  // staged app.asar would not see the plain file. Disable asar handling
+  // for this check (same trick updater-apply.js uses), then restore.
+  const prevNoAsar = process.noAsar;
+  process.noAsar = true;
+  try {
+    const exe = path.join(root, 'Muse Multi.exe');
+    if (!fs.existsSync(exe)) {
+      throw new Error('Downloaded update does not contain Muse Multi.exe — nothing was changed.');
+    }
+    const asar = path.join(root, 'resources', 'app.asar');
+    if (!fs.existsSync(asar)) {
+      throw new Error('Downloaded update is missing resources/app.asar — nothing was changed.');
+    }
+    if (version) {
+      const buf = fs.readFileSync(asar);
+      const markers = [`"version": "${version}"`, `"version":"${version}"`];
+      if (!markers.some(mk => buf.includes(mk))) {
+        throw new Error(`Downloaded update is not version ${version} (version marker not found) — nothing was changed.`);
+      }
+    }
+    return true;
+  } finally {
+    process.noAsar = prevNoAsar;
+  }
+}
+
 module.exports = {
-  UPDATE_API_URL, UPDATE_OWNER, UPDATE_REPO,
-  checkForUpdate, downloadAsset, extractZip, findStagingRoot,
-  isNewer, parseSemver, pickAsset, spawnApply,
+  UPDATE_API_URL, UPDATE_DOWNLOAD_BASE, UPDATE_LATEST_URL, UPDATE_OWNER, UPDATE_REPO,
+  checkForUpdate, checkViaApi, checkViaRedirect, downloadAsset, extractZip,
+  findStagingRoot, isNewer, parseSemver, pickAsset, spawnApply, validateStaging,
 };

@@ -1,4 +1,4 @@
-// Muse Multi v1.0.10 renderer — login gate, simple main screen, Settings panel.
+// Muse Multi v1.0.11 renderer — login gate, simple main screen, Settings panel.
 // English-first, EN / বাংলা / Mixed switcher. All state comes from
 // main.js via the 'state' event; this file only renders.
 'use strict';
