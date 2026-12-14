@@ -1,6 +1,6 @@
-# Muse Multi — v1.0.9 (Windows)
+# Muse Multi — v1.0.10 (Windows)
 
-10+ Muse accounts in one Windows window, behind one mandatory login. Split grid 1 / 4 / 6 / 9, priority, Allow brings to front, per-account Always Allow with 3/4/5-second delay, Always Allow All button, Firebase login + cloud profile sync (optional), Chrome + Mobile Live Companions, auto-update.
+10+ Muse accounts in one Windows window, behind one mandatory login. Split grid 1 / 4 / 6 / 9, priority, Allow brings to front, per-account Always Allow with 3/4/5-second delay, Always Allow All button, Firebase login + cloud profile sync (optional), per-account usage analysis, Chrome + Mobile Live Companions, automatic update download with restart on your click.
 
 ## Login (mandatory — one ID, one password)
 
@@ -39,7 +39,7 @@
 
 ## Install (Windows)
 
-1. Download `Muse-Multi-Setup-1.0.9.zip` (portable — unzip and run `Muse Multi.exe`) from the GitHub Releases page (or use the installer file given to you).
+1. Download `Muse-Multi-Setup-1.0.10.zip` (portable — unzip and run `Muse Multi.exe`) from the GitHub Releases page (or use the installer file given to you).
 2. Run it. If Windows SmartScreen appears (unsigned build): **More info → Run anyway** — normal for a self-built app. A code-signing certificate (~$200–400/year) would remove this warning; it is optional.
 3. First run: create your Muse Multi login (see Login above), then log in once per tile in Muse. After that the Muse logins persist, and each launch asks only for your Muse Multi login.
 
@@ -53,7 +53,7 @@ npm start
 ## Updating — your data is safe
 
 - Your data (Muse logins in the partitions, account list, settings, Always Allow flags, templates) lives in Electron **userData** (`%APPDATA%\Muse Multi`), separate from the app folder. Installing a newer version over the old one does NOT log you out and does NOT erase settings.
-- **In-app update (v1.0.6+):** the app checks GitHub Releases automatically (on startup, every 6 hours, and Settings → "Check for updates"). When a new version is out, an **"⬆ Update available"** button appears at the **top-right** — and since v1.0.9 also **on the login screen itself** (the check runs at startup, before login, with a "Check for updates" link there too), so you can update before ever logging in. Nothing downloads or installs until **you click it** — then it downloads inside the app (progress shown), installs, and reopens by itself. No manual zip download. Your logins/settings and your `firebase-config.json` are preserved; if anything fails mid-install it rolls back to the previous version.
+- **In-app update (v1.0.10 behaviour):** the app checks GitHub Releases automatically (on startup before login, every 6 hours, and Settings → "Check for updates"). When a new version is out, it **downloads and stages automatically in the background** — on the login screen or inside, without interrupting tiles — then shows **"⬆ Update ready: vX.Y.Z — Restart to update"** at the **top-right** and on the login screen. **Restart/install happens only when you click that button; the app never restarts by itself.** If the background download fails, the button falls back to "Update available" (click downloads + installs) and retries on the next check. Settings → App has **"Download updates automatically"** (default ON); OFF restores click-to-download. A staged update survives closing the app; partial downloads are cleaned and re-downloaded. Your logins/settings and your `firebase-config.json` are preserved; if anything fails mid-install it rolls back to the previous version.
 - **Manual update:** unzip the new portable zip over the old folder (app closed first). Same result.
 - The ONLY ways to lose data: a full uninstall with "delete user data" ticked, or deleting `%APPDATA%\Muse Multi` by hand. Never change `persist:muse-<id>` partition names in an update — that would log that account out.
 
@@ -78,7 +78,7 @@ To publish a release (github.com, signed in as the owner, or via his Hermes agen
   rules_version = '2';
   service cloud.firestore {
     match /databases/{database}/documents {
-      match /users/{uid} {
+      match /users/{uid}/{document=**} {
         allow read, write: if request.auth != null && request.auth.uid == uid;
       }
     }
@@ -86,6 +86,17 @@ To publish a release (github.com, signed in as the owner, or via his Hermes agen
   ```
 - Then put the Web app's `firebaseConfig` values into `firebase-config.json` — beside `Muse Multi.exe`, in the app folder, or in `%APPDATA%\Muse Multi` — and restart the app. Dropping the file in activates Firebase login + sync with no rebuild. The shipped `firebase-config.json` is an empty placeholder (sync off). The web config is a public project identifier, not a secret — but never put a password or private key in it, and never commit a filled-in copy (it is in `.gitignore`).
 - What NEVER syncs: Muse passwords, cookies, login sessions, and your Muse Multi password. Each Muse account needs a one-time login per new PC.
+
+## Usage report — event counting + per-account analysis (v1.0.10)
+
+Settings → **Usage report** counts how the app is working, like standard apps record feedback, so problems can be improved from data instead of guesses:
+
+- Counted per day: app opens, login success/failure, tile loads (count + average/slowest time) and failures by kind (timeout / certificate / crash / hang / other), Allow requests detected, auto-allows by path (Always allow toggle / Always allow button / plain Allow), manual Approves, return-to-chat success/failure, update checks / automatic downloads / installs / failures, crashes/hangs, and layouts used.
+- **Per-account breakdown:** for each account label (for example "Muse 1") — Allow detected, auto-allowed, Always allow vs plain Allow, manual approvals, return-to-chat OK/failed, average/slowest tile load, and load failures. The report shows today + last 7 days, with derived rates (auto-allow success %, return-to-chat success %).
+- **Copy report** copies a clean markdown analysis to paste to AiSolution.
+- What is recorded: counts, timing totals, and your own account labels only. **Never** chat text, Muse account emails, passwords, cookies, URLs, or button labels. An email-shaped account label is replaced with "Muse <id>" in the report/upload.
+- Local file: `muse-multi-events.json` in userData (last 30 days), survives restart/update. Counting is fire-and-forget and can be turned off in Settings → Usage report (default ON).
+- **Firebase upload (free):** when logged in with Firebase, one aggregated document per day uploads to `users/{uid}/eventSummaries/{yyyy-mm-dd}` in your own project — after login, every 6 hours, and best-effort on quit. Whole-day summaries are idempotent, so offline retries never double-count. That is at most a handful of Firestore writes per day (Spark free tier allows 20,000 writes/day and cannot bill you). Without Firebase login, summaries stay local and upload later once you sign in. Upload failure never blocks or pops up; it retries at the next trigger.
 
 ## Chrome + Mobile Live Companions (local network, no Firebase needed)
 
@@ -98,7 +109,7 @@ To publish a release (github.com, signed in as the owner, or via his Hermes agen
 - Top bar: 1 / 4 / 6 / 9 grid buttons, Always Allow All, Update available, language EN / বাংলা / Mixed, Dark / Light, Panels.
 - Left list: click an account to open it, drag to reorder priority, double-click to rename, ★ to star. Per-account Always Allow switch + 3/4/5s delay selector on every row (when you have more than 10 accounts it shrinks to a colour-only switch: green = ON, grey = OFF).
 - Click a tile for fullscreen, Esc for grid. Ctrl+1…9 to switch accounts.
-- Settings (gear icon): priority/Sets/resets, behaviour toggles, Simulate Allow, comment templates, bulk comment, comment scheduler, Auto-Allow log, activity dashboard, daily summary, history, Diagnostics, companion info, logged-in-as, Check for updates, pop-out to second monitor.
+- Settings (gear icon): priority/Sets/resets, behaviour toggles, Simulate Allow, comment templates, bulk comment, comment scheduler, Auto-Allow log, activity dashboard, daily summary, history, Usage report (per-account analysis + Copy report), Diagnostics, companion info, logged-in-as, automatic update download toggle, Check for updates, pop-out to second monitor.
 - Sets A/B/C: save the current account order as a set, click a set letter to load it. Priority / Layout / Full Reset buttons in the sidebar.
 
 ## Limits (honest)
@@ -109,6 +120,12 @@ To publish a release (github.com, signed in as the owner, or via his Hermes agen
 - Unsigned installer shows SmartScreen on first run (see Install).
 - In-app update needs a published GitHub Release the app can see signed-out (public repo — see Publishing above). Without it, the app works fully and reports the check honestly in Settings.
 - Firebase sync and remote companions need the setup steps above; without them the app is local-only, which is the default.
+
+## What's new in v1.0.10
+
+- **Usage report with per-account analysis.** The app counts events (app opens, logins, tile load times/failures, Allow detected, auto-allow by Always-allow/plain path, manual approvals, return-to-chat success/failure, updates, crashes/hangs) per day and **per account label**, shows today + last 7 days with success rates in Settings, and **Copy report** produces a markdown analysis to paste to AiSolution. Counts + labels only — no chat text, emails, passwords, cookies, or URLs. Recording can be turned off in Settings.
+- **Daily summary to your Firebase, free.** With Firebase login, one aggregated document per day (`users/{uid}/eventSummaries/{date}`) uploads after login, every 6 hours, and on quit — a handful of writes a day, far inside the free Spark quota (20,000 writes/day, no billing possible). Offline summaries stay local and retry; nothing blocks or pops up.
+- **Download automatic, restart on your click.** A newer release now downloads and stages in the background (login screen or inside, tiles untouched), then "⬆ Update ready — Restart to update" waits on both screens. The app never restarts by itself. Download failure falls back to click-to-download; Settings can turn automatic download off.
 
 ## What's new in v1.0.9
 
@@ -158,7 +175,8 @@ To publish a release (github.com, signed in as the owner, or via his Hermes agen
 - `preload-ui.js` — safe IPC bridge for the UI window
 - `renderer/` — sidebar, topbar, tiles, panels, i18n (EN default, বাংলা, Mixed), dark/light
 - `companion.js` — local HTTP companion server (port 4780, token-gated; starts after login)
-- `firebase.js` — Firebase Auth + Firestore REST (login + profile sync; inactive without a config)
+- `firebase.js` — Firebase Auth + Firestore REST (login + profile sync + daily event summaries; inactive without a config)
+- `events.js` — v1.0.10 daily event counters, per-account analysis, report formatting (counts + labels only)
 - `sync.js` — profile shape: what syncs, sanitising, applying a downloaded profile
 - `accounts.json` — account names/colors/groups/partitions only (NO passwords, NO cookies)
 - `firebase-config.json` — shipped empty placeholder; fill in your Web config to turn Firebase on (never commit a filled-in copy)

@@ -1,4 +1,4 @@
-// Muse Multi v1.0.9 renderer — login gate, simple main screen, Settings panel.
+// Muse Multi v1.0.10 renderer — login gate, simple main screen, Settings panel.
 // English-first, EN / বাংলা / Mixed switcher. All state comes from
 // main.js via the 'state' event; this file only renders.
 'use strict';
@@ -8,18 +8,27 @@ const I18N = {
     sound: 'Sound', sleep: 'Sleep inactive tiles (save RAM)', search: 'Search accounts…',
     syncNote: 'Profile sync: not configured yet. Add firebase-config.json (see README) to sync your account list, priority and Always Allow settings to another PC. Muse logins never sync — each Muse needs a one-time login per new PC.',
     bringFront: 'Bring to front', snooze: 'Snooze 10 min', next: 'Next account →',
+    usageReport: 'Usage report', recordEvents: 'Record usage events (counts + account labels only)',
+    usageHint: 'Counts only — no chat text, Muse account emails, passwords, cookies, or URLs. When you are logged in with Firebase, one small daily summary uploads to your own Firebase (free Spark plan: a handful of writes a day).',
+    copyReport: 'Copy report', autoDownloadUpdates: 'Download updates automatically (restart only when I click)',
   },
   bn: {
     accounts: 'অ্যাকাউন্ট', priorityMode: 'Priority মোড', sets: 'সেট', autoFront: 'Allow এলে অটো সামনে আনবে',
     sound: 'সাউন্ড', sleep: 'অচল টাইল ঘুম পাড়ান (RAM বাঁচান)', search: 'অ্যাকাউন্ট খুঁজুন…',
     syncNote: 'প্রোফাইল সিঙ্ক: এখনো চালু হয়নি। firebase-config.json যোগ করলে (README দেখুন) আপনার অ্যাকাউন্ট লিস্ট, priority আর Always Allow সেটিংস অন্য PC-তে চলে আসবে। Muse-এর লগইন কখনো সিঙ্ক হবে না — প্রতিটা Muse-এ নতুন PC-তে প্রথমবার একবার করে লগইন করতে হবে।',
     bringFront: 'সামনে আনুন', snooze: '১০ মিনিট পরে মনে করান', next: 'পরের অ্যাকাউন্ট →',
+    usageReport: 'ব্যবহারের রিপোর্ট', recordEvents: 'ব্যবহারের event গুনুন (শুধু সংখ্যা + account label)',
+    usageHint: 'শুধু সংখ্যা — chat-এর লেখা, Muse account-এর email, password, cookie বা URL নয়। Firebase দিয়ে login থাকলে প্রতিদিন একটা ছোট summary আপনার নিজের Firebase-এ যাবে (free Spark plan: দিনে মাত্র কয়েকটা write)।',
+    copyReport: 'রিপোর্ট copy করুন', autoDownloadUpdates: 'Update নিজে নিজে download হোক (restart শুধু আমার click-এ)',
   },
   mixed: {
     accounts: 'Accounts', priorityMode: 'Priority মোড', sets: 'Sets', autoFront: 'Allow এলে auto সামনে আনবে',
     sound: 'Sound', sleep: 'Inactive tile sleep (RAM বাঁচবে)', search: 'Search accounts…',
     syncNote: 'Profile sync: এখনো চালু হয়নি। firebase-config.json যোগ করলে আপনার account list, priority আর Always Allow settings অন্য PC-তে auto চলে আসবে। Muse-এর login কখনো sync হবে না — প্রতিটা Muse-এ নতুন PC-তে প্রথমবার একবার করে login করতে হবে।',
     bringFront: 'সামনে আনুন', snooze: 'Snooze 10 min', next: 'Next account →',
+    usageReport: 'Usage report', recordEvents: 'Usage event গুনুন (শুধু counts + account label)',
+    usageHint: 'শুধু counts — chat text, Muse account email, password, cookie বা URL নয়। Firebase login থাকলে প্রতিদিন একটা ছোট summary আপনার নিজের Firebase-এ যাবে (free Spark plan: দিনে মাত্র কয়েকটা write)।',
+    copyReport: 'Copy report', autoDownloadUpdates: 'Update automatic download হোক (restart শুধু আমার click-এ)',
   },
 };
 const t = (key) => (I18N[state.language] || I18N.en)[key] || I18N.en[key] || key;
@@ -34,7 +43,7 @@ let state = {
   focusedId: 1, history: [], language: 'en', layout: 4, needsAllow: [],
   pinnedSets: { A: null, B: null, C: null }, priorityMode: 'hybrid', priorityOrder: [],
   queue: [], scheduled: [], sleepInactive: false, soundOn: true, starred: [], templates: [], theme: 'dark',
-  viewLoad: {}, update: { status: 'idle', version: null, progress: null, message: '', lastCheckedAt: null },
+  viewLoad: {}, autoDownloadUpdates: true, usageReport: null, update: { status: 'idle', version: null, progress: null, message: '', lastCheckedAt: null },
   diagnostics: { logPath: '', recentLog: [] },
 };
 // Login gate UI state: 'create' (first run) or 'login'. Null = follow the
@@ -193,10 +202,11 @@ function renderGrid() {
 function renderUpdate() {
   const u = state.update || {};
   const btn = $('updateBtn');
-  const show = ['available', 'downloading', 'applying'].includes(u.status);
+  const show = ['available', 'downloading', 'ready', 'applying'].includes(u.status);
   btn.classList.toggle('hidden', !show);
   btn.disabled = u.status === 'downloading' || u.status === 'applying';
-  if (u.status === 'available') btn.textContent = `⬆ Update available — v${u.version} · Click to update`;
+  if (u.status === 'ready') btn.textContent = `⬆ Update ready: v${u.version} — Restart to update`;
+  else if (u.status === 'available') btn.textContent = `⬆ Update available — v${u.version} · Click to update`;
   else if (u.status === 'downloading') btn.textContent = `Downloading update… ${u.progress ?? 0}%`;
   else if (u.status === 'applying') btn.textContent = 'Installing update — app will reopen…';
   const st = $('updateStatus');
@@ -220,6 +230,7 @@ function renderTop() {
   $('autoFront').checked = state.autoFront;
   $('soundOn').checked = state.soundOn;
   $('sleepOn').checked = state.sleepInactive;
+  $('autoDownloadUpdatesOn').checked = state.autoDownloadUpdates !== false;
   renderUpdate();
   $('loggedInAs').textContent = state.auth && state.auth.loginId
     ? `Logged in as ${state.auth.loginId}${state.auth.firebase ? ' (Firebase)' : ''}`
@@ -284,12 +295,14 @@ function renderAuth() {
   // check plainly; the Check link re-checks manually.
   const u = state.update || {};
   const ub = $('authUpdateBtn');
-  const showBtn = ['available', 'downloading', 'applying'].includes(u.status);
+  const showBtn = ['available', 'downloading', 'ready', 'applying'].includes(u.status);
   ub.classList.toggle('hidden', !showBtn);
   if (showBtn) {
-    ub.disabled = u.status !== 'available';
-    ub.textContent = u.status === 'available'
-      ? `⬆ Update available: v${u.version} — Update`
+    ub.disabled = !['available', 'ready'].includes(u.status);
+    ub.textContent = u.status === 'ready'
+      ? `⬆ Update ready: v${u.version} — Restart to update`
+      : u.status === 'available'
+        ? `⬆ Update available: v${u.version} — Update`
       : u.status === 'downloading'
         ? `Downloading v${u.version}…${u.progress != null ? ' ' + u.progress + '%' : ''}`
         : `Installing v${u.version} — the app will close and reopen…`;
@@ -364,7 +377,49 @@ function renderDiagnostics() {
 // Everything that used to fill the main screen now lives in the Settings
 // panel (gear icon). Same controls, same code — only hidden from the main
 // screen. Rendered on every state push so the panel is never stale.
+function usagePercent(part, whole) {
+  return whole > 0 ? `${Math.round((part / whole) * 100)}%` : '—';
+}
+function usageAccountRows(day) {
+  const accounts = (day && day.accounts) || {};
+  return Object.entries(accounts)
+    .sort((a, b) => Number(a[0]) - Number(b[0]))
+    .map(([, account]) => account);
+}
+function renderUsageDay(title, day) {
+  if (!day) return '';
+  const c = day.counts || {};
+  const autoAttempts = (c.auto_allow || 0) + (c.auto_allow_fail || 0);
+  const returnAttempts = (c.return_to_chat_success || 0) + (c.return_to_chat_fail || 0);
+  const avg = day.tileLoad && day.tileLoad.count
+    ? `${Math.round(day.tileLoad.totalMs / day.tileLoad.count)} ms` : '—';
+  const rows = usageAccountRows(day).map((account) => {
+    const ac = account.counts || {};
+    const always = ((account.autoAllowPaths || {})['always-allow-toggle'] || 0)
+      + ((account.autoAllowPaths || {})['always-allow-button'] || 0);
+    const aAvg = account.tileLoad && account.tileLoad.count
+      ? `${Math.round(account.tileLoad.totalMs / account.tileLoad.count)} ms` : '—';
+    const label = String(account.label || '').replace(/</g, '&lt;');
+    return `<div class="usage-row"><b>${label}</b><span>Allow ${ac.allow_detected || 0}</span><span>Auto ${ac.auto_allow || 0}</span><span>Always ${always}</span><span>Plain ${(account.autoAllowPaths || {})['plain-allow'] || 0}</span><span>Manual ${ac.manual_approve || 0}</span><span>Return ${ac.return_to_chat_success || 0}/${(ac.return_to_chat_success || 0) + (ac.return_to_chat_fail || 0)}</span><span>Avg load ${aAvg}</span><span>Load failed ${ac.tile_load_fail || 0}</span></div>`;
+  }).join('');
+  return `<h4>${title} (${day.date})</h4>`
+    + `<div>App opened ${c.app_open || 0} · Login ${c.login_success || 0} ok / ${c.login_fail || 0} failed · Tiles loaded ${c.tile_load_success || 0} · Load failed ${c.tile_load_fail || 0} · Avg load ${avg}</div>`
+    + `<div>Allow detected ${c.allow_detected || 0} · Auto-allowed ${c.auto_allow || 0} (${usagePercent(c.auto_allow || 0, autoAttempts)} success) · Manual ${c.manual_approve || 0} · Return to chat ${c.return_to_chat_success || 0}/${returnAttempts} (${usagePercent(c.return_to_chat_success || 0, returnAttempts)})</div>`
+    + `<div>Updates: checks ${c.update_check || 0} · downloaded automatically ${c.update_downloaded_auto || 0} · installed ${c.update_installed || 0} · failed ${c.update_fail || 0} · Crashes/hangs ${c.crash_or_hang || 0}</div>`
+    + (rows || '<div>No per-account activity recorded yet.</div>');
+}
+function renderUsageReport() {
+  const box = $('usageReportBox');
+  if (!box) return;
+  const report = state.usageReport;
+  $('eventRecordingOn').checked = !report || report.enabled !== false;
+  $('usageUploadStatus').textContent = report ? (report.lastUploadStatus || '') : '';
+  if (!report) { box.textContent = 'No usage recorded yet.'; return; }
+  box.innerHTML = renderUsageDay('Today', report.today)
+    + renderUsageDay('Last 7 days', report.last7Total);
+}
 function renderSettings() {
+  renderUsageReport();
   renderDiagnostics();
   // Auto-allow log (auto + manual Approve attempts, with clear results
   // and the flow stage: direct Approve, Review → Approve, or Review
@@ -447,6 +502,21 @@ $('resetAllBtn').onclick = () => { if (window.confirm('Reset priority, layout an
 $('autoFront').onchange = (e) => window.museMulti.toggleAutoFront(e.target.checked);
 $('soundOn').onchange = (e) => window.museMulti.toggleSound(e.target.checked);
 $('sleepOn').onchange = (e) => window.museMulti.toggleSleep(e.target.checked);
+$('eventRecordingOn').onchange = (e) => window.museMulti.toggleEventRecording(e.target.checked);
+$('autoDownloadUpdatesOn').onchange = (e) => window.museMulti.toggleAutoDownloadUpdates(e.target.checked);
+$('copyReportBtn').onclick = async () => {
+  const text = (state.usageReport && state.usageReport.reportText) || 'No usage recorded yet.';
+  let done = false;
+  try { await navigator.clipboard.writeText(text); done = true; } catch {}
+  if (!done) {
+    const ta = document.createElement('textarea');
+    ta.value = text; document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); done = true; } catch {}
+    ta.remove();
+  }
+  $('copyReportBtn').textContent = done ? 'Copied ✓' : 'Copy failed';
+  setTimeout(() => { $('copyReportBtn').textContent = t('copyReport'); }, 2000);
+};
 $('copyDiagBtn').onclick = async () => {
   const lines = state.accounts.map(a => {
     const vl = loadStateFor(a.id);

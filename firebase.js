@@ -1,4 +1,5 @@
-// Muse Multi — Firebase Auth + Firestore profile sync (v1.0.5).
+// Muse Multi — Firebase Auth + Firestore profile sync (v1.0.5) + daily
+// event summaries (v1.0.10).
 //
 // REST APIs only, no SDK dependency: Identity Toolkit for email/password
 // auth, Firestore REST for the profile document. The web firebaseConfig
@@ -12,10 +13,11 @@
 // with no rebuild. The shipped placeholder has empty values and is
 // treated as "not configured" — the app then uses the local login gate.
 //
-// What syncs: the profile only (account list, priority, Always Allow
-// flags/delays, templates, settings — see sync.js). Muse passwords,
-// cookies and login sessions NEVER sync; each Muse account still needs a
-// one-time login per PC.
+// What syncs: the profile (account list, priority, Always Allow
+// flags/delays, templates, settings — see sync.js) and, since v1.0.10,
+// one aggregated event-count document per day. Muse passwords, cookies,
+// login sessions and chat content NEVER sync; each Muse account still
+// needs a one-time login per PC.
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -187,6 +189,32 @@ async function uploadProfileDoc(cfg, uid, idToken, profile) {
   return true;
 }
 
+// v1.0.10 event counting: one aggregated document per local day at
+// users/{uid}/eventSummaries/{yyyy-mm-dd}. The caller sends the whole
+// fixed-shape day summary (counts + tile-load timing totals only), so
+// PATCH is idempotent: retrying after an offline failure rewrites the
+// same totals instead of adding them twice. One write per upload keeps
+// this far inside Firebase's free Spark quota.
+function eventSummaryDocUrl(cfg, uid, date) {
+  const base = cfg.firestoreBaseUrl || FIRESTORE_BASE;
+  return `${base}/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/(default)/documents/users/${encodeURIComponent(uid)}/eventSummaries/${encodeURIComponent(date)}`;
+}
+
+async function uploadEventSummaryDoc(cfg, uid, idToken, summary) {
+  const fields = {};
+  for (const [k, val] of Object.entries(summary || {})) fields[k] = toFirestoreValue(val);
+  const { status, body } = await fetchJson(eventSummaryDocUrl(cfg, uid, summary.date), {
+    method: 'PATCH',
+    headers: { Authorization: `Bearer ${idToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fields }),
+  });
+  if (status !== 200) {
+    const msg = (body && body.error && body.error.message) || `Firestore event-summary upload failed (HTTP ${status}).`;
+    throw new FirebaseError(msg, (body && body.error && body.error.status) || `HTTP_${status}`);
+  }
+  return true;
+}
+
 module.exports = {
   FirebaseError,
   isValidConfig,
@@ -196,6 +224,7 @@ module.exports = {
   refreshIdToken,
   downloadProfileDoc,
   uploadProfileDoc,
+  uploadEventSummaryDoc,
   toFirestoreValue,
   fromFirestoreValue,
 };

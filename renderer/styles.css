@@ -177,3 +177,6 @@ body[data-theme="light"] .auth-box { background: #ffffff; border-color: #e2e5ec;
 #updateBtn:disabled { opacity: 0.75; cursor: default; }
 #logBox { font-family: ui-monospace, Consolas, monospace; font-size: 11px; max-height: 220px; overflow: auto; }
 .log-line { padding: 1px 0; border-bottom: 1px solid #1a1e28; word-break: break-all; }
+.usage-row { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 6px 0; border-bottom: 1px solid var(--border, #2b3140); }
+.usage-row b { min-width: 90px; }
+#usageReportBox { font-size: 13px; line-height: 1.55; }

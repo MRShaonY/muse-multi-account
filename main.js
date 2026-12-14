@@ -1,4 +1,4 @@
-// Muse Multi v1.0.9 — Windows Electron app.
+// Muse Multi v1.0.10 — Windows Electron app.
 // One isolated WebContentsView per Muse account, each with its own session
 // partition persist:muse-<id>. Logins live in the partition (Electron
 // userData), NOT in the app folder, so updating the app never logs anyone out.
@@ -12,6 +12,7 @@ const crypto = require('crypto');
 const firebase = require('./firebase'); // Auth + Firestore REST (v1.0.5)
 const { buildProfile, sanitizeProfile } = require('./sync'); // profile shape
 const updater = require('./updater'); // in-app update via GitHub Releases (v1.0.6+)
+const eventCounts = require('./events'); // v1.0.10 daily usage counters + analysis report
 
 // Test hook (VM fake-Muse server); unset in normal use.
 const MUSE_URL = process.env.MUSE_MULTI_URL || 'https://muse.ai';
@@ -87,6 +88,12 @@ let templates = [
 ];
 let language = 'en'; // en | bn | mixed
 let theme = 'dark'; // dark | light
+let autoDownloadUpdates = true; // v1.0.10: download in background, restart only on user click
+let eventStore = eventCounts.sanitizeStore(null, '1.0.10');
+let eventSaveTimer = null;
+let eventUploadTimer = null;
+let eventUploadInFlight = null;
+let quitUploadStarted = false;
 // v1.0.5 — mandatory login gate (user requirement 2026-12-13): one single
 // app login; without it there is NO way into the app. This supersedes the
 // old optional PIN lock (removed — exactly ONE gate). The credential lives
@@ -145,7 +152,9 @@ let companionToken = crypto.randomBytes(12).toString('hex');
 let companionServer = null;
 // v1.0.6 in-app update state, shown as the top-right Update button when
 // an update exists and honestly in Settings otherwise.
-let updateState = { lastCheckedAt: null, message: 'Not checked yet.', progress: null, status: 'idle', version: null };
+let updateState = { autoDownload: true, lastCheckedAt: null, message: 'Not checked yet.', progress: null, status: 'idle', version: null };
+let stagedUpdate = null; // { version, stagingRoot, asset } downloaded + extracted, waiting for Restart click
+let autoDownloadInFlight = null; // version currently downloading in background
 let updateNotifiedVersion = null;
 let updateCheckTimer = null;
 let settingsOpen = false; // v1.0.4: while the Settings modal is open,
@@ -334,12 +343,26 @@ let viewLoad = new Map(); // id -> { status, error, everLoaded, url, lastError, 
 function viewLoadState(id) {
   return viewLoad.get(id) || { certInfo: null, error: null, everLoaded: false, lastError: null, loadGen: 0, loadStartedAt: null, status: 'sleeping', url: '' };
 }
-function setViewLoad(id, status, error) {
+function setViewLoad(id, status, error, failKind) {
   const prev = viewLoadState(id);
-  viewLoad.set(id, { ...prev, error: error || null, everLoaded: prev.everLoaded || status === 'loaded', status });
-  if ((status === 'loaded' || status === 'failed') && prev.loadStartedAt) {
-    const secs = ((Date.now() - prev.loadStartedAt) / 1000).toFixed(1);
+  const terminal = status === 'loaded' || status === 'failed';
+  viewLoad.set(id, {
+    ...prev,
+    error: error || null,
+    everLoaded: prev.everLoaded || status === 'loaded',
+    loadStartedAt: terminal ? null : prev.loadStartedAt,
+    status,
+  });
+  if (terminal && prev.status === 'loading' && prev.loadStartedAt) {
+    const durationMs = Date.now() - prev.loadStartedAt;
+    const secs = (durationMs / 1000).toFixed(1);
     logEvent('view-load-settled', id, `load ${status} after ${secs}s${error ? ` — ${error}` : ''}`);
+    try {
+      const counted = status === 'loaded'
+        ? eventCounts.recordTileLoad(eventStore, app.getVersion(), durationMs, eventCounts.localDateKey(), accountForEvent(id))
+        : eventCounts.recordTileLoadFail(eventStore, app.getVersion(), failKind || (isCertError(prev.lastError && prev.lastError.description) ? 'cert' : 'other'), eventCounts.localDateKey(), accountForEvent(id));
+      if (counted) scheduleEventSave();
+    } catch {}
   }
   pushState();
   layoutViews();
@@ -388,12 +411,12 @@ function startLoad(id, force) {
     const cur = viewLoadState(id);
     if (cur.loadGen === gen && cur.status === 'loading') {
       logEvent('view-load-timeout', id, `page never finished loading within ${Math.round(LOAD_CAP_MS / 1000)}s — marked failed so the tile shows Retry`);
-      setViewLoad(id, 'failed', 'Muse is taking too long to load (the page never finished loading). Check your internet connection and press Retry.');
+      setViewLoad(id, 'failed', 'Muse is taking too long to load (the page never finished loading). Check your internet connection and press Retry.', 'timeout');
     }
   }, LOAD_CAP_MS);
   try { view.webContents.loadURL(MUSE_URL); } catch (e) {
     logEvent('view-load-failed', id, `loadURL threw: ${(e && e.message) || e}`);
-    setViewLoad(id, 'failed', 'Could not start loading Muse. Press Retry.');
+    setViewLoad(id, 'failed', 'Could not start loading Muse. Press Retry.', 'other');
   }
 }
 // Wake every shown tile that has not loaded yet — all together, instantly.
@@ -431,6 +454,113 @@ function logEvent(type, id, text) {
   if (history.length > 200) history = history.slice(0, 200);
   writeLogLine(`${at} [${type}]${id ? ` Muse ${id}:` : ''} ${text || ''}`);
 }
+// ---------------------------------------------------------- event counts
+// v1.0.10: standard-app style feedback counting, designed to be invisible
+// to the core. Counting only updates memory + a debounced small JSON file
+// in userData; upload is one aggregated Firestore document per day and is
+// fire-and-forget. Any failure here is silent in the UI and never blocks
+// tiles, Allow, login, or updates. Payload: counts, tile-load timing
+// totals, and the user's own account labels only — no chat text, Muse
+// account emails, passwords, cookies, or URLs.
+function eventStorePath() { return path.join(app.getPath('userData'), 'muse-multi-events.json'); }
+function saveEventStore() {
+  if (eventSaveTimer) { clearTimeout(eventSaveTimer); eventSaveTimer = null; }
+  try {
+    const dest = eventStorePath();
+    fs.writeFileSync(dest + '.tmp', JSON.stringify(eventStore, null, 2));
+    fs.renameSync(dest + '.tmp', dest);
+  } catch {}
+}
+function scheduleEventSave() {
+  if (eventSaveTimer) return;
+  eventSaveTimer = setTimeout(saveEventStore, 500);
+  if (eventSaveTimer.unref) eventSaveTimer.unref();
+}
+function loadEventStore() {
+  try {
+    eventStore = eventCounts.sanitizeStore(
+      JSON.parse(fs.readFileSync(eventStorePath(), 'utf8')),
+      app.getVersion(),
+    );
+  } catch {
+    eventStore = eventCounts.sanitizeStore(null, app.getVersion());
+  }
+  // An update install hands over to updater-apply and quits; success is
+  // only known on the next launch. Pending marker + now running that
+  // version = installed. Still on the old version = apply rolled back.
+  if (eventStore.pendingUpdateVersion) {
+    if (eventStore.pendingUpdateVersion === app.getVersion()) {
+      eventCounts.recordCount(eventStore, app.getVersion(), 'update_installed');
+    } else {
+      eventCounts.recordCount(eventStore, app.getVersion(), 'update_fail');
+    }
+    eventStore.pendingUpdateVersion = null;
+  }
+  saveEventStore();
+}
+function accountForEvent(id) {
+  const acc = ACCOUNTS.find(a => a.id === id);
+  return acc ? { id: acc.id, label: acc.name } : null;
+}
+function recordEvent(key, accountId) {
+  try {
+    if (eventCounts.recordCount(eventStore, app.getVersion(), key, 1, eventCounts.localDateKey(), accountForEvent(accountId))) {
+      scheduleEventSave();
+    }
+  } catch {}
+}
+function usageReportPayload() {
+  const days = eventCounts.recentDays(eventStore, app.getVersion(), 7);
+  return {
+    enabled: !!eventStore.enabled,
+    lastUploadAt: eventStore.lastUploadAt,
+    lastUploadStatus: eventStore.lastUploadStatus,
+    reportText: eventCounts.formatReport(eventStore, app.getVersion()),
+    today: days[0],
+    last7: days,
+    last7Total: eventCounts.totalsForDays(days),
+  };
+}
+async function uploadEventSummaries(reason) {
+  if (!eventStore.enabled || !firebaseConfig || !firebaseSession) return false;
+  if (eventUploadInFlight) return eventUploadInFlight;
+  const run = (async () => {
+    const pending = eventCounts.pendingDays(eventStore, 7);
+    if (!pending.length) return true;
+    try {
+      const token = await ensureFreshIdToken();
+      if (!token || !firebaseSession) throw new Error('no Firebase session');
+      for (const summary of pending) {
+        await firebase.uploadEventSummaryDoc(firebaseConfig, firebaseSession.uid, token, summary);
+        eventStore.uploaded[summary.date] = eventCounts.signatureForDay(summary);
+      }
+      eventStore.lastUploadAt = new Date().toISOString();
+      eventStore.lastUploadStatus = `Usage report uploaded to Firebase (${pending.length} day${pending.length === 1 ? '' : 's'}, ${reason}).`;
+      saveEventStore();
+      logEvent('event-summary-upload', null, 'event summary upload: yes');
+      pushState();
+      return true;
+    } catch {
+      // Offline / rules / quota: keep everything local and retry at the
+      // next trigger (login, 6-hour timer, quit). Never popup, never block.
+      eventStore.lastUploadStatus = 'Usage report is saved on this PC; Firebase upload will retry automatically.';
+      saveEventStore();
+      logEvent('event-summary-upload', null, 'event summary upload: no');
+      pushState();
+      return false;
+    } finally {
+      eventUploadInFlight = null;
+    }
+  })();
+  eventUploadInFlight = run;
+  return run;
+}
+function startEventUploadTimer() {
+  if (eventUploadTimer) return;
+  eventUploadTimer = setInterval(() => { uploadEventSummaries('6-hour check'); }, 6 * 60 * 60 * 1000);
+  if (eventUploadTimer.unref) eventUploadTimer.unref();
+}
+
 function applyStateObject(s) {
   const known = new Set(ACCOUNTS.map(a => a.id));
   if (Array.isArray(s.priorityOrder)) {
@@ -449,6 +579,7 @@ function applyStateObject(s) {
   if (Array.isArray(s.templates) && s.templates.length) templates = s.templates;
   if (s.language) language = s.language;
   if (s.theme) theme = s.theme;
+  if (typeof s.autoDownloadUpdates === 'boolean') autoDownloadUpdates = s.autoDownloadUpdates;
   // v1.0.5: the old optional PIN is gone (superseded by the mandatory
   // login gate). A pinHash left in an older state file is simply ignored
   // here and dropped on the next save; accounts/settings are untouched.
@@ -483,7 +614,7 @@ function saveState() {
     const data = JSON.stringify({
       activity, alwaysAllow: [...alwaysAllow], autoFront, delays, history,
       language, layout, pinnedSets, priorityMode, priorityOrder,
-      scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
+      autoDownloadUpdates, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
     }, null, 2);
     const tmp = statePath() + '.tmp';
     fs.writeFileSync(tmp, data);
@@ -531,7 +662,7 @@ function statePayload() {
       auth: authPayload(), delays: {}, focusedId, history: [], language, layout,
       needsAllow: [], noButton: {}, pinnedSets: { A: null, B: null, C: null },
       priorityMode, priorityOrder: [], queue: [], scheduled: [], sleepInactive,
-      soundOn, starred: [], templates: [], theme, update: updateState, version: app.getVersion(), viewLoad: {}, diagnostics: { logPath: '', recentLog: [] },
+      autoDownloadUpdates, soundOn, starred: [], templates: [], theme, update: updateState, usageReport: null, version: app.getVersion(), viewLoad: {}, diagnostics: { logPath: '', recentLog: [] },
     };
   }
   return {
@@ -542,8 +673,9 @@ function statePayload() {
     needsAllow: ACCOUNTS.filter(a => a.needsAllow).map(a => a.id),
     noButton,
     pinnedSets, priorityMode, priorityOrder, queue: queue.map(q => ({ at: q.at, id: q.id, snoozedUntil: q.snoozedUntil })),
-    scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
+    autoDownloadUpdates, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
     update: updateState,
+    usageReport: usageReportPayload(),
     version: app.getVersion(),
     diagnostics: { logPath: logFilePath(), recentLog: recentLogLines.slice(-30) },
     viewLoad: Object.fromEntries([...viewLoad.entries()].map(([id, v]) => [id, { certInfo: v.certInfo, error: v.error, lastError: v.lastError, status: v.status, url: v.url }])),
@@ -635,7 +767,8 @@ function ensureView(acc) {
   view.webContents.on('render-process-gone', (_e, details) => {
     const prev = viewLoadState(acc.id);
     viewLoad.set(acc.id, { ...prev, lastError: { code: 'crashed', description: (details && details.reason) || '' } });
-    setViewLoad(acc.id, 'failed', `Muse stopped unexpectedly in this tile (${(details && details.reason) || 'the page crashed'}). Press Retry to reload it.`);
+    recordEvent('crash_or_hang', acc.id);
+    setViewLoad(acc.id, 'failed', `Muse stopped unexpectedly in this tile (${(details && details.reason) || 'the page crashed'}). Press Retry to reload it.`, 'crash');
     logEvent('view-crashed', acc.id, `Muse ${acc.id}: renderer gone (${(details && details.reason) || 'unknown reason'})`);
   });
   // A hung renderer: fail the tile (with Retry) while it is still
@@ -643,8 +776,9 @@ function ensureView(acc) {
   // visible) — the user can press the tile reload button.
   view.webContents.on('unresponsive', () => {
     const st = viewLoadState(acc.id);
+    recordEvent('crash_or_hang', acc.id);
     if (st.status === 'loading') {
-      setViewLoad(acc.id, 'failed', 'Muse stopped responding while loading. Press Retry to reload it.');
+      setViewLoad(acc.id, 'failed', 'Muse stopped responding while loading. Press Retry to reload it.', 'hang');
       logEvent('view-unresponsive', acc.id, `Muse ${acc.id}: renderer unresponsive during load — marked failed so the tile shows Retry`);
     } else {
       logEvent('view-unresponsive', acc.id, `Muse ${acc.id}: renderer unresponsive (page already loaded — left as-is)`);
@@ -673,6 +807,7 @@ function enterApp() {
   appEntered = true;
   // v1.0.6: shown tiles load together, instantly, like v1.0.2;
   // background accounts load when first shown.
+  try { if (eventCounts.recordLayout(eventStore, app.getVersion(), layout)) scheduleEventSave(); } catch {}
   logEvent('app-entered', null, `entered app v${app.getVersion()} — ${visibleIds().length} tiles shown and loading together; ${ACCOUNTS.length - visibleIds().length} accounts load when shown`);
   syncTileLoading();
   startScheduler();
@@ -687,6 +822,8 @@ function enterApp() {
 }
 function createWindow() {
   loadState();
+  loadEventStore();
+  recordEvent('app_open');
   loadLoginRecord();
   // firebase-config.json: userData first, then beside the .exe, then the
   // app folder — dropping a real config in any of those turns Firebase
@@ -711,9 +848,13 @@ function createWindow() {
   });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   win.on('resize', layoutViews);
+  win.webContents.on('render-process-gone', () => recordEvent('crash_or_hang'));
+  win.webContents.on('unresponsive', () => recordEvent('crash_or_hang'));
   // v1.0.9: update check runs at startup, before login — if a newer
   // release exists, the Update button shows on the login screen.
+  restoreStagedUpdate();
   startUpdateChecker();
+  startEventUploadTimer();
   // First state push once the renderer is up, so the login gate renders
   // with the right mode (create vs log in, Firebase vs local) and theme.
   win.webContents.on('did-finish-load', () => { pushState(); layoutViews(); });
@@ -725,6 +866,7 @@ function sendAuthResult(result) {
   if (win) win.webContents.send('auth-result', result);
 }
 function authFailed(error) {
+  recordEvent('login_fail');
   authFailures += 1;
   // Growing wait so guessing is slow; capped so the owner is never
   // permanently locked out.
@@ -739,10 +881,14 @@ async function completeLogin(id, session) {
   authFailures = 0;
   authCooldownUntil = 0;
   firebaseSession = session || null;
+  recordEvent('login_success');
   logEvent('auth-ok', null, `Logged in as ${id}${session ? ' (Firebase)' : ''}`);
   if (session) await syncProfileOnLogin(); // never blocks entry on failure
   sendAuthResult({ ok: true });
   enterApp();
+  // Fire-and-forget: pending daily summaries upload after entry, never
+  // delaying the tiles. No Firebase session = stays local for later.
+  setTimeout(() => { uploadEventSummaries('after login'); }, 0);
 }
 function validateNewLogin(id, password, confirm) {
   if (!id) return 'Enter a login ID.';
@@ -790,6 +936,7 @@ async function handleCreateLogin(d) {
     await completeLogin(id, session);
   } catch (e) {
     if (e.code === 'NETWORK') {
+      recordEvent('login_fail');
       sendAuthResult({ ok: false, error: 'Could not reach Firebase. Check your internet connection and try again.', cooldownSec: 0 });
     } else {
       authFailed(friendlyAuthError(e));
@@ -814,6 +961,7 @@ async function handleLogin(d) {
     // errors); wrong-password cooldown rules are unchanged.
     if (!loginRecord) {
       const error = 'No login found on this PC, and cloud login is not set up in this copy. Use "Set up cloud login (paste config)" below to sign in with your existing login, or create a login here.';
+      recordEvent('login_fail');
       sendAuthResult({ ok: false, error, cooldownSec: 0 });
       logEvent('auth-failed', null, 'Login attempted but no local login record and no Firebase config in this copy');
       return;
@@ -835,6 +983,7 @@ async function handleLogin(d) {
         syncStatus = 'Profile sync: offline — entered with the saved login; using the local profile.';
         await completeLogin(id, null);
       } else {
+        recordEvent('login_fail');
         sendAuthResult({ ok: false, error: 'Could not reach Firebase, and this ID + password does not match the saved login on this PC.', cooldownSec: 0 });
       }
     } else {
@@ -1451,7 +1600,7 @@ function navigateTileTo(id, url) {
     const cur = viewLoadState(id);
     if (cur.loadGen === gen && cur.status === 'loading') {
       logEvent('view-load-timeout', id, `return-to-chat navigation never finished loading within ${Math.round(LOAD_CAP_MS / 1000)}s — marked failed so the tile shows Retry`);
-      setViewLoad(id, 'failed', 'Muse is taking too long to load (the page never finished loading). Check your internet connection and press Retry.');
+      setViewLoad(id, 'failed', 'Muse is taking too long to load (the page never finished loading). Check your internet connection and press Retry.', 'timeout');
     }
   }, LOAD_CAP_MS);
   try { view.webContents.loadURL(url); return true; } catch (e) {
@@ -1474,10 +1623,11 @@ async function returnToChatAfterApprove(id, via) {
   const name = acc ? acc.name : 'Muse ' + id;
   const attempts = [];
   let returned = false;
+  let returnCounted = false;
   try {
     await sleep(1000); // let the approval settle before navigating
     const view = views.get(id);
-    if (!view) return;
+    if (!view) { recordEvent('return_to_chat_fail', id); returnCounted = true; return; }
     const remembered = chatReturnState[id] || null;
     const targetUrl = (remembered && remembered.href) || MUSE_URL;
     let state = await pageState(id);
@@ -1549,9 +1699,12 @@ async function returnToChatAfterApprove(id, via) {
         }
       }
     }
+    recordEvent(returned ? 'return_to_chat_success' : 'return_to_chat_fail', id);
+    returnCounted = true;
     logEvent(returned ? 'approve-returned' : 'approve-return-failed', id,
       `${name} approved (${via}) — ${returned ? 'back on chat' : 'could NOT return to chat'} via [${attempts.join(', ')}]; final ${state ? state.href : '(unknown)'} (composer: ${state ? state.hasComposer : '?'}, permission page: ${state ? state.permissionOnly : '?'})`);
   } catch (e) {
+    if (!returnCounted) recordEvent('return_to_chat_fail', id);
     logEvent('approve-return-failed', id, `${name} approved (${via}) — return threw: ${(e && e.message) || e} via [${attempts.join(', ')}]`);
   } finally {
     returnInProgress.delete(id);
@@ -1589,6 +1742,7 @@ async function manualApprove(id) {
   autoAllowLog.push({ allowPath: res.allowPath || null, at: new Date().toISOString(), clicked, delay: 0, id, label: res.label || null, manual: true, stage: res.stage });
   if (autoAllowLog.length > 50) autoAllowLog = autoAllowLog.slice(-50);
   if (clicked) {
+    recordEvent('manual_approve', id);
     if (acc) acc.needsAllow = false;
     delete noButton[id];
     queue = queue.filter(q => q.id !== id);
@@ -1603,6 +1757,7 @@ async function manualApprove(id) {
     layoutViews();
     returnToChatAfterApprove(id, 'manual');
   } else {
+    recordEvent('manual_approve_fail', id);
     if (acc) {
       acc.needsAllow = true;
       if (!queue.some(q => q.id === id)) queue.push({ at: new Date().toISOString(), id, snoozedUntil: null });
@@ -1671,6 +1826,9 @@ async function finishAutoAllow(id, delaySec) {
   if (autoAllowLog.length > 50) autoAllowLog = autoAllowLog.slice(-50);
   const acc = ACCOUNTS.find(a => a.id === id);
   if (clicked) {
+    try {
+      if (eventCounts.recordAutoAllow(eventStore, app.getVersion(), res.allowPath || 'plain-allow', eventCounts.localDateKey(), accountForEvent(id))) scheduleEventSave();
+    } catch {}
     if (acc) acc.needsAllow = false;
     delete noButton[id];
     queue = queue.filter(q => q.id !== id);
@@ -1686,6 +1844,7 @@ async function finishAutoAllow(id, delaySec) {
     return;
   }
   // Muse changed its UI — fall back to manual Allow flow
+  recordEvent('auto_allow_fail', id);
   if (acc) acc.needsAllow = true;
   if (!queue.some(q => q.id === id)) queue.push({ at: new Date().toISOString(), id, snoozedUntil: null });
   // Diagnostic: record what buttons the page actually shows, so the
@@ -1734,6 +1893,7 @@ async function handleAllow(id, simulated, fingerprint) {
     return;
   }
   if (acc.needsAllow && !simulated && !pendingCountdowns.has(id)) return; // already flagged
+  if (!simulated) recordEvent('allow_detected', id);
   if (fingerprint) pendingAllowFingerprint[id] = fingerprint;
   captureChatReturnState(id); // remember the chat while the Review card is on it
   delete noButton[id]; // fresh request — forget the previous no-button verdict
@@ -1829,42 +1989,178 @@ function startScheduler() {
 }
 
 // ------------------------------------------------------------- auto-update
-// v1.0.6 in-app update (user requirement 2026-12-13: no manual zip
-// downloads; an Update option appears at the TOP-RIGHT when an update
-// exists; one click updates inside the app). The portable build cannot
-// use electron-updater, so updater.js checks GitHub Releases, downloads
-// the Muse-Multi-Setup-<version>.zip asset with progress, verifies its
-// size, extracts it, and hands over to updater-apply.js (detached, from
-// temp copies) which waits for this app to exit, backs up, copies over
-// the install folder, rolls back on failure, and relaunches. userData
-// and an existing firebase-config.json/accounts.json are preserved.
-// Checked on entry, every 6 hours, and from Settings. No release yet /
-// offline / private repo (GitHub API 404s unauthenticated) stays quiet
-// in the main UI and is stated honestly in Settings — never "up to date"
-// when the check did not actually succeed.
+// v1.0.6 in-app update; v1.0.9 update option on the first screen too;
+// v1.0.10 user decision (2026-12-14): "Download automatic, restart my
+// click." When a newer release is found, the asset downloads and stages
+// in the background (pre-login or inside, tiles untouched), then an
+// "Update ready — Restart to update" button waits on BOTH screens.
+// Restart/apply happens ONLY on his click — never auto-restart. If the
+// background download fails, it falls back to the old behaviour
+// ("Update available", click downloads + installs) and retries on the
+// next check cycle. Settings can turn automatic download off.
+// The portable build cannot use electron-updater, so updater.js checks
+// GitHub Releases, downloads the Muse-Multi-Setup-<version>.zip asset
+// with progress, verifies its size, extracts it, and hands over to
+// updater-apply.js (detached) which waits for this app to exit, backs
+// up, copies over the install folder, rolls back on failure, and
+// relaunches. userData and an existing firebase-config.json/accounts.json
+// beside the exe are preserved.
+let lastAvailableVersion = null;
 function setUpdateState(patch) {
-  updateState = { ...updateState, ...patch };
+  updateState = { ...updateState, ...patch, autoDownload: autoDownloadUpdates };
   pushState();
+}
+function updateStagingBase() {
+  return path.join(app.getPath('userData'), 'update-staging');
+}
+function cleanupStagedUpdate(version) {
+  try {
+    const base = updateStagingBase();
+    if (version) fs.rmSync(path.join(base, `v${version}`), { force: true, recursive: true });
+    const readyPath = path.join(base, 'ready.json');
+    try {
+      const ready = JSON.parse(fs.readFileSync(readyPath, 'utf8'));
+      if (!version || ready.version === version) fs.rmSync(readyPath, { force: true });
+    } catch {}
+  } catch {}
+  if (!version || (stagedUpdate && stagedUpdate.version === version)) stagedUpdate = null;
+}
+// On startup: a fully staged update from a previous run is ready again
+// (no re-download); partial downloads / half-extracted staging from an
+// app close mid-download are cleaned and ignored.
+function restoreStagedUpdate() {
+  const base = updateStagingBase();
+  let ready = null;
+  try { ready = JSON.parse(fs.readFileSync(path.join(base, 'ready.json'), 'utf8')); } catch {}
+  try {
+    for (const entry of fs.readdirSync(base, { withFileTypes: true })) {
+      const full = path.join(base, entry.name);
+      if (entry.name.endsWith('.partial')) { fs.rmSync(full, { force: true, recursive: true }); continue; }
+      if (entry.isDirectory() && (!ready || entry.name !== `v${ready.version}`)) {
+        fs.rmSync(full, { force: true, recursive: true });
+      }
+    }
+  } catch {}
+  if (!ready || !ready.version || !ready.stagingRoot) return;
+  if (!updater.isNewer(ready.version, app.getVersion()) || !fs.existsSync(ready.stagingRoot)) {
+    cleanupStagedUpdate(ready.version);
+    return;
+  }
+  stagedUpdate = { asset: ready.asset || null, stagingRoot: ready.stagingRoot, version: ready.version };
+  lastAvailableVersion = ready.version;
+  setUpdateState({
+    message: `Update ready: v${ready.version}. Click Restart to update when you are ready — nothing restarts by itself.`,
+    progress: null, status: 'ready', version: ready.version, asset: ready.asset || null,
+  });
+  logEvent('update-ready', null, `v${ready.version} already downloaded and staged — waiting for Restart click`);
+}
+async function downloadUpdateInBackground(res) {
+  const { version, asset } = res;
+  if (!version || !asset) return false;
+  if (stagedUpdate && stagedUpdate.version === version) {
+    setUpdateState({
+      message: `Update ready: v${version}. Click Restart to update when you are ready — nothing restarts by itself.`,
+      progress: null, status: 'ready', version, asset,
+    });
+    return true;
+  }
+  if (autoDownloadInFlight) return false;
+  if (!app.isPackaged && !process.env.MUSE_MULTI_INSTALL_DIR) return false;
+  autoDownloadInFlight = version;
+  const base = updateStagingBase();
+  const versionDir = path.join(base, `v${version}`);
+  const partialPath = path.join(versionDir, `${asset.name}.partial`);
+  const zipPath = path.join(versionDir, asset.name);
+  const stagingDir = path.join(versionDir, 'staging');
+  try {
+    fs.rmSync(versionDir, { force: true, recursive: true });
+    fs.mkdirSync(versionDir, { recursive: true });
+    setUpdateState({
+      asset, message: `Downloading update v${version} in the background…`,
+      progress: 0, status: 'downloading', version,
+    });
+    logEvent('update-download-auto', null, `downloading ${asset.name} (${asset.size} bytes) in background`);
+    let lastPct = -1;
+    await updater.downloadAsset(asset, partialPath, (received, total) => {
+      const pct = total ? Math.floor((received / total) * 100) : null;
+      if (pct !== null && pct !== lastPct) { lastPct = pct; setUpdateState({ progress: pct }); }
+    });
+    fs.renameSync(partialPath, zipPath); // size verified by downloadAsset
+    setUpdateState({ message: `Preparing update v${version}…`, progress: 100, status: 'downloading', version, asset });
+    await updater.extractZip(zipPath, stagingDir);
+    const root = updater.findStagingRoot(stagingDir);
+    try { fs.rmSync(zipPath, { force: true }); } catch {}
+    stagedUpdate = { asset, stagingRoot: root, version };
+    fs.mkdirSync(base, { recursive: true });
+    fs.writeFileSync(path.join(base, 'ready.json'), JSON.stringify(stagedUpdate, null, 2));
+    recordEvent('update_downloaded_auto');
+    setUpdateState({
+      asset,
+      message: `Update ready: v${version}. Click Restart to update when you are ready — nothing restarts by itself.`,
+      progress: null, status: 'ready', version,
+    });
+    logEvent('update-ready', null, `v${version} downloaded automatically and staged — waiting for Restart click`);
+    notify('Update ready', `Muse Multi v${version} is downloaded. Click Restart to update when you are ready.`);
+    return true;
+  } catch (e) {
+    // Fall back to click-to-download; retry on the next check cycle.
+    // No error popup — the button simply returns to "Update available".
+    cleanupStagedUpdate(version);
+    recordEvent('update_fail');
+    setUpdateState({
+      asset,
+      message: `Version ${version} is available. Automatic download did not finish — click Update to download and install.`,
+      progress: null, status: 'available', version,
+    });
+    logEvent('update-download-auto-failed', null, `automatic download of v${version} failed: ${(e && e.message) || e} — falling back to click-to-download`);
+    return false;
+  } finally {
+    autoDownloadInFlight = null;
+  }
 }
 async function checkUpdates(manual) {
   if (updateState.status === 'downloading' || updateState.status === 'applying') return;
-  setUpdateState({ status: 'checking' });
+  recordEvent('update_check');
+  const hadReady = updateState.status === 'ready' && stagedUpdate;
+  if (!hadReady) setUpdateState({ status: 'checking' });
   const res = await updater.checkForUpdate(app.getVersion());
   const at = new Date().toISOString();
   if (res.status === 'available') {
-    setUpdateState({ lastCheckedAt: at, message: `Version ${res.version} is available. Click Update to update inside the app.`, progress: null, status: 'available', version: res.version, asset: res.asset });
+    if (lastAvailableVersion !== res.version) {
+      lastAvailableVersion = res.version;
+      recordEvent('update_available');
+    }
     logEvent('update-available', null, `v${res.version} available (${res.asset.name}, ${res.asset.size} bytes)`);
-    if (updateNotifiedVersion !== res.version) {
-      updateNotifiedVersion = res.version;
-      notify('Update available', `Muse Multi v${res.version} is available. Click Update in the app.`);
+    if (stagedUpdate && stagedUpdate.version === res.version) {
+      setUpdateState({
+        asset: res.asset, lastCheckedAt: at,
+        message: `Update ready: v${res.version}. Click Restart to update when you are ready — nothing restarts by itself.`,
+        progress: null, status: 'ready', version: res.version,
+      });
+      return;
+    }
+    if (stagedUpdate && stagedUpdate.version !== res.version) cleanupStagedUpdate(stagedUpdate.version);
+    if (autoDownloadUpdates) {
+      setUpdateState({ asset: res.asset, lastCheckedAt: at, version: res.version });
+      downloadUpdateInBackground(res); // background; restart stays his click
+    } else {
+      setUpdateState({ asset: res.asset, lastCheckedAt: at, message: `Version ${res.version} is available. Click Update to update inside the app.`, progress: null, status: 'available', version: res.version });
+      if (updateNotifiedVersion !== res.version) {
+        updateNotifiedVersion = res.version;
+        notify('Update available', `Muse Multi v${res.version} is available. Click Update in the app.`);
+      }
     }
   } else if (res.status === 'up-to-date') {
+    if (hadReady) { setUpdateState({ lastCheckedAt: at }); return; }
     setUpdateState({ lastCheckedAt: at, message: `You are up to date (v${app.getVersion()}).`, progress: null, status: 'up-to-date', version: null });
     logEvent('update-check', null, `up to date (latest release v${res.version})`);
   } else if (res.status === 'no-release') {
+    if (hadReady) { setUpdateState({ lastCheckedAt: at }); return; }
     setUpdateState({ lastCheckedAt: at, message: 'No update release found yet. (If a release was published, the GitHub repo must be public for the app to see it without sign-in — see HANDOVER.)', progress: null, status: 'no-release', version: null });
     logEvent('update-check', null, 'no release found (none published yet, or repo is private so the API returns 404)');
   } else {
+    recordEvent('update_check_fail');
+    if (hadReady) { setUpdateState({ lastCheckedAt: at }); return; }
     setUpdateState({ lastCheckedAt: at, message: `Update check failed: ${res.message || 'unknown error'}`, progress: null, status: 'error', version: null });
     logEvent('update-check-failed', null, res.message || 'unknown error');
   }
@@ -1873,20 +2169,56 @@ async function checkUpdates(manual) {
 let updateCheckerStarted = false;
 function startUpdateChecker() {
   // v1.0.9: started at app startup, BEFORE login, so an available
-  // update shows on the first (login) screen. Idempotent — enterApp
-  // no longer restarts it. Install still happens only on user click.
+  // update shows on the first (login) screen. v1.0.10: the download
+  // also runs in the background pre-login; restart is only on click.
   if (updateCheckerStarted) return;
   updateCheckerStarted = true;
   setTimeout(() => checkUpdates(false), 1000);
   updateCheckTimer = setInterval(() => checkUpdates(false), 6 * 60 * 60 * 1000);
 }
+function applyStagedUpdate(version, stagingRoot, installDir) {
+  setUpdateState({ message: `Installing v${version} — the app will close and reopen by itself…`, progress: null, status: 'applying', version });
+  logEvent('update-apply', null, `handing over to updater-apply (install=${installDir}) and quitting`);
+  eventStore.pendingUpdateVersion = version; // counted installed/failed next launch
+  saveEventStore();
+  try {
+    updater.spawnApply({
+      exePath: app.getPath('exe'),
+      installDir,
+      logPath: logFilePath(),
+      pid: process.pid,
+      relaunchCmd: process.env.MUSE_MULTI_RELAUNCH_CMD || null,
+      stagingDir: stagingRoot,
+      version,
+    });
+  } catch (e) {
+    eventStore.pendingUpdateVersion = null;
+    saveEventStore();
+    throw e;
+  }
+  saveState();
+  setTimeout(() => app.quit(), 600);
+}
 async function installUpdate() {
-  if (updateState.status !== 'available' || !updateState.asset) return;
-  const version = updateState.version;
-  const asset = updateState.asset;
+  const ready = updateState.status === 'ready' && stagedUpdate;
+  if (!ready && (updateState.status !== 'available' || !updateState.asset)) return;
+  const version = ready ? stagedUpdate.version : updateState.version;
+  const asset = ready ? stagedUpdate.asset : updateState.asset;
   const installDir = process.env.MUSE_MULTI_INSTALL_DIR || path.dirname(app.getPath('exe'));
   if (!app.isPackaged && !process.env.MUSE_MULTI_INSTALL_DIR) {
     setUpdateState({ message: 'In-app update works in the packaged app (the zip build), not in this dev run.', status: 'error' });
+    return;
+  }
+  if (ready) {
+    // His click: apply the already-downloaded staging and relaunch.
+    try {
+      applyStagedUpdate(version, stagedUpdate.stagingRoot, installDir);
+    } catch (e) {
+      recordEvent('update_fail');
+      const msg = `Update failed: ${(e && e.message) || e} Nothing was changed — click Restart to update to try again.`;
+      setUpdateState({ message: msg, progress: null, status: 'ready', version, asset });
+      logEvent('update-failed', null, msg);
+    }
     return;
   }
   const tmp = fs.mkdtempSync(path.join(require('os').tmpdir(), 'muse-multi-dl-'));
@@ -1904,20 +2236,9 @@ async function installUpdate() {
     setUpdateState({ message: `Extracting v${version}…`, progress: 100, status: 'downloading' });
     await updater.extractZip(zipPath, stagingDir);
     const root = updater.findStagingRoot(stagingDir);
-    setUpdateState({ message: `Installing v${version} — the app will close and reopen by itself…`, progress: null, status: 'applying' });
-    logEvent('update-apply', null, `handing over to updater-apply (install=${installDir}) and quitting`);
-    updater.spawnApply({
-      exePath: app.getPath('exe'),
-      installDir,
-      logPath: logFilePath(),
-      pid: process.pid,
-      relaunchCmd: process.env.MUSE_MULTI_RELAUNCH_CMD || null,
-      stagingDir: root,
-      version,
-    });
-    saveState();
-    setTimeout(() => app.quit(), 600);
+    applyStagedUpdate(version, root, installDir);
   } catch (e) {
+    recordEvent('update_fail');
     const msg = `Update failed: ${(e && e.message) || e} Nothing was changed — click Update to try again.`;
     setUpdateState({ message: msg, progress: null, status: 'available' });
     logEvent('update-failed', null, msg);
@@ -1977,7 +2298,28 @@ ipcMain.on('check-for-updates', () => checkUpdates(true));
 ipcMain.on('install-update', () => installUpdate());
 ipcMain.on('download-update', () => installUpdate()); // legacy channel name
 ipcMain.on('quit-and-install', () => installUpdate()); // legacy channel name
-onApp('set-layout', (_e, n) => { layout = n; saveState(); syncTileLoading(); layoutViews(); });
+onApp('set-layout', (_e, n) => {
+  layout = n;
+  try { if (eventCounts.recordLayout(eventStore, app.getVersion(), layout)) scheduleEventSave(); } catch {}
+  saveState(); syncTileLoading(); layoutViews();
+});
+onApp('toggle-event-recording', (_e, value) => {
+  eventStore.enabled = !!value;
+  saveEventStore();
+  logEvent('event-recording', null, `event recording ${eventStore.enabled ? 'on' : 'off'}`);
+  pushState();
+  if (eventStore.enabled) uploadEventSummaries('recording turned on');
+});
+onApp('toggle-auto-download-updates', (_e, value) => {
+  autoDownloadUpdates = !!value;
+  updateState = { ...updateState, autoDownload: autoDownloadUpdates };
+  saveState();
+  logEvent('update-auto-download', null, `automatic update download ${autoDownloadUpdates ? 'on' : 'off'}`);
+  pushState();
+  if (autoDownloadUpdates && updateState.status === 'available' && updateState.asset) {
+    downloadUpdateInBackground({ version: updateState.version, asset: updateState.asset });
+  }
+});
 onApp('focus-account', (_e, id) => {
   focusedId = id;
   if (layout !== 1 && !visibleIds().includes(id)) layout = 1;
@@ -2157,4 +2499,19 @@ app.on('certificate-error', (_event, webContents, url, error, certificate, callb
 });
 app.whenReady().then(createWindow);
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
-app.on('before-quit', () => { saveState(); try { companionServer && companionServer.close(); } catch {} });
+app.on('before-quit', (event) => {
+  saveState();
+  saveEventStore();
+  try { companionServer && companionServer.close(); } catch {}
+  // Best-effort final upload, capped so quitting (or an update restart)
+  // is never held hostage by the network.
+  if (!quitUploadStarted && eventStore.enabled && firebaseConfig && firebaseSession
+      && eventCounts.pendingDays(eventStore, 1).length) {
+    quitUploadStarted = true;
+    event.preventDefault();
+    Promise.race([
+      uploadEventSummaries('on quit'),
+      new Promise((resolve) => setTimeout(resolve, 2500)),
+    ]).finally(() => app.quit());
+  }
+});

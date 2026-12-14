@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Muse Multi — v1.0.9</title>
+<title>Muse Multi — v1.0.10</title>
 <link rel="stylesheet" href="styles.css" />
 </head>
 <body data-theme="dark">
@@ -12,7 +12,7 @@
      companion/scheduler until login succeeds. -->
 <div id="authOverlay">
   <div class="auth-box">
-    <div class="brand auth-brand">Muse <span>Multi</span><small>v1.0.9 · Windows</small></div>
+    <div class="brand auth-brand">Muse <span>Multi</span><small>v1.0.10 · Windows</small></div>
     <h2 id="authTitle">Log in</h2>
     <p id="authSub">Enter your login to open Muse Multi.</p>
     <label id="authIdLabel" for="authId">Login ID</label>
@@ -26,7 +26,7 @@
     <button id="authBtn">Log in</button>
     <p id="authErr" class="err"></p>
     <button id="authToggle" class="linklike hidden">I already have a login</button>
-    <!-- v1.0.9: one-time cloud-login setup for copies without a Firebase
+    <!-- v1.0.10: one-time cloud-login setup for copies without a Firebase
          config (e.g. installed from the plain public release). Paste the
          firebaseConfig once; it is saved in userData and survives updates. -->
     <button id="authCloudSetup" class="linklike hidden">Set up cloud login (paste config)</button>
@@ -35,7 +35,7 @@
       <textarea id="authCloudText" rows="6" placeholder='{"apiKey": "...", "authDomain": "...", "projectId": "..."}'></textarea>
       <button id="authCloudSave">Save cloud config</button>
     </div>
-    <!-- v1.0.9: update option on the first screen — the check runs at
+    <!-- v1.0.10: update option on the first screen — the check runs at
          startup before login; install happens only on click. -->
     <button id="authUpdateBtn" class="hidden">Update available</button>
     <p id="authUpdateStatus" class="auth-update-status hidden"></p>
@@ -44,7 +44,7 @@
 </div>
 
 <aside id="sidebar">
-  <div class="brand">Muse <span>Multi</span><small>v1.0.9 · Windows</small></div>
+  <div class="brand">Muse <span>Multi</span><small>v1.0.10 · Windows</small></div>
   <div class="search-row"><input id="searchBox" type="search" placeholder="Search accounts…" /></div>
   <div class="side-label"><span data-i18n="accounts">Accounts</span> · <span id="accCount">10</span></div>
   <div id="accountList"></div>
@@ -130,6 +130,13 @@
         <div id="historyBox"></div>
       </section>
       <section>
+        <h3 data-i18n="usageReport">Usage report</h3>
+        <label class="check"><input type="checkbox" id="eventRecordingOn" checked /> <span data-i18n="recordEvents">Record usage events (counts + account labels only)</span></label>
+        <p class="hint" data-i18n="usageHint">Counts only — no chat text, Muse account emails, passwords, cookies, or URLs. When you are logged in with Firebase, one small daily summary uploads to your own Firebase (free Spark plan: a handful of writes a day).</p>
+        <div class="row"><button id="copyReportBtn" data-i18n="copyReport">Copy report</button><span class="hint" id="usageUploadStatus"></span></div>
+        <div id="usageReportBox">No usage recorded yet.</div>
+      </section>
+      <section>
         <h3>Diagnostics</h3>
         <div class="row"><button id="copyDiagBtn">Copy diagnostics</button><span class="hint">Copy the load state of every tile — send it to AiSolution if a tile stays blank.</span></div>
         <div id="diagBox">Loading…</div>
@@ -144,6 +151,7 @@
       <section>
         <h3>App</h3>
         <div class="row"><span id="loggedInAs"></span></div>
+        <label class="check"><input type="checkbox" id="autoDownloadUpdatesOn" checked /> <span data-i18n="autoDownloadUpdates">Download updates automatically (restart only when I click)</span></label>
         <div class="row"><button id="checkUpdateBtn">Check for updates</button><span id="updateStatus"></span></div>
         <div class="row"><button id="popoutBtn">Pop out current account (2nd monitor)</button></div>
         <div class="row"><button id="nextBtn">Next account →</button><span class="hint">Shortcuts: Ctrl+1…9 switch · Esc back to grid</span></div>

@@ -10,6 +10,8 @@ contextBridge.exposeInMainWorld('museMulti', {
   toggleAutoFront: (v) => ipcRenderer.send('toggle-auto-front', v),
   toggleSound: (v) => ipcRenderer.send('toggle-sound', v),
   toggleSleep: (v) => ipcRenderer.send('toggle-sleep', v),
+  toggleEventRecording: (v) => ipcRenderer.send('toggle-event-recording', v),
+  toggleAutoDownloadUpdates: (v) => ipcRenderer.send('toggle-auto-download-updates', v),
   simulateAllow: (id) => ipcRenderer.send('simulate-allow', id),
   reloadAccount: (id) => ipcRenderer.send('reload-account', id),
   manualApprove: (id) => ipcRenderer.send('manual-approve', id),
