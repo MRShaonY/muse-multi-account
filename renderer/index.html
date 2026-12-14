@@ -6,7 +6,7 @@
 <title>Muse Multi</title>
 <link rel="stylesheet" href="styles.css" />
 </head>
-<body data-theme="dark">
+<body data-theme="dark" data-ui-mode="simple">
 <!-- Mandatory login gate (v1.0.5): no way past this screen without the
      login. The main process does not create any Muse view or start the
      companion/scheduler until login succeeds. -->
@@ -53,10 +53,10 @@
     <button id="updateBtn" title="Check for updates">Check for updates</button>
     <button id="settingsBtn" title="Settings">⚙ Settings</button>
   </div>
-  <div class="search-row"><input id="searchBox" type="search" placeholder="Search accounts…" /></div>
+  <div class="search-row advanced-only"><input id="searchBox" type="search" placeholder="Search accounts…" /></div>
   <div class="side-label"><span data-i18n="accounts">Accounts</span> · <span id="accCount">10</span></div>
   <div id="accountList"></div>
-  <div class="side-foot">
+  <div class="side-foot advanced-only">
     <button id="addAccBtn">+ Add account</button>
     <button id="removeAccBtn">− Remove current account</button>
   </div>
@@ -72,10 +72,10 @@
     </div>
     <button id="aaAllBtn" class="aa-all off" title="One click: Always Allow for ALL accounts">Always Allow All · OFF · 0/10</button>
     <div id="status">—</div>
-    <div class="lang-switch">
+    <div class="lang-switch advanced-only">
       <button data-lang="en" class="active">EN</button><button data-lang="bn">বাংলা</button><button data-lang="mixed">Mixed</button>
     </div>
-    <button id="themeBtn" title="Dark / Light">☀ Light</button>
+    <button id="themeBtn" class="advanced-only" title="Dark / Light">☀ Light</button>
   </header>
   <div id="alertBanner" class="hidden">⚠ <span id="alertText"></span>
     <button id="approveBtn">Approve</button>
@@ -92,6 +92,10 @@
   <div class="settings-card">
     <div class="settings-head"><h2>Settings</h2><button id="settingsClose" title="Close">✕</button></div>
     <div class="settings-body">
+      <section id="liteSection">
+        <label class="check"><input type="checkbox" id="advancedModeOn" /> <span data-i18n="advancedMode">Advanced</span></label>
+        <p class="hint" data-i18n="advancedHint">Simple mode shows only accounts, Always Allow, layout and updates. Turn on Advanced for priority, comments, companion and other extras.</p>
+      </section>
       <section id="accountSection">
         <h3 data-i18n="account">Account</h3>
         <div class="row"><span data-i18n="currentEmail">Email</span><strong id="accountEmail">—</strong></div>
@@ -101,7 +105,7 @@
         <div class="row"><span data-i18n="currentPassword">Current password</span><input id="emailChangePassword" type="password" autocomplete="current-password" placeholder="Password" /><button id="changeEmailBtn" data-i18n="changeEmail">Change email</button></div>
         <p class="hint" id="accountMsg"></p>
       </section>
-      <section>
+      <section class="advanced-only">
         <h3>Priority</h3>
         <div class="row"><label data-i18n="priorityMode">Priority mode</label>
           <select id="priorityMode"><option value="manual">Manual</option><option value="auto">Auto</option><option value="hybrid" selected>Hybrid</option></select>
@@ -116,14 +120,14 @@
           <button id="resetAllBtn">Full reset</button>
         </div>
       </section>
-      <section>
+      <section class="advanced-only">
         <h3>Behaviour</h3>
         <label class="check"><input type="checkbox" id="autoFront" checked /> <span data-i18n="autoFront">Bring to front when Allow arrives</span></label>
         <label class="check"><input type="checkbox" id="soundOn" checked /> <span data-i18n="sound">Sound</span></label>
         <label class="check"><input type="checkbox" id="sleepOn" /> <span data-i18n="sleep">Sleep inactive tiles (save RAM)</span></label>
         <div class="row"><button id="simulateBtn">Simulate Allow</button><span class="hint">Test the Allow flow on the first visible account.</span></div>
       </section>
-      <section>
+      <section class="advanced-only">
         <h3>Comments</h3>
         <h4>Comment templates</h4>
         <div id="templateList"></div>
@@ -135,7 +139,7 @@
         <div class="row"><input id="schedText" placeholder="Comment…" /><input id="schedTime" type="datetime-local" /><button id="schedAddBtn">Schedule</button></div>
         <div id="schedList"></div>
       </section>
-      <section>
+      <section class="advanced-only">
         <h3>Activity</h3>
         <h4>Auto-Allow log</h4>
         <div id="autoLog">No auto-allows yet.</div>
@@ -148,16 +152,16 @@
       </section>
       <section>
         <h3 data-i18n="usageReport">Usage report</h3>
-        <label class="check"><input type="checkbox" id="eventRecordingOn" checked /> <span data-i18n="recordEvents">Record usage events (counts + account labels only)</span></label>
+        <label class="check advanced-only"><input type="checkbox" id="eventRecordingOn" checked /> <span data-i18n="recordEvents">Record usage events (counts + account labels only)</span></label>
         <label class="check"><input type="checkbox" id="approvalSweepOn" checked /> <span data-i18n="approvalSweep">Periodic approval check</span></label>
         <div class="row"><span data-i18n="approvalSweepEvery">Check Activity/Approvals every</span>
           <select id="approvalSweepMinutes"><option value="1">1 min</option><option value="2" selected>2 min</option><option value="5">5 min</option></select></div>
         <p class="hint" data-i18n="approvalSweepHint">Backup: every interval, each Always Allow tile briefly opens Activity/Approvals, approves anything pending, and returns to the chat it was on. Skips while you are typing in that tile.</p>
-        <p class="hint" data-i18n="usageHint">Counts only — no chat text, Muse account emails, passwords, cookies, or URLs. When you are logged in with Firebase, one small daily summary uploads to your own Firebase (free Spark plan: a handful of writes a day).</p>
-        <div class="row"><button id="copyReportBtn" data-i18n="copyReport">Copy report</button><span class="hint" id="usageUploadStatus"></span></div>
-        <div id="usageReportBox">No usage recorded yet.</div>
+        <p class="hint advanced-only" data-i18n="usageHint">Counts only — no chat text, Muse account emails, passwords, cookies, or URLs. When you are logged in with Firebase, one small daily summary uploads to your own Firebase (free Spark plan: a handful of writes a day).</p>
+        <div class="row advanced-only"><button id="copyReportBtn" data-i18n="copyReport">Copy report</button><span class="hint" id="usageUploadStatus"></span></div>
+        <div id="usageReportBox" class="advanced-only">No usage recorded yet.</div>
       </section>
-      <section>
+      <section class="advanced-only">
         <h3>Diagnostics</h3>
         <div class="row"><button id="copyDiagBtn">Copy diagnostics</button><span class="hint">Copy the load state of every tile — send it to AiSolution if a tile stays blank.</span></div>
         <div class="row"><button id="copyTileScanBtn" data-i18n="copyTileScan">Copy tile scan</button><span class="hint" data-i18n="tileScanHint">Latest tile-scan line per account — paste it to AiSolution if an Allow card was missed.</span></div>
@@ -169,7 +173,7 @@
         <div id="logBox">Loading…</div>
         <div id="debugBox">No detection events yet.</div>
       </section>
-      <section>
+      <section class="advanced-only" id="companionSection">
         <h3>Companion (Chrome + Mobile)</h3>
         <div id="companionBox">Loading…</div>
       </section>

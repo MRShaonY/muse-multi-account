@@ -1,4 +1,4 @@
-// Muse Multi v1.0.20 — diagnostics log sanitizing for auto-upload.
+// Muse Multi v1.0.23 — diagnostics log sanitizing for auto-upload.
 //
 // The user asked (2026-12-14) for the app log to upload itself to his
 // Firebase so the assistant can read it without him relaying lines by
@@ -101,7 +101,7 @@ function sanitizeRecentEvents(entries, secrets) {
   }).filter(Boolean);
 }
 
-function buildDiagnosticsDoc({ version, uiVersion, platform, lines, eventSummaryToday, recentEvents, secrets, now }) {
+function buildDiagnosticsDoc({ version, uiVersion, platform, lines, eventSummaryToday, recentEvents, ram, secrets, now }) {
   const cleanLines = sanitizeLogLines(lines, secrets);
   return {
     version: String(version || ''),
@@ -111,6 +111,19 @@ function buildDiagnosticsDoc({ version, uiVersion, platform, lines, eventSummary
     lines: cleanLines,
     eventSummaryToday: eventSummaryToday || null,
     recentEvents: sanitizeRecentEvents(recentEvents, secrets),
+    // v1.0.23 per-tile RAM: numbers + Muse N labels + shown/hidden only.
+    ram: ram && Array.isArray(ram.tiles) ? {
+      at: String(ram.at || ''),
+      shellMB: Number.isFinite(ram.shellMB) ? ram.shellMB : null,
+      totalMB: Number.isFinite(ram.totalMB) ? ram.totalMB : null,
+      tiles: ram.tiles.slice(0, 40).map(t => ({
+        id: Number(t.id) || null,
+        label: sanitizeLogLine(String(t.label || '').slice(0, 24), secrets),
+        state: ['shown', 'hidden', 'parked'].includes(t.state) ? t.state : 'parked',
+        ramMB: Number.isFinite(t.ramMB) ? t.ramMB : null,
+        cpu: Number.isFinite(t.cpu) ? t.cpu : null,
+      })),
+    } : null,
   };
 }
 
@@ -120,7 +133,7 @@ function buildDiagnosticsDoc({ version, uiVersion, platform, lines, eventSummary
 function isImportantLogLine(line) {
   const s = String(line || '');
   if (/\[diagnostics-upload\]/.test(s)) return false;
-  return /\[(allow-detected|auto-allowed)\]/.test(s)
+  return /\[(allow-detected|auto-allowed|bottom-nav|tile-view)\]/.test(s)
     || /install-failed|failed to install/i.test(s)
     || /\[update[^\]]*\][^\n]*(fail|error)/i.test(s);
 }

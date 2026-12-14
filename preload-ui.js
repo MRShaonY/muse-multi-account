@@ -15,9 +15,17 @@ contextBridge.exposeInMainWorld('museMulti', {
   toggleAutoInstallUpdates: (v) => ipcRenderer.send('toggle-auto-install-updates', v),
   toggleUploadDiagnostics: (v) => ipcRenderer.send('toggle-upload-diagnostics', v),
   toggleApprovalSweep: (v) => ipcRenderer.send('toggle-approval-sweep', v),
+  toggleAdvancedMode: (v) => ipcRenderer.send('toggle-advanced-mode', v),
   toggleInstantUiUpdates: (v) => ipcRenderer.send('toggle-instant-ui-updates', v),
   shellReady: () => ipcRenderer.send('ui-shell-ready'),
   shellTyping: (v) => ipcRenderer.send('shell-typing', v),
+  // v1.0.23 tile-view recovery: renderer reports each shown tile body's
+  // real rect + placeholder state so main can position/repair the native
+  // WebContentsView exactly over it (see main.js layoutViews/watchdog).
+  tileRects: (rects) => ipcRenderer.send('tile-rects', rects),
+  testTileDrift: (id) => ipcRenderer.send('test-tile-drift', id), // main honours only with MUSE_MULTI_TEST_HOOKS=1
+  testMinimize: () => ipcRenderer.send('test-minimize'),
+  testRestore: () => ipcRenderer.send('test-restore'),
   onUiUpdated: (cb) => ipcRenderer.on('ui-updated', (_e, d) => cb(d)),
   setApprovalSweepMinutes: (v) => ipcRenderer.send('set-approval-sweep-minutes', v),
   copyText: (t) => ipcRenderer.send('copy-text', t),

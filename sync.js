@@ -26,7 +26,7 @@ const ALLOWED_PROFILE_KEYS = [
   'version', 'updatedAt', 'userId', 'username',
   'accounts', 'priorityOrder', 'pinnedSets', 'layout',
   'alwaysAllow', 'delays', 'templates', 'autoFront', 'soundOn',
-  'approvalSweep', 'approvalSweepMinutes', 'instantUiUpdates',
+  'approvalSweep', 'approvalSweepMinutes', 'instantUiUpdates', 'advancedMode',
   'sleepInactive', 'language', 'theme', 'priorityMode', 'starred',
 ];
 
@@ -46,6 +46,8 @@ function buildProfile(state) {
     username: validUsername(state.username),
     accounts: (state.accounts || []).map(a => ({
       color: a.color, group: a.group || 'Main', id: a.id, name: a.name, partition: a.partition,
+      autoName: a.autoName || null,
+      nameSource: a.nameSource === 'manual' || a.nameSource === 'auto' ? a.nameSource : null,
     })),
     priorityOrder: [...(state.priorityOrder || [])],
     pinnedSets: state.pinnedSets || {},
@@ -57,6 +59,7 @@ function buildProfile(state) {
     approvalSweep: state.approvalSweep !== false,
     approvalSweepMinutes: [1, 2, 5].includes(state.approvalSweepMinutes) ? state.approvalSweepMinutes : 2,
     instantUiUpdates: state.instantUiUpdates !== false,
+    advancedMode: !!state.advancedMode,
     soundOn: state.soundOn !== false,
     sleepInactive: !!state.sleepInactive,
     language: state.language || 'en',
@@ -86,6 +89,10 @@ function sanitizeProfile(profile) {
       id: a.id,
       name: a.name || `Muse ${a.id}`,
       partition: a.partition || `persist:muse-${a.id}`,
+      // v1.0.23 Muse display name (auto-detected) + manual override flag.
+      autoName: typeof a.autoName === 'string' && a.autoName.length <= 40
+        && !a.autoName.includes('@') ? a.autoName : null,
+      nameSource: a.nameSource === 'manual' || a.nameSource === 'auto' ? a.nameSource : null,
     }));
   if (!Array.isArray(clean.priorityOrder)) clean.priorityOrder = clean.accounts.map(a => a.id);
   if (!Array.isArray(clean.alwaysAllow)) clean.alwaysAllow = [];
@@ -95,6 +102,7 @@ function sanitizeProfile(profile) {
   if (typeof clean.approvalSweep !== 'boolean') delete clean.approvalSweep;
   if (![1, 2, 5].includes(clean.approvalSweepMinutes)) delete clean.approvalSweepMinutes;
   if (typeof clean.instantUiUpdates !== 'boolean') delete clean.instantUiUpdates;
+  if (typeof clean.advancedMode !== 'boolean') delete clean.advancedMode;
   return clean;
 }
 

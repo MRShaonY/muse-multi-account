@@ -27,11 +27,13 @@ const I18N = {
     uploadDiagHint: 'The sanitized app log (last 300 lines, emails/tokens removed) uploads to your own Firebase so AiSolution can read it without you relaying lines. A handful of writes a day, free Spark plan.',
     uploadDiagLocal: 'Local login mode: diagnostics log upload needs Firebase login — the log stays on this PC.',
     approvalSweep: 'Periodic approval check', approvalSweepEvery: 'Check Activity/Approvals every',
-    approvalSweepHint: 'Backup: every interval, each Always Allow tile briefly opens Activity/Approvals, approves anything pending, and returns to the chat it was on. Skips while you are typing in that tile.',
+    approvalSweepHint: 'Backup: every interval, each Always Allow tile checks every place — this chat, the bottom-nav approval/history page, side chats, and Activity — approves anything pending (max 5), and returns to the chat it was on. Skips while you are typing in that tile.',
     recentEvents: 'Recent events (date-time | account | event)',
     instantUiUpdates: 'Instant UI updates (no restart)',
     instantUiHint: 'Small UI changes (layout, buttons, text) arrive inside the app without restarting. Bigger engine updates still install and restart by themselves, with no login.',
     uiUpdatedToast: 'UI updated to {version} — no restart needed',
+    advancedMode: 'Advanced',
+    advancedHint: 'Simple mode shows only accounts, Always Allow, layout and updates. Turn on Advanced for priority, comments, companion and other extras.',
   },
   bn: {
     accounts: 'অ্যাকাউন্ট', priorityMode: 'Priority মোড', sets: 'সেট', autoFront: 'Allow এলে অটো সামনে আনবে',
@@ -57,11 +59,13 @@ const I18N = {
     uploadDiagHint: 'পরিষ্কার করা app log (শেষ ৩০০ লাইন, email/token বাদ) আপনার নিজের Firebase-এ upload হবে, যাতে আপনাকে লাইন পাঠাতে না হয় — AiSolution নিজে পড়তে পারবে। দিনে মাত্র কয়েকটা write, free Spark plan।',
     uploadDiagLocal: 'Local login mode: diagnostics log upload-এর জন্য Firebase login লাগবে — log এই PC-তেই থাকবে।',
     approvalSweep: 'নির্দিষ্ট সময় পরপর approval check', approvalSweepEvery: 'Activity/Approvals check করুন প্রতি',
-    approvalSweepHint: 'Backup ব্যবস্থা: নির্দিষ্ট সময় পরপর Always Allow tile নিজে Activity/Approvals খুলে pending approval থাকলে allow দিয়ে আগের chat-এ ফিরে আসবে। ওই tile-এ লিখতে থাকলে তখন যাবে না।',
+    approvalSweepHint: 'Backup ব্যবস্থা: নির্দিষ্ট সময় পরপর Always Allow tile সব জায়গা check করবে — এই chat, bottom-nav approval/history page, side chat আর Activity — pending approval থাকলে allow দিয়ে (সর্বোচ্চ ৫টা) আগের chat-এ ফিরে আসবে। ওই tile-এ লিখতে থাকলে তখন যাবে না।',
     recentEvents: 'সাম্প্রতিক event (তারিখ-সময় | account | event)',
     instantUiUpdates: 'Instant UI update (restart ছাড়া)',
     instantUiHint: 'ছোট UI বদল (layout, button, লেখা) restart ছাড়াই অ্যাপের ভেতরে চলে আসবে। বড় engine update আগের মতোই নিজে install হয়ে restart হবে, login ছাড়া।',
     uiUpdatedToast: 'UI update হয়ে {version} হয়েছে — restart লাগেনি',
+    advancedMode: 'Advanced (বাড়তি সেটিংস)',
+    advancedHint: 'সাধারণ মোডে শুধু অ্যাকাউন্ট, Always Allow, layout আর update দেখাবে। Priority, comment, companion আর বাকি বাড়তি জিনিসের জন্য Advanced চালু করুন।',
   },
   mixed: {
     accounts: 'Accounts', priorityMode: 'Priority মোড', sets: 'Sets', autoFront: 'Allow এলে auto সামনে আনবে',
@@ -87,11 +91,13 @@ const I18N = {
     uploadDiagHint: 'Sanitized app log (শেষ 300 লাইন, email/token বাদ) আপনার নিজের Firebase-এ upload হবে, যাতে AiSolution নিজে পড়তে পারে — আপনাকে লাইন relay করতে হবে না। দিনে কয়েকটা write, free Spark plan।',
     uploadDiagLocal: 'Local login mode: diagnostics log upload-এর জন্য Firebase login লাগবে — log এই PC-তেই থাকবে।',
     approvalSweep: 'Periodic approval check', approvalSweepEvery: 'Activity/Approvals check প্রতি',
-    approvalSweepHint: 'Backup: interval পরপর Always Allow tile নিজে Activity/Approvals খুলে pending থাকলে approve দিয়ে আগের chat-এ ফিরে আসবে। Tile-এ typing করলে skip করবে।',
+    approvalSweepHint: 'Backup: interval পরপর Always Allow tile সব জায়গা check করবে — এই chat, bottom-nav approval/history, side chat আর Activity — pending থাকলে approve দিয়ে (max 5) আগের chat-এ ফিরে আসবে। Tile-এ typing করলে skip করবে।',
     recentEvents: 'Recent events (date-time | account | event)',
     instantUiUpdates: 'Instant UI update (restart ছাড়া)',
     instantUiHint: 'ছোট UI change (layout, button, text) restart ছাড়াই app-এর ভেতরে আসবে। বড় engine update নিজে install + restart হবে, login ছাড়া।',
     uiUpdatedToast: 'UI updated to {version} — restart লাগেনি',
+    advancedMode: 'Advanced',
+    advancedHint: 'Simple mode-এ শুধু accounts, Always Allow, layout আর update দেখাবে। Priority, comments, companion আর extras-এর জন্য Advanced on করুন।',
   },
 };
 const t = (key) => (I18N[state.language] || I18N.en)[key] || I18N.en[key] || key;
@@ -106,7 +112,7 @@ let state = {
   focusedId: 1, history: [], language: 'en', layout: 4, needsAllow: [],
   pinnedSets: { A: null, B: null, C: null }, priorityMode: 'hybrid', priorityOrder: [],
   queue: [], scheduled: [], sleepInactive: false, soundOn: true, starred: [], templates: [], theme: 'dark',
-  viewLoad: {}, autoDownloadUpdates: true, autoInstallUpdates: true, uploadDiagnostics: true, approvalSweep: true, approvalSweepMinutes: 2, instantUiUpdates: true, uiVersion: null, uiSource: 'bundled', lastUiUpdate: null, usageReport: null, update: { status: 'idle', version: null, progress: null, message: '', lastCheckedAt: null },
+  viewLoad: {}, autoDownloadUpdates: true, autoInstallUpdates: true, uploadDiagnostics: true, approvalSweep: true, approvalSweepMinutes: 2, instantUiUpdates: true, advancedMode: false, uiVersion: null, uiSource: 'bundled', lastUiUpdate: null, usageReport: null, update: { status: 'idle', version: null, progress: null, message: '', lastCheckedAt: null },
   diagnostics: { logPath: '', recentLog: [] },
 };
 // Login gate UI state: 'create' (first run) or 'login'. Null = follow the
@@ -130,6 +136,7 @@ const listEl = $('accountList'), gridEl = $('grid'), statusEl = $('status'),
   banner = $('alertBanner'), alertText = $('alertText');
 
 function nameFor(id) { const a = state.accounts.find(x => x.id === id); return a ? a.name : `Muse ${id}`; }
+function baseNameFor(id) { const a = state.accounts.find(x => x.id === id); return (a && a.baseName) || `Muse ${id}`; }
 function colorForId(id) { const a = state.accounts.find(x => x.id === id); return a ? a.color : colorFor(id); }
 function visibleIds() { return state.layout === 1 ? [state.focusedId] : state.priorityOrder.slice(0, state.layout); }
 function colsFor(n) { return n === 1 ? 'cols-1' : n <= 4 ? 'cols-2' : 'cols-3'; }
@@ -153,13 +160,25 @@ function applyI18n() {
   $('nextBtn').textContent = t('next');
   document.querySelectorAll('.lang-switch button').forEach(b => b.classList.toggle('active', b.dataset.lang === state.language));
   document.body.dataset.theme = state.theme;
+  // v1.0.23 Lite/simple mode (default): extras hidden until Advanced.
+  document.body.dataset.uiMode = state.advancedMode ? 'advanced' : 'simple';
+  const advBox = $('advancedModeOn');
+  if (advBox) advBox.checked = !!state.advancedMode;
   $('themeBtn').textContent = state.theme === 'dark' ? '☀ Light' : '☾ Dark';
 }
 
 function renderSidebar() {
   const term = searchTerm.trim().toLowerCase();
   listEl.innerHTML = '';
-  const order = state.priorityOrder.filter(id => !term || nameFor(id).toLowerCase().includes(term));
+  // v1.0.23: Always-Allow-ON accounts automatically top the sidebar
+  // (stable order among themselves). Display order only — priorityOrder
+  // and the shown tiles stay exactly as the user chose them.
+  const order = state.priorityOrder
+    .filter(id => !term || nameFor(id).toLowerCase().includes(term))
+    .map((id, i) => ({ id, i, on: state.alwaysAllow.includes(id) ? 0 : 1 }))
+    .sort((a, b) => a.on - b.on || a.i - b.i)
+    .map(x => x.id);
+  const shownIds = visibleIds();
   $('accCount').textContent = state.accounts.length;
   order.forEach((id, idx) => {
     const a = state.accounts.find(x => x.id === id);
@@ -168,15 +187,17 @@ function renderSidebar() {
     const need = state.needsAllow.includes(id);
     const aa = state.alwaysAllow.includes(id);
     const compact = state.accounts.length > 10;
-    d.className = 'acc' + (id === state.focusedId ? ' active' : '') + (need ? ' needs-allow' : '') + (compact ? ' compact' : '');
+    const hiddenAa = aa && !shownIds.includes(id);
+    d.className = 'acc' + (id === state.focusedId ? ' active' : '') + (need ? ' needs-allow' : '') + (hiddenAa ? ' hidden-aa' : '') + (compact ? ' compact' : '');
+    d.dataset.accountId = String(id);
     d.draggable = true;
     d.innerHTML = `<div class="acc-line1"><span class="dot" style="background:${a.color}"></span>
-      <span class="nm">${a.name}${state.starred.includes(id) ? ' ★' : ''}</span>
-      <span class="st">${need ? 'Allow!' : aa ? 'Always Allow ON' : 'Priority ' + (idx + 1)}</span></div>
+      <span class="nm">${a.name}${a.name !== baseNameFor(id) ? ` <small class="base-name">${baseNameFor(id)}</small>` : ''}${state.starred.includes(id) ? ' ★' : ''}</span>
+      <span class="st">${need ? 'Allow!' : hiddenAa ? 'Hidden · auto-approving' : aa ? 'Always Allow ON' : 'Priority ' + (idx + 1)}</span></div>
       <div class="acc-line2">
       <label class="aa-wrap" title="Always Allow — auto-click Allow after delay"><input type="checkbox" class="aa-check" ${aa ? 'checked' : ''} /><span class="aa-label">${compact ? '' : 'Always Allow'}</span></label>
-      <select class="delay-sel" title="Auto-allow delay (seconds)">${[3, 4, 5].map(s => `<option value="${s}" ${ (state.delays[id] || 5) === s ? 'selected' : ''}>${s}s</option>`).join('')}</select>
-      <button class="mini" title="Star">★</button></div>`;
+      <select class="delay-sel advanced-only" title="Auto-allow delay (seconds)">${[3, 4, 5].map(s => `<option value="${s}" ${ (state.delays[id] || 5) === s ? 'selected' : ''}>${s}s</option>`).join('')}</select>
+      <button class="mini advanced-only" title="Star">★</button></div>`;
     d.onclick = (e) => { if (e.target.closest('.aa-wrap,.delay-sel,.mini')) return; state.focusedId = id; window.museMulti.focusAccount(id); };
     d.querySelector('.aa-check').onchange = (e) => { window.museMulti.toggleAlwaysAllow(id, e.target.checked); };
     d.querySelector('.delay-sel').onchange = (e) => { window.museMulti.setAlwaysAllowDelay(id, Number(e.target.value)); };
@@ -238,7 +259,8 @@ function renderGrid() {
     const vl = loadStateFor(id);
     const tEl = document.createElement('div');
     tEl.className = 'tile' + (need ? ' needs-allow' : '');
-    tEl.innerHTML = `<div class="tile-head"><span class="dot" style="background:${colorForId(id)}"></span><b>${nameFor(id)}</b>
+    tEl.dataset.tileId = String(id);
+    tEl.innerHTML = `<div class="tile-head"><span class="dot" style="background:${colorForId(id)}"></span><b>${nameFor(id)}${nameFor(id) !== baseNameFor(id) ? ` <small class="base-name">${baseNameFor(id)}</small>` : ''}</b>
       <span class="tile-status ${vl.status}" title="${vl.status === 'failed' ? (vl.error || '').replace(/"/g, '&quot;') : ''}">${tileStatusText(vl)}</span>
       <span>${cd !== undefined ? `Auto-allow in ${cd}s… ` : state.noButton && state.noButton[id] ? (state.noButton[id].message || 'No Allow button found — reply in the chat') : need ? 'Allow needed — approve it' : 'muse.ai — separate login'}</span>
       ${cd !== undefined ? '<button data-act="cancel">Cancel auto-allow</button>' : need ? '<button data-act="approve" class="approve">Approve</button>' : ''}
@@ -262,7 +284,46 @@ function renderGrid() {
     tEl.querySelector('.aa-check').onchange = (e) => window.museMulti.toggleAlwaysAllow(id, e.target.checked);
     gridEl.appendChild(tEl);
   });
+  reportTileRects();
 }
+
+// v1.0.23 tile-view recovery: the native WebContentsView must sit exactly
+// over the tile body. Main's old fixed geometry (sidebar/topbar/header
+// constants) drifted from the real CSS, and a view left at zero bounds
+// showed the "Muse is running in this tile." placeholder on a loaded tile
+// (user screenshot 2026-12-14). Report every shown tile body's real rect
+// plus placeholder state on render/resize; main positions the views from
+// these rects and its watchdog repairs any drift. Deduped by signature so
+// state pushes cannot loop.
+let lastTileRectSig = '';
+const placeholderSince = {}; // id -> first time loaded placeholder rendered
+function reportTileRects() {
+  if (!window.museMulti.tileRects) return;
+  const rects = [];
+  document.querySelectorAll('.tile[data-tile-id]').forEach((tEl) => {
+    const id = Number(tEl.dataset.tileId);
+    const body = tEl.querySelector('.tile-body');
+    if (!body) return;
+    const r = body.getBoundingClientRect();
+    const vl = loadStateFor(id);
+    const placeholder = vl.status === 'loaded'
+      && /Muse is running in this tile/.test(body.textContent || '');
+    if (placeholder) { if (!placeholderSince[id]) placeholderSince[id] = Date.now(); }
+    else delete placeholderSince[id];
+    rects.push({
+      id,
+      x: Math.round(r.left), y: Math.round(r.top),
+      width: Math.round(r.width), height: Math.round(r.height),
+      status: vl.status, placeholder,
+      placeholderMs: placeholder ? Date.now() - placeholderSince[id] : 0,
+    });
+  });
+  const sig = rects.map(r => [r.id, r.x, r.y, r.width, r.height, r.status, r.placeholder].join(':')).join('|');
+  if (sig === lastTileRectSig) return;
+  lastTileRectSig = sig;
+  try { window.museMulti.tileRects(rects); } catch {}
+}
+window.addEventListener('resize', () => { lastTileRectSig = ''; reportTileRects(); });
 
 // Update control (v1.0.12): ALWAYS visible in the main-screen top bar,
 // left of the Settings gear — the user asked for the update option on
@@ -502,7 +563,9 @@ function renderDiagnostics() {
   const instHtml = inst
     ? `<div class="diag-sync">Running Muse Multi v${inst.version} · UI ${(state.diagnostics && state.diagnostics.ui && state.diagnostics.ui.uiVersion) || state.uiVersion || inst.version} (${(state.diagnostics && state.diagnostics.ui && state.diagnostics.ui.source) || 'bundled'}) from ${String(inst.installDir || '').replace(/</g, '&lt;')}${inst.writable ? '' : ' (folder not writable)'}${inst.warning ? '<br><b>' + String(inst.warning).replace(/</g, '&lt;') + '</b>' : ''}</div>`
     : '';
-  box.innerHTML = instHtml + sync + `<div class="diag-head"><span>Account</span><span>URL</span><span>Load state</span><span>Last error</span></div>` + rows;
+  const ram = state.diagnostics && state.diagnostics.ram;
+  const ramHtml = ram ? `<div class="diag-sync">RAM: shell ${ram.shellMB == null ? '?' : ram.shellMB}MB · total ${ram.totalMB == null ? '?' : ram.totalMB}MB · ${ram.tiles.map(t => `${t.label} ${t.state} ${t.ramMB == null ? '?' : t.ramMB}MB`).join(' · ')}</div>` : '';
+  box.innerHTML = instHtml + ramHtml + sync + `<div class="diag-head"><span>Account</span><span>URL</span><span>Load state</span><span>Last error</span></div>` + rows;
   const logBox = $('logBox');
   if (logBox) {
     const d = state.diagnostics || {};
@@ -538,14 +601,14 @@ function renderUsageDay(title, day) {
     const aAvg = account.tileLoad && account.tileLoad.count
       ? `${Math.round(account.tileLoad.totalMs / account.tileLoad.count)} ms` : '—';
     const label = String(account.label || '').replace(/</g, '&lt;');
-    return `<div class="usage-row"><b>${label}</b><span>Allow ${ac.allow_detected || 0}</span><span>Countdown ${ac.countdown_started || 0}</span><span>Auto ${ac.auto_approve || ac.auto_allow || 0}</span><span>Always ${always}</span><span>Plain ${(account.autoAllowPaths || {})['plain-allow'] || 0}</span><span>Manual ${ac.manual_approve || 0}</span><span>Failed ${ac.approve_fail || 0}</span><span>Hunt ${ac.approval_hunt_success || 0}/${ac.approval_hunt_fail || 0}</span><span>Return ${ac.return_to_chat_success || 0}/${(ac.return_to_chat_success || 0) + (ac.return_to_chat_fail || 0)}</span><span>Avg load ${aAvg}</span><span>Load failed ${ac.tile_load_fail || 0}</span></div>`;
+    return `<div class="usage-row"><b>${label}</b><span>Allow ${ac.allow_detected || 0}</span><span>Countdown ${ac.countdown_started || 0}</span><span>Auto ${ac.auto_approve || ac.auto_allow || 0}</span><span>Always ${always}</span><span>Plain ${(account.autoAllowPaths || {})['plain-allow'] || 0}</span><span>Manual ${ac.manual_approve || 0}</span><span>Failed ${ac.approve_fail || 0}</span><span>Hunt ${ac.approval_hunt_success || 0}/${ac.approval_hunt_fail || 0}</span><span>Return ${ac.return_to_chat_success || 0}/${(ac.return_to_chat_success || 0) + (ac.return_to_chat_fail || 0)}</span><span>Avg load ${aAvg}</span><span>Load failed ${ac.tile_load_fail || 0}</span><span>Sweep ${ac.approval_sweep_approved || 0}/${ac.approval_sweep_start || 0}</span><span>Bottom-nav ${ac.bottom_nav_sweep || 0}</span><span>Hidden ${ac.hidden_account_approved || 0}/${ac.hidden_account_check || 0}</span><span>Tile recovered ${ac.tile_view_recovered || 0}</span></div>`;
   }).join('');
   // v1.0.19: full event catalog, grouped. Labels are fixed strings from
   // the app (never user/chat content); counts only.
   const groups = [
     ['App', [['Opened', 'app_open'], ['Closed', 'app_close'], ['Login ok', 'login_success'], ['Login failed', 'login_fail'], ['Logout', 'logout'], ['Update-resume login', 'update_resume_login'], ['Crashes/hangs', 'crash_or_hang']]],
     ['Tiles and accounts', [['Loaded', 'tile_load_success'], ['Load failed', 'tile_load_fail'], ['Reloads', 'tile_reload'], ['Accounts added', 'account_added'], ['Accounts removed', 'account_removed'], ['Layout changes', 'layout_changed'], ['Fullscreen in', 'fullscreen_enter'], ['Fullscreen out', 'fullscreen_exit'], ['Tile focus', 'tile_focus']]],
-    ['Allow', [['Toggle ON', 'toggle_on'], ['Toggle OFF', 'toggle_off'], ['Allow All ON', 'always_allow_all_on'], ['Allow All OFF', 'always_allow_all_off'], ['Delay changes', 'delay_changed'], ['Detected', 'allow_detected'], ['Countdowns', 'countdown_started'], ['Cancelled', 'countdown_cancelled'], ['Auto-approved', 'auto_approve'], ['Manual', 'manual_approve'], ['Approve failed', 'approve_fail'], ['Click ineffective', 'click_ineffective'], ['Click retries', 'click_retry'], ['Hunts started', 'approval_hunt_start'], ['Hunts found', 'approval_hunt_success'], ['Hunts failed', 'approval_hunt_fail'], ['Sweeps started', 'approval_sweep_start'], ['Sweep approved', 'approval_sweep_approved'], ['Sweeps none', 'approval_sweep_none'], ['Sweeps aborted', 'approval_sweep_abort'], ['Return OK', 'return_to_chat_success'], ['Return failed', 'return_to_chat_fail']]],
+    ['Allow', [['Toggle ON', 'toggle_on'], ['Toggle OFF', 'toggle_off'], ['Allow All ON', 'always_allow_all_on'], ['Allow All OFF', 'always_allow_all_off'], ['Delay changes', 'delay_changed'], ['Detected', 'allow_detected'], ['Countdowns', 'countdown_started'], ['Cancelled', 'countdown_cancelled'], ['Auto-approved', 'auto_approve'], ['Manual', 'manual_approve'], ['Approve failed', 'approve_fail'], ['Click ineffective', 'click_ineffective'], ['Click retries', 'click_retry'], ['Hunts started', 'approval_hunt_start'], ['Hunts found', 'approval_hunt_success'], ['Hunts failed', 'approval_hunt_fail'], ['Sweeps started', 'approval_sweep_start'], ['Sweep approved', 'approval_sweep_approved'], ['Sweeps none', 'approval_sweep_none'], ['Sweeps aborted', 'approval_sweep_abort'], ['Bottom-nav checks', 'bottom_nav_sweep'], ['Hidden checks', 'hidden_account_check'], ['Hidden approved', 'hidden_account_approved'], ['Tile views recovered', 'tile_view_recovered'], ['Return OK', 'return_to_chat_success'], ['Return failed', 'return_to_chat_fail']]],
     ['Update', [['Checks', 'update_check'], ['Check failed', 'update_check_fail'], ['Available', 'update_available'], ['Download started', 'update_download_start'], ['Download OK', 'update_download_success'], ['Download failed', 'update_download_fail'], ['Countdowns', 'update_countdown'], ['Install started', 'update_install_start'], ['Install OK', 'update_install_success'], ['Install failed', 'update_install_fail'], ['Blocked (not writable)', 'update_blocked_not_writable'], ['Heartbeat aborts', 'heartbeat_abort'], ['UI checks', 'ui_update_check'], ['UI downloaded', 'ui_update_downloaded'], ['UI applied', 'ui_update_applied'], ['UI failed', 'ui_update_failed'], ['UI rollbacks', 'ui_update_rollback']]],
     ['Sync and diagnostics', [['Profile sync OK', 'profile_sync_success'], ['Profile sync failed', 'profile_sync_fail'], ['Diagnostics upload OK', 'diagnostics_upload_success'], ['Diagnostics upload failed', 'diagnostics_upload_fail'], ['Event summary uploads', 'event_summary_upload']]],
     ['Companion', [['Connections', 'companion_connect'], ['Commands', 'companion_command']]],
@@ -674,6 +737,7 @@ $('autoDownloadUpdatesOn').onchange = (e) => window.museMulti.toggleAutoDownload
 $('autoInstallUpdatesOn').onchange = (e) => window.museMulti.toggleAutoInstallUpdates(e.target.checked);
 $('uploadDiagnosticsOn').onchange = (e) => window.museMulti.toggleUploadDiagnostics(e.target.checked);
 $('approvalSweepOn').onchange = (e) => window.museMulti.toggleApprovalSweep(e.target.checked);
+if ($('advancedModeOn')) $('advancedModeOn').onchange = (e) => window.museMulti.toggleAdvancedMode(e.target.checked);
 $('approvalSweepMinutes').onchange = (e) => window.museMulti.setApprovalSweepMinutes(Number(e.target.value));
 $('instantUiUpdatesOn').onchange = (e) => window.museMulti.toggleInstantUiUpdates(e.target.checked);
 $('copyTileScanBtn').onclick = async () => {

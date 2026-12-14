@@ -1,4 +1,4 @@
-// Muse Multi v1.0.20 — local event counting + timestamped event log.
+// Muse Multi v1.0.23 — local event counting + timestamped event log.
 //
 // Counts only, plus the user's own account labels (for example "Muse 1")
 // so the report can break approvals down per account. This module has no
@@ -25,7 +25,7 @@ const EVENT_GROUPS = [
   { name: 'Tiles and accounts', keys: [
     'tile_load_success', 'tile_load_fail', 'tile_reload',
     'account_added', 'account_removed', 'layout_changed',
-    'fullscreen_enter', 'fullscreen_exit', 'tile_focus',
+    'fullscreen_enter', 'fullscreen_exit', 'tile_focus', 'tile_view_recovered',
   ] },
   { name: 'Allow', keys: [
     'toggle_on', 'toggle_off', 'always_allow_all_on', 'always_allow_all_off',
@@ -35,7 +35,8 @@ const EVENT_GROUPS = [
     'click_ineffective', 'click_retry', 'approval_hunt_start',
     'approval_hunt_success', 'approval_hunt_fail',
     'approval_sweep_start', 'approval_sweep_approved',
-    'approval_sweep_none', 'approval_sweep_abort',
+    'approval_sweep_none', 'approval_sweep_abort', 'bottom_nav_sweep',
+    'hidden_account_check', 'hidden_account_approved',
     'return_to_chat_success', 'return_to_chat_fail',
   ] },
   { name: 'Update', keys: [
@@ -66,14 +67,15 @@ const DELAY_VALUES = ['3', '4', '5'];
 const COMPANION_COMMANDS = ['allow', 'always_allow', 'always_allow_all', 'comment', 'other'];
 const ACCOUNT_COUNT_KEYS = [
   'tile_load_success', 'tile_load_fail', 'tile_reload', 'layout_changed',
-  'fullscreen_enter', 'fullscreen_exit', 'tile_focus',
+  'fullscreen_enter', 'fullscreen_exit', 'tile_focus', 'tile_view_recovered',
   'toggle_on', 'toggle_off', 'delay_changed', 'allow_detected',
   'countdown_started', 'countdown_cancelled', 'auto_approve', 'auto_allow',
   'auto_allow_fail', 'manual_approve', 'manual_approve_fail', 'approve_fail',
   'click_ineffective', 'click_retry', 'approval_hunt_start',
   'approval_hunt_success', 'approval_hunt_fail',
   'approval_sweep_start', 'approval_sweep_approved',
-  'approval_sweep_none', 'approval_sweep_abort',
+  'approval_sweep_none', 'approval_sweep_abort', 'bottom_nav_sweep',
+  'hidden_account_check', 'hidden_account_approved',
   'return_to_chat_success', 'return_to_chat_fail', 'companion_command',
 ];
 const MAX_DAYS_KEPT = 30;
@@ -519,6 +521,7 @@ const LABELS = {
   fullscreen_enter: 'Fullscreen tile entered',
   fullscreen_exit: 'Fullscreen tile exited',
   tile_focus: 'Tiles focused',
+  tile_view_recovered: 'Tile views recovered (bounds/visibility drift fixed)',
   toggle_on: 'Always Allow turned ON (per account)',
   toggle_off: 'Always Allow turned OFF (per account)',
   always_allow_all_on: 'Always Allow All turned ON',
@@ -542,6 +545,9 @@ const LABELS = {
   approval_sweep_approved: 'Approvals approved by periodic sweep',
   approval_sweep_none: 'Periodic sweeps found nothing pending',
   approval_sweep_abort: 'Periodic sweeps aborted',
+  bottom_nav_sweep: 'Bottom-nav approval/history checks',
+  hidden_account_check: 'Hidden Always-Allow account checks (rotation)',
+  hidden_account_approved: 'Hidden account approvals (background)',
   return_to_chat_success: 'Returned to chat',
   return_to_chat_fail: 'Could not return to chat',
   update_check: 'Update checks',

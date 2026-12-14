@@ -1,4 +1,4 @@
-// Muse Multi v1.0.20 — Windows Electron app.
+// Muse Multi v1.0.23 — Windows Electron app.
 // One isolated WebContentsView per Muse account, each with its own session
 // partition persist:muse-<id>. Logins live in the partition (Electron
 // userData), NOT in the app folder, so updating the app never logs anyone out.
@@ -50,6 +50,11 @@ function loadAccounts() {
         partition: a.partition || `persist:muse-${a.id}`,
         color: a.color || PALETTE[(a.id - 1) % PALETTE.length],
         group: a.group || 'Main', needsAllow: false,
+        autoName: typeof a.autoName === 'string' ? a.autoName : null,
+        // A pre-existing non-generic name was set by the user: manual wins.
+        nameSource: a.nameSource === 'manual' || a.nameSource === 'auto'
+          ? a.nameSource
+          : (a.name && a.name !== `Muse ${a.id}` ? 'manual' : null),
       }))
       .sort((x, y) => x.id - y.id);
   } catch { return defaultAccounts(10); }
@@ -58,7 +63,7 @@ const ACCOUNTS = loadAccounts();
 function saveAccounts() {
   try {
     fs.writeFileSync(accountsFilePath(), JSON.stringify({
-      accounts: ACCOUNTS.map(a => ({ color: a.color, group: a.group, id: a.id, name: a.name, partition: a.partition })),
+      accounts: ACCOUNTS.map(a => ({ autoName: a.autoName || null, color: a.color, group: a.group, id: a.id, name: a.name, nameSource: a.nameSource || null, partition: a.partition })),
       note: 'Names, groups and colors only. No passwords, no cookies, no tokens in this repo. New accounts get the next id and partition persist:muse-<id>.',
     }, null, 2));
   } catch (e) { console.error('saveAccounts failed', e); }
@@ -96,6 +101,7 @@ let uploadDiagnostics = true; // v1.0.16: sanitized log tail auto-uploads to Fir
 let approvalSweep = true; // v1.0.20: periodic Approval/Activity sweep backup (user request)
 let approvalSweepMinutes = 2; // 1 | 2 | 5
 let instantUiUpdates = true; // v1.0.22: restart-free UI bundle updates (kill switch in Settings)
+let advancedMode = false; // v1.0.23 Lite/simple mode: default simple UI (accounts + Always Allow + layout + update); Advanced toggle reveals extras
 // v1.0.22 UI bundle state: bundled renderer counts as UI = app version;
 // a cached bundle in userData/ui-bundle/<uiVersion> wins when valid.
 let activeUiVersion = null; // null until resolved at window creation
@@ -109,6 +115,11 @@ const UI_SWAP_DEFER_MAX_MS = Number(process.env.MUSE_MULTI_UI_DEFER_MAX_MS) || 3
 const UI_ACK_TIMEOUT_MS = Number(process.env.MUSE_MULTI_UI_ACK_MS) || 10000; // test hook
 let tileScanLatest = {}; // v1.0.16 id -> { at, line, indicator, ... } latest tile-scan evidence
 let diagUploadStatus = '';
+// v1.0.23 diagnostics gap fix: persisted last-upload / last-seen-version
+// so app-entered, resume, version-change and stale (>1h) uploads fire
+// across restarts and are not suppressed by debounce/change-hash.
+let diagState = { lastUploadAt: 0, lastSeenVersion: null, lastHash: null, pending: false };
+let diagVersionChanged = false;
 let diagLastUploadAt = 0;
 let diagLastHash = null;
 let diagUploadTimer = null; // pending debounced/rate-capped upload
@@ -190,6 +201,17 @@ let huntLastAt = {}; // id -> { strong, weak } last approval-hunt timestamps (co
 let huntReturnLock = {}; // id -> { href } original chat a hunt must return to (capture must not overwrite)
 let huntWeakSig = {}; // id -> last weak-indicator label set a hunt ran for
 let returnInProgress = new Set(); // ids currently returning to chat after an approve
+// v1.0.23 tile-view recovery: renderer-reported tile-body rects, the
+// bounds/visibility main last asserted per view, and watchdog state. A
+// shown loaded tile whose view drifted to zero/wrong bounds showed the
+// "Muse is running in this tile." placeholder (user screenshot
+// 2026-12-14, Muse 2) — the watchdog repairs that within ~10s.
+let rendererTileRects = new Map(); // id -> {x,y,width,height,status,placeholder,placeholderMs,at}
+let expectedTileViews = new Map(); // id -> {bounds, visible}
+let tileViewWatchdogTimer = null;
+let tileRecoverLogAt = {}; // id -> last [tile-view] recover log (throttle)
+let tileRepaintAt = {}; // id -> last silent repaint nudge
+let bottomNavLabelsLogged = new Set(); // id+labels signature, once per distinct set
 let autoFocusedForAllow = {}; // id -> { layout } — the layout the app itself
 // replaced when it auto-brought this tile to the front for an Allow
 // (handleAllow + autoFront). Only an app-triggered focus is recorded, so
@@ -408,7 +430,7 @@ function consumeResumeToken() {
 function currentProfile() {
   return buildProfile({
     accounts: ACCOUNTS, alwaysAllow: [...alwaysAllow], autoFront, delays,
-    approvalSweep, approvalSweepMinutes, instantUiUpdates,
+    approvalSweep, approvalSweepMinutes, instantUiUpdates, advancedMode,
     language, layout, pinnedSets, priorityMode, priorityOrder,
     sleepInactive, soundOn, starred: [...starred], templates, theme,
     userId: firebaseSession ? firebaseSession.uid : loginId,
@@ -421,8 +443,18 @@ function applyDownloadedProfile(profile) {
     // Replace the account list in place (ACCOUNTS is const). Partitions
     // come from the profile and stay persist:muse-<id> — renaming one
     // would log that account out, so they are carried over exactly.
+    const localManual = new Map(ACCOUNTS
+      .filter(a => a.nameSource === 'manual').map(a => [a.id, a.name]));
     ACCOUNTS.length = 0;
-    for (const a of clean.accounts) ACCOUNTS.push({ ...a, needsAllow: false });
+    for (const a of clean.accounts) {
+      const acc = { ...a, needsAllow: false };
+      // Manual rename wins over a synced auto/default name.
+      if (localManual.has(acc.id) && acc.nameSource !== 'manual') {
+        acc.name = localManual.get(acc.id);
+        acc.nameSource = 'manual';
+      }
+      ACCOUNTS.push(acc);
+    }
     saveAccounts();
   }
   const known = new Set(ACCOUNTS.map(a => a.id));
@@ -438,6 +470,7 @@ function applyDownloadedProfile(profile) {
   if (typeof clean.approvalSweep === 'boolean') approvalSweep = clean.approvalSweep;
   if ([1, 2, 5].includes(clean.approvalSweepMinutes)) approvalSweepMinutes = clean.approvalSweepMinutes;
   if (typeof clean.instantUiUpdates === 'boolean') instantUiUpdates = clean.instantUiUpdates;
+  if (typeof clean.advancedMode === 'boolean') advancedMode = clean.advancedMode;
   soundOn = clean.soundOn !== false;
   sleepInactive = !!clean.sleepInactive;
   if (clean.language) language = clean.language;
@@ -546,7 +579,7 @@ async function syncProfileOnLogin() {
 // issuer/subject message (v1.0.5). Background accounts load when first
 // shown; once loaded they stay loaded (background-throttled).
 // Statuses: 'sleeping' (not shown yet) → 'loading' → 'loaded' | 'failed'.
-let viewLoad = new Map(); // id -> { status, error, everLoaded, url, lastError, certInfo, loadGen, loadStartedAt }
+let viewLoad = new Map(); // id -> { status, error, everLoaded, url, lastError, certInfo, loadGen, loadStartedAt, loadedAt }
 function viewLoadState(id) {
   return viewLoad.get(id) || { certInfo: null, error: null, everLoaded: false, lastError: null, loadGen: 0, loadStartedAt: null, status: 'sleeping', url: '' };
 }
@@ -558,6 +591,7 @@ function setViewLoad(id, status, error, failKind) {
     error: error || null,
     everLoaded: prev.everLoaded || status === 'loaded',
     loadStartedAt: terminal ? null : prev.loadStartedAt,
+    loadedAt: status === 'loaded' ? (prev.status === 'loaded' && prev.loadedAt ? prev.loadedAt : Date.now()) : null,
     status,
   });
   if (terminal && prev.status === 'loading' && prev.loadStartedAt) {
@@ -632,6 +666,7 @@ function syncTileLoading() {
   for (const id of visibleIds()) {
     if (viewLoadState(id).status === 'sleeping') startLoad(id);
   }
+  ensureHiddenAlwaysAllowViews('sync');
   pushState();
   layoutViews();
 }
@@ -876,6 +911,7 @@ function applyStateObject(s) {
   if (typeof s.approvalSweep === 'boolean') approvalSweep = s.approvalSweep;
   if ([1, 2, 5].includes(s.approvalSweepMinutes)) approvalSweepMinutes = s.approvalSweepMinutes;
   if (typeof s.instantUiUpdates === 'boolean') instantUiUpdates = s.instantUiUpdates;
+  if (typeof s.advancedMode === 'boolean') advancedMode = s.advancedMode;
   // v1.0.5: the old optional PIN is gone (superseded by the mandatory
   // login gate). A pinHash left in an older state file is simply ignored
   // here and dropped on the next save; accounts/settings are untouched.
@@ -910,7 +946,7 @@ function saveState() {
     const data = JSON.stringify({
       activity, alwaysAllow: [...alwaysAllow], autoFront, delays, history,
       language, layout, pinnedSets, priorityMode, priorityOrder,
-      autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, instantUiUpdates, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
+      autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, instantUiUpdates, advancedMode, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
     }, null, 2);
     const tmp = statePath() + '.tmp';
     fs.writeFileSync(tmp, data);
@@ -962,37 +998,136 @@ function statePayload() {
       auth: authPayload(), delays: {}, focusedId, history: [], language, layout,
       needsAllow: [], noButton: {}, pinnedSets: { A: null, B: null, C: null },
       priorityMode, priorityOrder: [], queue: [], scheduled: [], sleepInactive,
-      autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, instantUiUpdates, soundOn, starred: [], templates: [], theme, update: updateState, usageReport: null, version: app.getVersion(), uiVersion: currentUiVersion(), uiSource: activeUiSource, lastUiUpdate, viewLoad: {}, diagnostics: { logPath: '', recentLog: [], tileScan: {}, uploadStatus: '', ui: uiDiagnostics() },
+      autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, instantUiUpdates, advancedMode, soundOn, starred: [], templates: [], theme, update: updateState, usageReport: null, version: app.getVersion(), uiVersion: currentUiVersion(), uiSource: activeUiSource, lastUiUpdate, viewLoad: {}, diagnostics: { logPath: '', recentLog: [], tileScan: {}, uploadStatus: '', ui: uiDiagnostics(), ram: null },
     };
   }
   return {
-    accounts: ACCOUNTS.map(a => ({ color: a.color, group: a.group, id: a.id, name: a.name, partition: a.partition })),
+    accounts: ACCOUNTS.map(a => ({ autoName: a.autoName || null, baseName: `Muse ${a.id}`, color: a.color, group: a.group, id: a.id, name: accountDisplayName(a), nameSource: a.nameSource || null, partition: a.partition })),
     activity, allowDebug, alwaysAllow: [...alwaysAllow], autoAllowLog: autoAllowLog.slice(-20), autoFront,
     auth: authPayload(),
     delays, focusedId, history: history.slice(0, 30), language, layout,
     needsAllow: ACCOUNTS.filter(a => a.needsAllow).map(a => a.id),
     noButton,
     pinnedSets, priorityMode, priorityOrder, queue: queue.map(q => ({ at: q.at, id: q.id, snoozedUntil: q.snoozedUntil })),
-    autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, instantUiUpdates, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
+    autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, instantUiUpdates, advancedMode, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
     update: updateState,
     usageReport: usageReportPayload(),
     version: app.getVersion(),
     uiVersion: currentUiVersion(), uiSource: activeUiSource, lastUiUpdate,
-    diagnostics: { install: installInfo(), logPath: logFilePath(), recentLog: recentLogLines.slice(-30), tileScan: tileScanLatest, uploadStatus: diagUploadStatus, ui: uiDiagnostics() },
+    diagnostics: { install: installInfo(), logPath: logFilePath(), recentLog: recentLogLines.slice(-30), tileScan: tileScanLatest, uploadStatus: diagUploadStatus, ui: uiDiagnostics(), ram: lastRamMetrics },
     viewLoad: Object.fromEntries([...viewLoad.entries()].map(([id, v]) => [id, { certInfo: v.certInfo, error: v.error, lastError: v.lastError, status: v.status, url: v.url }])),
   };
 }
 function pushState() { if (win) win.webContents.send('state', statePayload()); }
 
-function layoutViews() {
+// --------------------------------- hidden Always-Allow accounts
+// v1.0.23 (user requirement 2026-12-14): layout shows 4, but Muse 6-10
+// with Always Allow ON are not on screen — they must still auto-approve,
+// including while the app is minimized/covered and he works in Chrome.
+// Mechanism: hidden ON accounts get LIVE offscreen WebContentsViews
+// (full-size bounds parked off-window, backgroundThrottling false, so
+// preload detection + countdown work in seconds), created staggered
+// (RAM guard: only ON accounts, one load every few seconds). The
+// periodic full-coverage sweep rotates hidden ON accounts in groups
+// of 4, one group per periodic-check interval, so each hidden account
+// is checked at least every ~4-6 min (weak-indicator accounts are
+// swept immediately, bypassing rotation). Shown tiles/layout are
+// never touched; hidden views never steal focus.
+const HIDDEN_OFFSCREEN_BOUNDS = { x: -1400, y: 0, width: 1000, height: 750 };
+const HIDDEN_LOAD_STAGGER_MS = Number(process.env.MUSE_MULTI_HIDDEN_STAGGER_MS) || 3000;
+const HIDDEN_SWEEP_STAGGER_MS = Number(process.env.MUSE_MULTI_HIDDEN_SWEEP_STAGGER_MS) || 10000;
+let hiddenCreatedViews = new Set(); // ids whose view exists only for hidden auto-approve
+let hiddenLoadTimers = new Map(); // id -> timer
+let hiddenRotationIndex = 0;
+let hiddenRotationNextAt = 0;
+let hiddenFailedRetryAt = {}; // id -> last failed-load retry
+function isHiddenAccount(id) {
+  return loggedIn && !visibleIds().includes(id);
+}
+function hiddenAlwaysAllowIds() {
+  const shown = visibleIds();
+  return ACCOUNTS.filter(a => alwaysAllow.has(a.id) && !shown.includes(a.id)).map(a => a.id);
+}
+function ensureHiddenAlwaysAllowViews(reason) {
+  if (!loggedIn) return;
+  const hidden = hiddenAlwaysAllowIds();
+  hidden.forEach((id, i) => {
+    const st = viewLoadState(id).status;
+    if (views.has(id) && st !== 'sleeping') {
+      if (st === 'failed' && Date.now() - (hiddenFailedRetryAt[id] || 0) > 5 * 60 * 1000) {
+        hiddenFailedRetryAt[id] = Date.now();
+        const acc = ACCOUNTS.find(a => a.id === id);
+        logEvent('hidden-account', id, `check ${acc ? acc.name : 'Muse ' + id}: hidden view load failed — retrying load in background`);
+        startLoad(id, true);
+      }
+      return;
+    }
+    if (hiddenLoadTimers.has(id)) return;
+    const timer = setTimeout(() => {
+      hiddenLoadTimers.delete(id);
+      if (!loggedIn || !alwaysAllow.has(id) || visibleIds().includes(id)) return;
+      hiddenCreatedViews.add(id);
+      const acc = ACCOUNTS.find(a => a.id === id);
+      logEvent('hidden-account', id,
+        `check ${acc ? acc.name : 'Muse ' + id}: loading live offscreen view for hidden Always-Allow account (${reason || 'ensure'})`);
+      startLoad(id);
+      layoutViews({ push: false });
+      // First rotation check soon after load, not a full interval later.
+      if (!hiddenRotationNextAt || hiddenRotationNextAt > Date.now() + 15000) {
+        hiddenRotationNextAt = Date.now() + 15000;
+      }
+    }, i * HIDDEN_LOAD_STAGGER_MS);
+    if (timer.unref) timer.unref();
+    hiddenLoadTimers.set(id, timer);
+  });
+  // RAM guard cleanup: a view created only for hidden auto-approve is
+  // destroyed when Always Allow turns OFF while still hidden (login
+  // stays in its partition; showing it later reloads it).
+  for (const id of [...hiddenCreatedViews]) {
+    if (visibleIds().includes(id)) { hiddenCreatedViews.delete(id); continue; }
+    if (!alwaysAllow.has(id)) {
+      hiddenCreatedViews.delete(id);
+      if (hiddenLoadTimers.has(id)) { clearTimeout(hiddenLoadTimers.get(id)); hiddenLoadTimers.delete(id); }
+      removeView(id);
+      viewLoad.delete(id);
+      const acc = ACCOUNTS.find(a => a.id === id);
+      logEvent('hidden-account', id, `${acc ? acc.name : 'Muse ' + id}: Always Allow OFF — hidden offscreen view closed (RAM guard)`);
+    }
+  }
+}
+
+// v1.0.23: expected bounds for one shown tile — the renderer's real
+// tile-body rect when fresh (exact CSS geometry), else the old computed
+// grid geometry as fallback (first paint before the renderer reports,
+// or a stale report after a resize the renderer has not caught up with).
+function expectedTileBounds(id, idx, cols, rows, w, h) {
+  const r = rendererTileRects.get(id);
+  if (r && Date.now() - r.at < 30000 && r.width >= 80 && r.height >= 80
+      && r.x >= 0 && r.y >= 0 && r.x + r.width <= w + 2 && r.y + r.height <= h + 2) {
+    return { x: r.x, y: r.y, width: r.width, height: r.height };
+  }
+  const cw = Math.floor((w - SIDEBAR_W) / cols);
+  const ch = Math.floor((h - TOPBAR_H) / rows);
+  const col = idx % cols;
+  const row = Math.floor(idx / cols);
+  return {
+    height: Math.max(0, ch - TILE_HEADER_H),
+    width: cw,
+    x: SIDEBAR_W + col * cw,
+    y: TOPBAR_H + row * ch + TILE_HEADER_H,
+  };
+}
+function boundsDrifted(actual, expected) {
+  if (!actual || !expected) return true;
+  return Math.abs(actual.x - expected.x) > 1 || Math.abs(actual.y - expected.y) > 1
+    || Math.abs(actual.width - expected.width) > 1
+    || Math.abs(actual.height - expected.height) > 1;
+}
+function layoutViews(opts) {
   if (!win) return;
   const [w, h] = win.getContentSize();
   const ids = visibleIds();
   const { cols, rows } = gridDims(ids.length);
-  const areaW = w - SIDEBAR_W;
-  const areaH = h - TOPBAR_H;
-  const cw = Math.floor(areaW / cols);
-  const ch = Math.floor(areaH / rows);
   for (const acc of ACCOUNTS) {
     const v = views.get(acc.id);
     if (!v) continue;
@@ -1004,30 +1139,144 @@ function layoutViews() {
     // the Settings modal is open (a WebContentsView sits on top of ALL
     // renderer DOM and would cover the modal). Before login no views
     // exist at all.
+    // v1.0.23: bounds come from the renderer's tile-body rects (exact),
+    // visibility is asserted with setVisible as well as zero bounds, and
+    // what was asserted is remembered so the watchdog can spot drift.
     const st = viewLoadState(acc.id).status;
+    // v1.0.23 hidden Always-Allow account: live offscreen view (full
+    // size, parked off-window) so detection/sweep approve in background.
+    // Never covers the Settings modal (x is off-window), never focused.
+    if (idx === -1 && loggedIn && alwaysAllow.has(acc.id)
+        && st !== 'failed' && st !== 'sleeping') {
+      try { v.setVisible(true); } catch {}
+      try { v.setBounds(HIDDEN_OFFSCREEN_BOUNDS); } catch {}
+      expectedTileViews.set(acc.id, { bounds: HIDDEN_OFFSCREEN_BOUNDS, visible: true, hidden: true });
+      try { v.webContents.setBackgroundThrottling(false); } catch {}
+      continue;
+    }
     if (idx === -1 || settingsOpen || !loggedIn || st === 'failed' || st === 'sleeping') {
-      v.setBounds({ x: 0, y: 0, width: 0, height: 0 });
+      const zero = { x: 0, y: 0, width: 0, height: 0 };
+      try { v.setBounds(zero); } catch {}
+      try { v.setVisible(false); } catch {}
+      expectedTileViews.set(acc.id, { bounds: zero, visible: false });
       // v1.0.14 background requirement: a SHOWN tile keeps detecting and
       // auto-allowing while the app window is minimized, fully covered
       // by another app, or unfocused — and while Settings is open (the
       // view is only bounds-hidden so it does not cover the modal).
       // Throttling stays ON only for tiles that are not shown, failed,
       // or sleeping (documented: background accounts do not auto-allow).
-      const keepDetecting = settingsOpen && idx !== -1 && loggedIn && st !== 'failed' && st !== 'sleeping';
-      try { v.webContents.setBackgroundThrottling(!keepDetecting); } catch {}
+      // v1.0.23: backgroundThrottling false EVERYWHERE (shell + all
+      // tiles incl. hidden/settings-covered) so detection, countdowns
+      // and sweeps run while minimized/covered. Main-process timers
+      // (sweep/tile-scan/watchdog) are not renderer-dependent either.
+      try { v.webContents.setBackgroundThrottling(false); } catch {}
       continue;
     }
-    const col = idx % cols;
-    const row = Math.floor(idx / cols);
-    v.setBounds({
-      height: ch - TILE_HEADER_H,
-      width: cw,
-      x: SIDEBAR_W + col * cw,
-      y: TOPBAR_H + row * ch + TILE_HEADER_H,
-    });
+    const bounds = expectedTileBounds(acc.id, idx, cols, rows, w, h);
+    try { v.setVisible(true); } catch {}
+    try { v.setBounds(bounds); } catch {}
+    expectedTileViews.set(acc.id, { bounds, visible: true });
     try { v.webContents.setBackgroundThrottling(false); } catch {}
   }
-  pushState();
+  if (!opts || opts.push !== false) pushState();
+}
+
+// v1.0.23 tile-view recovery. Re-assert one shown tile's bounds +
+// visibility and nudge a repaint (bounds reset + visibility toggle;
+// focus/blur cycle only when this tile holds focus, so recovery never
+// steals focus from the shell or another tile). Logs [tile-view] and
+// counts tile_view_recovered only when something was actually wrong:
+// bounds drifted from expected, or a loaded (>5s) tile's placeholder
+// was exposed because the view did not cover its tile body. A silent
+// repaint nudge after sweep/hunt/layout/update is not counted.
+function recoverTileView(id, reason, forceRepaint) {
+  if (!win || !loggedIn || settingsOpen) return false;
+  const view = views.get(id);
+  if (!view || !visibleIds().includes(id)) return false;
+  const st = viewLoadState(id);
+  if (st.status === 'failed' || st.status === 'sleeping') return false;
+  const [w, h] = win.getContentSize();
+  const ids = visibleIds();
+  const { cols, rows } = gridDims(ids.length);
+  const expected = expectedTileBounds(id, ids.indexOf(id), cols, rows, w, h);
+  let actual = null;
+  try { actual = view.getBounds(); } catch {}
+  const drift = boundsDrifted(actual, expected);
+  const rect = rendererTileRects.get(id);
+  const loadedMs = st.status === 'loaded' && st.loadedAt ? Date.now() - st.loadedAt : 0;
+  const placeholderExposed = !!(rect && rect.placeholder && loadedMs > 5000
+    && (drift || !actual || actual.width < 80 || actual.height < 80));
+  if (!drift && !forceRepaint && !placeholderExposed) {
+    try { view.setVisible(true); } catch {} // visibility re-assert (no getter exists)
+    return false;
+  }
+  const wasFocused = (() => { try { return view.webContents.isFocused(); } catch { return false; } })();
+  try { view.setVisible(false); } catch {}
+  try { view.setBounds({ ...expected, height: Math.max(1, expected.height - 1) }); } catch {}
+  try { view.setBounds(expected); } catch {}
+  try { view.setVisible(true); } catch {}
+  expectedTileViews.set(id, { bounds: expected, visible: true });
+  try { view.webContents.setBackgroundThrottling(false); } catch {}
+  if (wasFocused) {
+    // Focus/blur cycle to force a repaint, ending focused on this tile.
+    try { win.webContents.focus(); } catch {}
+    try { view.webContents.focus(); } catch {}
+  }
+  tileRepaintAt[id] = Date.now();
+  if (drift || placeholderExposed) {
+    const now = Date.now();
+    if (now - (tileRecoverLogAt[id] || 0) > 30000) {
+      tileRecoverLogAt[id] = now;
+      recordEvent('tile_view_recovered', id, String(reason || 'watchdog').slice(0, 40));
+      const acc = ACCOUNTS.find(a => a.id === id);
+      logEvent('tile-view', id,
+        `recover ${acc ? acc.name : 'Muse ' + id} (${reason || 'watchdog'}): bounds `
+        + `${actual ? `${actual.x},${actual.y} ${actual.width}x${actual.height}` : 'unknown'} -> `
+        + `${expected.x},${expected.y} ${expected.width}x${expected.height}, setVisible(true)`
+        + `${placeholderExposed ? ', placeholder was exposed on a loaded tile' : ''}`);
+    }
+    return true;
+  }
+  return false;
+}
+function recoverAllTileViews(reason, forceRepaint) {
+  if (!loggedIn) return;
+  layoutViews({ push: false });
+  for (const id of visibleIds()) recoverTileView(id, reason, forceRepaint);
+}
+// Watchdog: every 10s compare each shown tile's actual bounds with the
+// expected rect and repair drift; a loaded tile whose placeholder is
+// exposed (>5s) gets the same recovery. Also a silent repaint nudge at
+// most once a minute per shown loaded tile (bounds reset only, no focus
+// steal) so a view that stopped painting without drifting recovers too.
+const TILE_WATCHDOG_MS = Number(process.env.MUSE_MULTI_TILE_WATCHDOG_MS) || 10000;
+function startTileViewWatchdog() {
+  if (tileViewWatchdogTimer) return;
+  tileViewWatchdogTimer = setInterval(() => {
+    if (!loggedIn || settingsOpen || !win) return;
+    for (const id of visibleIds()) {
+      const view = views.get(id);
+      if (!view) continue;
+      const st = viewLoadState(id);
+      if (st.status === 'failed' || st.status === 'sleeping') continue;
+      const expected = expectedTileViews.get(id);
+      let actual = null;
+      try { actual = view.getBounds(); } catch {}
+      const drift = !expected || !expected.visible || boundsDrifted(actual, expected.bounds);
+      const rect = rendererTileRects.get(id);
+      const loadedMs = st.status === 'loaded' && st.loadedAt ? Date.now() - st.loadedAt : 0;
+      const placeholderExposed = !!(rect && rect.placeholder && loadedMs > 5000 && drift);
+      if (drift || placeholderExposed) {
+        recoverTileView(id, 'watchdog', true);
+      } else if (st.status === 'loaded' && loadedMs > 5000
+          && Date.now() - (tileRepaintAt[id] || 0) > 60000) {
+        recoverTileView(id, 'watchdog-repaint', true);
+      } else {
+        try { view.setVisible(true); } catch {}
+      }
+    }
+  }, TILE_WATCHDOG_MS);
+  if (tileViewWatchdogTimer.unref) tileViewWatchdogTimer.unref();
 }
 
 // Views are created when an account is first shown (background accounts
@@ -1064,6 +1313,7 @@ function ensureView(acc) {
     viewLoad.set(acc.id, { ...viewLoadState(acc.id), url });
     setViewLoad(acc.id, 'loaded');
     flushOfflineQueue(acc.id);
+    setTimeout(() => scanAccountName(acc.id), 2500); // v1.0.23 Muse display name
   });
   // A failed load used to stay blank white forever with no error at all.
   // Now the tile shows a plain-words error + Retry. Only the main frame
@@ -1099,6 +1349,7 @@ function ensureView(acc) {
     }
   });
   win.contentView.addChildView(view);
+  try { view.setVisible(false); } catch {} // layoutViews asserts bounds+visibility
   views.set(acc.id, view);
   return view;
 }
@@ -1107,6 +1358,8 @@ function removeView(id) {
   if (!view) return;
   try { win.contentView.removeChildView(view); view.webContents.destroy(); } catch {}
   views.delete(id);
+  rendererTileRects.delete(id);
+  expectedTileViews.delete(id);
 }
 
 let appEntered = false;
@@ -1242,6 +1495,7 @@ function onShellReady() {
   if (win) win.webContents.send('ui-updated', lastUiUpdate);
   pushState();
   layoutViews();
+  setTimeout(() => recoverAllTileViews('ui-swap', true), 500); // v1.0.23 shell swap must not strand tiles
 }
 async function checkUiUpdate(reason) {
   if (!instantUiUpdates || uiCheckInFlight) return;
@@ -1271,7 +1525,7 @@ async function checkUiUpdate(reason) {
   }
 }
 
-function enterApp() {
+function enterApp(enterReason) {
   if (appEntered) return;
   appEntered = true;
   // v1.0.6: shown tiles load together, instantly, like v1.0.2;
@@ -1281,7 +1535,26 @@ function enterApp() {
   syncTileLoading();
   startTileScanTimer();
   startApprovalSweepTimer();
+  startTileViewWatchdog(); // v1.0.23 bounds/visibility drift repair
+  ensureHiddenAlwaysAllowViews('enter-app');
+  // Update-restart / first entry: re-assert every shown tile once the
+  // renderer has reported rects, so no tile sits on its placeholder.
+  setTimeout(() => recoverAllTileViews('enter-app', true), 1500);
   startDiagnosticsTimer();
+  // v1.0.23: diagnostics upload on every app entry (login, resume,
+  // update restart), forced past debounce/change-hash; version-change
+  // and stale state are named in the reason.
+  setTimeout(() => {
+    const reasons = [enterReason || 'app-entered'];
+    if (diagVersionChanged) reasons.push(`version change to ${app.getVersion()}`);
+    if (diagState.pending) reasons.push('pending upload');
+    else if (!diagState.lastUploadAt || Date.now() - diagState.lastUploadAt > DIAG_HOURLY_MS) {
+      reasons.push('stale last upload');
+    }
+    uploadDiagnosticsLog(reasons.join(', '), { force: true });
+    // RAM snapshot a few seconds in, once tile processes exist.
+    setTimeout(() => { collectRamMetrics('app-entered'); pushState(); }, 5000);
+  }, 0);
   startScheduler();
   startCompanion();
   // Auto-update: also check right after login (debounced; the startup
@@ -1299,6 +1572,7 @@ function enterApp() {
 }
 function createWindow() {
   loadState();
+  loadDiagState(); // v1.0.23 persisted diagnostics upload state
   resolveActiveUi(); // v1.0.22 cached UI bundle vs bundled renderer
   loadEventStore();
   recordEvent('app_open');
@@ -1327,6 +1601,10 @@ function createWindow() {
   });
   win.loadFile(shellIndexPath()); // v1.0.22 bundled or cached UI bundle
   win.on('resize', layoutViews);
+  // v1.0.23: window state changes are classic view-drift moments.
+  for (const ev of ['maximize', 'unmaximize', 'restore', 'show']) {
+    win.on(ev, () => setTimeout(() => recoverAllTileViews(`window-${ev}`, true), 300));
+  }
   win.on('focus', () => { maybeCheckUpdatesOnFocus(); }); // v1.0.17
   win.webContents.on('render-process-gone', () => recordEvent('crash_or_hang'));
   win.webContents.on('unresponsive', () => recordEvent('crash_or_hang'));
@@ -1352,7 +1630,7 @@ function createWindow() {
   if (resumeMeta) { tryResumeAfterUpdate(resumeMeta); }
   // First state push once the renderer is up, so the login gate renders
   // with the right mode (create vs log in, Firebase vs local) and theme.
-  win.webContents.on('did-finish-load', () => { pushState(); layoutViews(); });
+  win.webContents.on('did-finish-load', () => { pushState(); layoutViews(); setTimeout(() => recoverAllTileViews('shell-load', true), 500); });
   win.webContents.on('did-fail-load', (_e, code, desc, _url, isMainFrame) => {
     if (!isMainFrame) return;
     if (shellAckWait) { rollbackShell(`UI ${shellAckWait.version} shell failed to load (${desc || code})`); return; }
@@ -1399,11 +1677,10 @@ async function completeLogin(id, session) {
   if (session) await syncProfileOnLogin(); // never blocks entry on failure
   saveAliasCache();
   sendAuthResult({ ok: true });
-  enterApp();
+  enterApp('app-entered after login');
   // Fire-and-forget: pending daily summaries upload after entry, never
   // delaying the tiles. No Firebase session = stays local for later.
   setTimeout(() => { uploadEventSummaries('after login'); }, 0);
-  setTimeout(() => { uploadDiagnosticsLog('after login'); }, 0);
 }
 // v1.0.15: enter without password ONLY on the launch right after an
 // update restart (valid one-time token, version landed). Normal
@@ -1441,9 +1718,8 @@ async function tryResumeAfterUpdate(meta) {
   }
   saveAliasCache();
   sendAuthResult({ ok: true });
-  enterApp();
+  enterApp('app-entered after update resume');
   setTimeout(() => { uploadEventSummaries('after update resume'); }, 0);
-  setTimeout(() => { uploadDiagnosticsLog('after update resume'); }, 0);
 }
 function validateNewLogin(id, password, confirm) {
   if (!id) return 'Enter a login ID.';
@@ -1773,12 +2049,114 @@ function removeAccount(id) {
 function renameAccount(id, name, color, group) {
   const acc = ACCOUNTS.find(a => a.id === id);
   if (!acc) return false;
-  if (name) acc.name = String(name).trim().slice(0, 40);
+  if (name) {
+    acc.name = String(name).trim().slice(0, 40);
+    // Manual rename wins over auto detection; renaming back to the
+    // generic label re-enables the auto name.
+    acc.nameSource = acc.name === `Muse ${acc.id}` ? (acc.autoName ? 'auto' : null) : 'manual';
+    scheduleProfileUpload();
+  }
   if (color) acc.color = color;
   if (group) acc.group = String(group).trim().slice(0, 24);
   saveAccounts();
   layoutViews();
   return true;
+}
+
+// --------------------------------- Muse account display name
+// v1.0.23 (user requirement 2026-12-14): each Muse account has a name
+// set inside Muse (MD02, AiSolution, LinkedIn Engagement...). After a
+// tile logs in/loads, detect that display name from STRICT profile
+// sources only — profile/avatar aria-labels, profile header elements,
+// document title pattern, profile-shaped localStorage fields. No chat
+// text scraping, no emails. A manual rename always wins; the auto name
+// only fills the generic "Muse N" default. Login/logout pages yield
+// nothing and the last known name is kept (never blank/generic flip).
+let accountNameScanAt = {}; // id -> last scan timestamp
+const GENERIC_ACCOUNT_NAMES = /^(muse|muse \d+|profile|account|settings|chat|chats|new chat|home|user|guest|sign in|log in|login|menu|more|activity|history|ideas|tasks|apps)$/i;
+function validAccountDisplayName(raw) {
+  const s = String(raw || '').trim().replace(/\s+/g, ' ');
+  if (s.length < 2 || s.length > 40) return null;
+  if (s.includes('@') || /https?:/i.test(s)) return null;
+  if (!/^[\p{L}\p{N}][\p{L}\p{N} ._-]*$/u.test(s)) return null;
+  if (s.split(' ').length > 4) return null;
+  if (GENERIC_ACCOUNT_NAMES.test(s)) return null;
+  return s;
+}
+function accountDisplayName(acc) {
+  if (!acc) return '';
+  if (acc.nameSource === 'manual') return acc.name;
+  return acc.autoName || acc.name;
+}
+async function scanAccountName(id) {
+  const acc = ACCOUNTS.find(a => a.id === id);
+  const view = views.get(id);
+  if (!acc || !view || acc.nameSource === 'manual') return null;
+  if (viewLoadState(id).status !== 'loaded') return null;
+  const now = Date.now();
+  const throttle = acc.autoName ? 5 * 60 * 1000 : 60 * 1000;
+  if (now - (accountNameScanAt[id] || 0) < throttle) return null;
+  accountNameScanAt[id] = now;
+  let found = null;
+  try {
+    found = await view.webContents.executeJavaScript(`(() => {
+      const out = [];
+      const push = (v, src) => { if (v) out.push({ v: String(v).trim(), src }); };
+      // 1) Profile/avatar/account aria-labels: "Profile: MD02" etc.
+      for (const el of document.querySelectorAll('[aria-label]')) {
+        const s = (el.getAttribute('aria-label') || '').trim();
+        const m = s.match(/^(?:profile|account|user|avatar|signed in as)[:\\-\\s]+(.{2,40})$/i);
+        if (m) push(m[1], 'aria');
+      }
+      // 2) Profile-shaped elements (testid / class / id), short text.
+      for (const el of document.querySelectorAll(
+        '[data-testid*="profile" i], [data-testid*="account" i], [data-testid*="user-name" i], [data-testid*="username" i], [class*="profile-name" i], [class*="account-name" i], [class*="user-name" i]')) {
+        push(el.getAttribute('aria-label') || el.innerText, 'element');
+      }
+      // 3) localStorage profile-shaped fields only (never tokens).
+      try {
+        for (let i = 0; i < localStorage.length; i++) {
+          const key = localStorage.key(i) || '';
+          if (!/profile|user|account/i.test(key)) continue;
+          if (/token|session|auth|password|secret/i.test(key)) continue;
+          const raw = localStorage.getItem(key) || '';
+          if (raw.length > 20000) continue;
+          try {
+            const obj = JSON.parse(raw);
+            const walk = (o, depth) => {
+              if (!o || typeof o !== 'object' || depth > 3) return;
+              for (const [k, v] of Object.entries(o)) {
+                if (/^(displayName|display_name|fullName|full_name|name)$/.test(k)
+                    && typeof v === 'string') push(v, 'storage');
+                else if (v && typeof v === 'object') walk(v, depth + 1);
+              }
+            };
+            walk(obj, 0);
+          } catch {}
+        }
+      } catch {}
+      // 4) Document title pattern: "MD02 | Muse" / "Muse — MD02".
+      const title = (document.title || '').trim();
+      let m = title.match(/^(.{2,40})\\s*[|·—-]\\s*Muse$/i)
+        || title.match(/^Muse\\s*[|·—-]\\s*(.{2,40})$/i);
+      if (m) push(m[1], 'title');
+      return out.slice(0, 10);
+    })()`);
+  } catch { return null; }
+  for (const cand of found || []) {
+    const name = validAccountDisplayName(cand && cand.v);
+    if (!name) continue;
+    if (acc.autoName !== name) {
+      acc.autoName = name;
+      if (acc.nameSource !== 'manual') acc.nameSource = 'auto';
+      saveAccounts();
+      scheduleProfileUpload();
+      logEvent('account-name', id, `Muse ${id} -> ${name}`);
+      pushState();
+    }
+    return name;
+  }
+  return null; // login page / not found: keep last known name
 }
 
 // ------------------------------------------------------------ Allow engine
@@ -2231,6 +2609,9 @@ function sameCard(probe, fingerprint) {
 function focusTileView(id) {
   const view = views.get(id);
   if (!view) return 'no-view';
+  // Hidden offscreen account: never steal keyboard focus from the
+  // shown tile/shell the user is working in.
+  if (isHiddenAccount(id)) return 'hidden-skip-focus';
   let before = 'unknown';
   try { before = view.webContents.isFocused() ? 'focused' : 'unfocused'; } catch {}
   try { view.webContents.focus(); } catch {}
@@ -2402,6 +2783,9 @@ async function scanTileLabels(id) {
 async function runTileScan() {
   if (!loggedIn) return;
   for (const acc of ACCOUNTS) {
+    if (views.has(acc.id)) scanAccountName(acc.id); // throttled inside
+  }
+  for (const acc of ACCOUNTS) {
     if (!alwaysAllow.has(acc.id)) continue; // OFF accounts: no scan, no spam
     if (!views.has(acc.id)) continue;
     // A card is already detected/being handled — the allow lines in the
@@ -2428,6 +2812,310 @@ function startTileScanTimer() {
   if (first.unref) first.unref();
   tileScanTimer = setInterval(() => { runTileScan(); }, TILE_SCAN_MS);
   if (tileScanTimer.unref) tileScanTimer.unref();
+}
+
+// ------------------------------------- bottom navigation (v1.0.23)
+// User evidence 2026-12-14 21:26-21:29: muse.ai has a bottom navigation
+// bar of icon buttons (left to right: chat, document/list, lightbulb,
+// check-square, grid/apps, hamburger); one is chat, another is
+// approval/history, the last is settings. The periodic check must use
+// these real buttons. Identification is label-first (aria-label /
+// title / text); the position heuristic (2nd icon = approval/history,
+// 1st = chat) is used ONLY when every bottom-nav label is empty
+// (icon-only), is logged as a fallback, and the page it lands on must
+// verify as approval/history/activity before anything is clicked.
+// Settings / grid / ideas / lightbulb / menu are NEVER clicked.
+// All bottom-nav labels are logged once per distinct set per account
+// ([bottom-nav] labels=[...]) so the real names reach diagnostics —
+// the real aria-labels are unproven from the VM (muse.ai blocked).
+const BOTTOM_NAV_JS = `
+  function __mmVisible(el) {
+    if (!el || !el.getClientRects || el.getClientRects().length === 0) return false;
+    const cs = getComputedStyle(el);
+    const r = el.getBoundingClientRect();
+    return cs.display !== 'none' && cs.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+  }
+  function __mmLabel(el) {
+    const vals = [el.getAttribute && el.getAttribute('aria-label'),
+      el.getAttribute && el.getAttribute('title'),
+      el.innerText, el.textContent];
+    for (const v of vals) {
+      const s = String(v || '').trim().replace(/\\s+/g, ' ');
+      if (s) return s.slice(0, 60);
+    }
+    return '';
+  }
+  function __mmClickEl(el) {
+    try { el.focus(); } catch {}
+    for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+      try { el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window })); } catch {}
+    }
+    try { el.click(); } catch {}
+  }
+  // The bottom nav = the widest row of >=3 icon-sized controls sitting
+  // at the very bottom of the tile viewport, same row, spread across.
+  function __mmBottomNav() {
+    const vh = window.innerHeight || 0;
+    const vw = window.innerWidth || 0;
+    let cands = [];
+    for (const el of document.querySelectorAll('button, [role="button"], a, [role="tab"]')) {
+      if (!__mmVisible(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 20 || r.width > 170 || r.height < 20 || r.height > 95) continue;
+      // Normal case: row at the very bottom of a real viewport.
+      // Minimized window / hidden offscreen view: Electron reports a
+      // 0x0 viewport but DOM layout still computes rects — accept any
+      // icon row then; label scoring + page verification still guard
+      // every click, and forbidden labels are never chosen.
+      if (vh && vw && (r.bottom < vh - 110 || r.top < vh - 140)) continue;
+      cands.push({ el, r, cy: r.top + r.height / 2 });
+    }
+    // Drop nested duplicates (a button inside a link counts once).
+    cands = cands.filter(c => !cands.some(o => o !== c && o.el.contains(c.el)));
+    if (cands.length < 3) return [];
+    let best = null;
+    for (const seed of cands) {
+      const row = cands.filter(c => Math.abs(c.cy - seed.cy) <= 24)
+        .sort((a, b) => a.r.left - b.r.left);
+      if (row.length < 3) continue;
+      const spread = row[row.length - 1].r.right - row[0].r.left;
+      if (spread < (vw ? Math.min(180, vw * 0.35) : 150)) continue;
+      const score = row.length * 1000 + seed.cy;
+      if (!best || score > best.score) best = { row, score };
+    }
+    return best ? best.row.map(c => c.el) : [];
+  }
+`;
+const BOTTOM_NAV_FORBIDDEN = /settings|preferences|grid|apps\b|ideas?\b|lightbulb|menu|more options|profile|account settings/i;
+function bottomNavApprovalScore(label) {
+  const s = String(label || '').trim().toLowerCase();
+  if (!s || BOTTOM_NAV_FORBIDDEN.test(s)) return 0;
+  if (/invite|unread|new message|new chat/.test(s)) return 0;
+  if (/^(approvals?|approval history|history|activity|review|pending approvals?|approval requests?)$/.test(s)) return 100;
+  if (/\bapprovals?\b/.test(s)) return 90;
+  if (/\bhistory\b/.test(s)) return 80;
+  if (/\bactivity\b/.test(s)) return 70;
+  if (/\breview\b/.test(s)) return 60;
+  return 0;
+}
+function bottomNavChatScore(label) {
+  const s = String(label || '').trim().toLowerCase();
+  if (!s || BOTTOM_NAV_FORBIDDEN.test(s)) return 0;
+  if (/^(chat|chats|messages?|home)$/.test(s)) return 100;
+  if (/\bchats?\b/.test(s) && !/side chats|open chat/.test(s)) return 80;
+  if (/\bmessages?\b/.test(s)) return 60;
+  return 0;
+}
+// kind: 'approval' | 'chat'. Returns {index, mode} or null. Position
+// fallback ONLY for a fully icon-only bar (every label empty).
+function chooseBottomNavButton(labels, kind) {
+  const list = (labels || []).map(l => String(l || ''));
+  if (list.length < 3) return null;
+  const score = kind === 'chat' ? bottomNavChatScore : bottomNavApprovalScore;
+  let best = null;
+  list.forEach((label, index) => {
+    const sc = score(label);
+    if (sc && (!best || sc > best.score)) best = { index, score: sc, mode: 'label' };
+  });
+  if (best) return best;
+  // Icon-only nav: labels empty or glyph-only (emoji/SVG text, no letters
+  // or digits in any language) -> logged position fallback.
+  if (list.every(l => !/[\p{L}\p{N}]/u.test(l))) {
+    return { index: kind === 'chat' ? 0 : 1, score: 0, mode: 'position-fallback' };
+  }
+  return null;
+}
+async function bottomNavProbe(id) {
+  const view = views.get(id);
+  if (!view) return null;
+  try {
+    const res = await view.webContents.executeJavaScript(`(() => {
+      ${BOTTOM_NAV_JS}
+      const els = __mmBottomNav();
+      const btns = [...document.querySelectorAll('button, [role="button"], a, [role="tab"]')]
+        .map(el => { const r = el.getBoundingClientRect();
+          return __mmLabel(el).slice(0, 24) + '@' + Math.round(r.left) + ',' + Math.round(r.top)
+            + ' ' + Math.round(r.width) + 'x' + Math.round(r.height)
+            + ' rects=' + el.getClientRects().length; }).slice(0, 14);
+      return { count: els.length, labels: els.map(__mmLabel), href: location.href,
+        vw: window.innerWidth, vh: window.innerHeight, btns };
+    })()`);
+    if (res && res.count >= 3) {
+      const labels = (res.labels || []).map(l => String(l || '').slice(0, 60));
+      const sig = `${id}|${labels.join('|')}`;
+      if (!bottomNavLabelsLogged.has(sig)) {
+        bottomNavLabelsLogged.add(sig);
+        logEvent('bottom-nav', id,
+          `labels=[${labels.map(l => JSON.stringify(l)).join(',')}]`);
+      }
+      return { count: res.count, labels, href: res.href };
+    }
+    if (res) {
+      const sig = `${id}|none|${res.vw}x${res.vh}`;
+      if (!bottomNavLabelsLogged.has(sig)) {
+        bottomNavLabelsLogged.add(sig);
+        logEvent('bottom-nav', id,
+          `no bottom nav found (viewport ${res.vw}x${res.vh}); controls: ${(res.btns || []).join(' | ')}`);
+      }
+    }
+    return res && res.count ? { count: res.count, labels: res.labels || [], href: res.href } : null;
+  } catch { return null; }
+}
+// Click the bottom-nav approval/history (kind 'approval') or chat
+// (kind 'chat') button. Never clicks a forbidden label.
+async function bottomNavClick(id, kind) {
+  const probe = await bottomNavProbe(id);
+  if (!probe || probe.count < 3) return { ok: false, reason: 'no-bottom-nav', labels: (probe && probe.labels) || [] };
+  const choice = chooseBottomNavButton(probe.labels, kind);
+  if (!choice) return { ok: false, reason: 'no-matching-label', labels: probe.labels };
+  const view = views.get(id);
+  if (!view) return { ok: false, reason: 'no-view', labels: probe.labels };
+  focusTileView(id);
+  try {
+    const clicked = await view.webContents.executeJavaScript(`(() => {
+      ${BOTTOM_NAV_JS}
+      const els = __mmBottomNav();
+      const el = els[${choice.index}];
+      if (!el) return null;
+      const label = __mmLabel(el);
+      __mmClickEl(el);
+      return label;
+    })()`);
+    if (clicked === null || clicked === undefined) {
+      return { ok: false, reason: 'click-failed', labels: probe.labels };
+    }
+    return {
+      ok: true, index: choice.index, mode: choice.mode,
+      label: String(clicked || probe.labels[choice.index] || ''), labels: probe.labels,
+    };
+  } catch { return { ok: false, reason: 'click-failed', labels: probe.labels }; }
+}
+// After opening an approval/history/activity page, verify it really is
+// one before clicking anything: headings/labels/text OUTSIDE the bottom
+// nav must carry approval/history/activity/pending markers (the nav's
+// own "History" label must not verify a wrong page like Ideas).
+async function approvalPageVerify(id) {
+  const view = views.get(id);
+  if (!view) return { ok: false, markers: [] };
+  try {
+    return await view.webContents.executeJavaScript(`(() => {
+      ${BOTTOM_NAV_JS}
+      const navEls = __mmBottomNav();
+      const inNav = (el) => navEls.some(n => n === el || n.contains(el));
+      const HEAD_MARK = /pending approvals?|approval history|approvals?|awaiting approval|needs approval|needs review|approval requests?|activity history|\\bhistory\\b|\\bactivity\\b|nothing pending|no pending|allowed\\s*·/i;
+      const BTN_MARK = /pending approvals?|approval history|awaiting approval|needs approval|needs review|approval requests?|nothing pending|no pending/i;
+      const markers = [];
+      // Headings first: a persistent header "Activity" button must not
+      // verify the chat page as an approval page.
+      for (const el of document.querySelectorAll('h1, h2, h3, [role="heading"]')) {
+        if (!__mmVisible(el) || inNav(el)) continue;
+        const s = __mmLabel(el);
+        if (s && s.length <= 80 && HEAD_MARK.test(s)) markers.push(s.slice(0, 60));
+        if (markers.length >= 5) break;
+      }
+      if (!markers.length) {
+        for (const el of document.querySelectorAll('button, [role="button"], a, [role="tab"]')) {
+          if (!__mmVisible(el) || inNav(el)) continue;
+          const s = __mmLabel(el);
+          if (s && s.length <= 80 && BTN_MARK.test(s)) markers.push(s.slice(0, 60));
+          if (markers.length >= 5) break;
+        }
+      }
+      if (!markers.length) {
+        const text = ((document.body && document.body.innerText) || '').replace(/\\s+/g, ' ');
+        const m = text.match(/pending approvals?|approval history|awaiting approval|needs approval|nothing pending|no pending approvals?|allowed\\s*·[^.]{0,40}/i);
+        if (m) markers.push(m[0].slice(0, 60));
+      }
+      return { ok: markers.length > 0, markers, href: location.href };
+    })()`);
+  } catch { return { ok: false, markers: [] }; }
+}
+async function waitApprovalPageVerify(id, timeoutMs) {
+  await sleep(500); // let the navigation render before verifying
+  const deadline = Date.now() + timeoutMs;
+  let last = { ok: false, markers: [] };
+  while (Date.now() < deadline) {
+    last = await approvalPageVerify(id);
+    if (last.ok) return last;
+    const st = await pageState(id);
+    if (st && (st.hasReview || st.hasApprove)) return { ok: true, markers: ['approval card'], href: st.href };
+    await sleep(400);
+  }
+  return last;
+}
+// Count distinct pending entries on the current page (outside the
+// bottom nav): Review/Allow/Approve cards plus marker rows that do not
+// contain such a button. opts.unread also counts unread side-chat rows.
+// opts.exclude = row texts already attempted this sweep (not recounted).
+async function countPendingEntries(id, opts) {
+  const view = views.get(id);
+  if (!view) return { count: 0, texts: [] };
+  const unread = !!(opts && opts.unread);
+  const exclude = (opts && opts.exclude) || [];
+  try {
+    return await view.webContents.executeJavaScript(`(() => {
+      ${BOTTOM_NAV_JS}
+      const UNREAD = ${unread ? 'true' : 'false'};
+      const EXCLUDE = new Set(${JSON.stringify(exclude)});
+      const navEls = __mmBottomNav();
+      const inNav = (el) => navEls.some(n => n === el || n.contains(el));
+      const MARK = UNREAD
+        ? /needs approval|needs review|pending approval|awaiting approval|approval needed|review needed|\\bunread\\b/i
+        : /needs approval|needs review|pending approval|awaiting approval|approval needed|review needed|pending/i;
+      const texts = [];
+      const cardEls = [];
+      for (const el of document.querySelectorAll('button, [role="button"], a, input[type="button"], input[type="submit"]')) {
+        if (!__mmVisible(el) || inNav(el)) continue;
+        const s = __mmLabel(el).toLowerCase();
+        if (s === 'review' || /^(always )?(allow|approve)( |$)/.test(s)) {
+          cardEls.push(el);
+          texts.push(__mmLabel(el));
+        }
+      }
+      let best = [];
+      for (const el of document.querySelectorAll('a, button, [role="button"], [role="listitem"], [role="option"], li')) {
+        if (!__mmVisible(el) || inNav(el)) continue;
+        const t = ((el.innerText || el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
+        if (!t || t.length > 160 || !MARK.test(t)) continue;
+        if (/invite/i.test(t)) continue;
+        if (EXCLUDE.has(t.slice(0, 80))) continue;
+        if (cardEls.some(c => el.contains(c))) continue;
+        best.push({ el, text: t.slice(0, 80) });
+      }
+      // Smallest rows only (drop ancestors of another matching row).
+      best = best.filter(b => !best.some(o => o !== b && b.el.contains(o.el)));
+      for (const b of best) texts.push(b.text);
+      return { count: texts.length, texts: texts.slice(0, 10) };
+    })()`);
+  } catch { return { count: 0, texts: [] }; }
+}
+// Return a tile to its original chat: bottom-nav chat button first,
+// then the original URL; verify the composer is visible. Used after
+// every sweep/hunt place and on any abort.
+async function returnTileToOriginal(id, original, logType) {
+  const acc = ACCOUNTS.find(a => a.id === id);
+  const name = acc ? acc.name : 'Muse ' + id;
+  const type = logType || 'approval-sweep';
+  if (!original || !original.href) { recoverTileView(id, 'return', true); return false; }
+  let state = await pageState(id);
+  if (isChatState(state, original)) { recoverTileView(id, 'return', true); return true; }
+  const viaChat = await bottomNavClick(id, 'chat');
+  if (viaChat.ok) {
+    logEvent(type, id, `${name}: returning via bottom-nav chat button (${viaChat.mode}${viaChat.label ? ` "${viaChat.label}"` : ''})`);
+    state = await waitForChatReturn(id, original, 3000, 900);
+    if (isChatState(state, original)) { recoverTileView(id, 'return', true); return true; }
+    // Chat button may land on the main chat, not the original side
+    // chat — composer visible but wrong URL still needs the original.
+  }
+  if (navigateTileTo(id, original.href)) {
+    state = await waitForChatReturn(id, original, 8000);
+    const ok = isChatState(state, original);
+    logEvent(type, id, `${name}: ${ok ? 'back on original chat (composer verified)' : 'could NOT verify return to original chat'} ${original.href}`);
+    recoverTileView(id, 'return', true);
+    return ok;
+  }
+  recoverTileView(id, 'return', true);
+  return false;
 }
 
 // ------------------------------------- account-wide approval hunt
@@ -2462,7 +3150,8 @@ function maybeStartApprovalHunt(id, labels, source) {
   const acc = ACCOUNTS.find(a => a.id === id);
   if (!acc || acc.needsAllow) return false;
   if (pendingCountdowns.has(id) || allowClickInProgress.has(id)
-      || returnInProgress.has(id) || huntInProgress.has(id)) return false;
+      || returnInProgress.has(id) || huntInProgress.has(id)
+      || sweepInProgress.has(id)) return false; // v1.0.23 hunt/sweep never navigate together
   const list = (labels || []).map(l => String(l || ''));
   const strong = list.filter(l => STRONG_INDICATOR.test(l));
   const weak = list.filter(l => WEAK_INDICATOR.test(l));
@@ -2490,72 +3179,97 @@ function maybeStartApprovalHunt(id, labels, source) {
   return true;
 }
 
-// Click ONLY the chats-list control (strict labels). Returns label.
+// Click ONLY the chats/side-chats list control (strict labels, never a
+// bottom-nav button — the bottom-nav chat button is the chat itself,
+// not the list). Returns label.
 async function huntClickChatsList(id) {
   const view = views.get(id);
   if (!view) return null;
   try {
-    return await view.webContents.executeJavaScript(`(() => {
-      const SEL = 'button, [role="button"], a';
-      function visible(el) {
-        if (!el.getClientRects || el.getClientRects().length === 0) return false;
-        const cs = getComputedStyle(el);
-        return cs.display !== 'none' && cs.visibility !== 'hidden';
-      }
-      for (const el of document.querySelectorAll(SEL)) {
-        if (!visible(el)) continue;
+    const result = await view.webContents.executeJavaScript(`(() => {
+      ${BOTTOM_NAV_JS}
+      const navEls = __mmBottomNav();
+      const inNav = (el) => navEls.some(n => n === el || n.contains(el));
+      const dbg = [];
+      for (const el of document.querySelectorAll('button, [role="button"], a')) {
         const vals = [el.innerText, el.getAttribute('aria-label'), el.getAttribute('title')];
+        const first = String(vals.find(v => v && String(v).trim()) || '').trim().slice(0, 40);
+        if (/chat/i.test(first)) {
+          dbg.push(first + ' vis=' + __mmVisible(el) + ' inNav=' + inNav(el));
+        }
+        if (!__mmVisible(el) || inNav(el)) continue;
         for (const v of vals) {
           const s = (v || '').trim().replace(/\\s+/g, ' ').toLowerCase();
-          if (s === 'chats' || s.includes('open chat and side chats')) {
-            try { el.focus(); } catch {}
-            for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
-              try { el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window })); } catch {}
-            }
-            try { el.click(); } catch {}
+          if (s === 'chats' || s === 'side chats' || s === 'all chats'
+              || s.includes('open chat and side chats') || s.includes('unread chats')) {
+            __mmClickEl(el);
             return s.slice(0, 60);
           }
         }
       }
-      return null;
+      return '__none__ nav=' + navEls.length + ' dbg=' + dbg.join(';');
     })()`);
-  } catch { return null; }
+    if (typeof result === 'string' && result.startsWith('__none__')) {
+      logEvent('approval-sweep', id, `chats-list finder: ${result.slice(0, 220)}`);
+      return null;
+    }
+    return result;
+  } catch (e) {
+    logEvent('approval-sweep', id, `chats-list click script failed: ${(e && e.message) || e}`);
+    return null;
+  }
 }
 
-// Click ONLY a row/control whose own text carries a pending marker.
-// Smallest matching element wins (the row, not the whole list).
-async function huntClickPendingRow(id) {
+// Click ONLY a row/control whose own text carries a pending marker
+// (opts.unread: unread side-chat rows too). Smallest matching element
+// wins (the row, not the whole list). Never a bottom-nav button, never
+// an Invite control, never a row already attempted this sweep.
+async function huntClickPendingRow(id, opts) {
   const view = views.get(id);
   if (!view) return null;
+  const unread = !!(opts && opts.unread);
+  const exclude = (opts && opts.exclude) || [];
   try {
-    return await view.webContents.executeJavaScript(`(() => {
-      const MARK = /needs approval|needs review|pending approval|awaiting approval|approval needed|review needed/i;
-      const SEL = 'a, button, [role="button"], [role="listitem"], [role="option"], li';
-      function visible(el) {
-        if (!el.getClientRects || el.getClientRects().length === 0) return false;
-        const cs = getComputedStyle(el);
-        return cs.display !== 'none' && cs.visibility !== 'hidden';
-      }
+    const result = await view.webContents.executeJavaScript(`(() => {
+      ${BOTTOM_NAV_JS}
+      const UNREAD = ${unread ? 'true' : 'false'};
+      const EXCLUDE = new Set(${JSON.stringify(exclude)});
+      const navEls = __mmBottomNav();
+      const inNav = (el) => navEls.some(n => n === el || n.contains(el));
+      const MARK = UNREAD
+        ? /needs approval|needs review|pending approval|awaiting approval|approval needed|review needed|\\bunread\\b/i
+        : /needs approval|needs review|pending approval|awaiting approval|approval needed|review needed|pending/i;
       let best = null;
-      for (const el of document.querySelectorAll(SEL)) {
-        if (!visible(el)) continue;
+      const dbg = [];
+      for (const el of document.querySelectorAll('a, button, [role="button"], [role="listitem"], [role="option"], li')) {
         const t = ((el.innerText || el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
+        if (MARK.test(t)) {
+          dbg.push(t.slice(0, 40) + ' vis=' + __mmVisible(el) + ' inNav=' + inNav(el)
+            + ' len=' + t.length + ' excl=' + EXCLUDE.has(t.slice(0, 80)));
+        }
+        if (!__mmVisible(el) || inNav(el)) continue;
         if (!t || t.length > 160 || !MARK.test(t)) continue;
+        if (/invite/i.test(t)) continue;
+        if (EXCLUDE.has(t.slice(0, 80))) continue;
         if (!best || t.length < best.text.length) best = { el, text: t };
       }
-      if (!best) return null;
-      try { best.el.focus(); } catch {}
-      for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
-        try { best.el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window })); } catch {}
-      }
-      try { best.el.click(); } catch {}
+      if (!best) return '__none__ nav=' + navEls.length + ' dbg=' + dbg.join(';');
+      __mmClickEl(best.el);
       return best.text.slice(0, 80);
     })()`);
-  } catch { return null; }
+    if (typeof result === 'string' && result.startsWith('__none__')) {
+      logEvent('approval-sweep', id, `pending-row finder: ${result.slice(0, 220)}`);
+      return null;
+    }
+    return result;
+  } catch (e) {
+    logEvent('approval-sweep', id, `pending-row click script failed: ${(e && e.message) || e}`);
+    return null;
+  }
 }
 
 async function huntApproval(id, reason) {
-  if (huntInProgress.has(id)) return;
+  if (huntInProgress.has(id) || sweepInProgress.has(id)) return;
   huntInProgress.add(id);
   recordEvent('approval_hunt_start', id);
   const acc = ACCOUNTS.find(a => a.id === id);
@@ -2578,12 +3292,32 @@ async function huntApproval(id, reason) {
     chatReturnState[id] = original;
     logEvent('approval-hunt', id, `${name}: hunting pending approval in another chat (${reason}); original chat ${original.href}`);
     focusTileView(id);
-    const chatsLabel = await huntClickChatsList(id);
-    if (!chatsLabel) {
-      logEvent('approval-hunt', id, `${name}: hunt aborted — no chats-list control found; staying on original chat`);
-      return;
+    // v1.0.23: bottom-nav approval/history button first (the real Muse
+    // UI control the user pointed at), verified before clicking rows;
+    // chats/side-chats list is the fallback.
+    let openedVia = null;
+    const nav = await bottomNavClick(id, 'approval');
+    if (nav.ok) {
+      recordEvent('bottom_nav_sweep', id, nav.mode === 'label' ? 'hunt-label' : 'hunt-position');
+      const verify = await waitApprovalPageVerify(id, 4000);
+      if (verify.ok) {
+        openedVia = `bottom-nav approval/history (${nav.mode}${nav.label ? ` "${nav.label}"` : ''}, verified: ${verify.markers.join(', ')})`;
+      } else {
+        logEvent('approval-hunt', id, `${name}: bottom-nav button did not land on an approval/history page — aborting that place, returning, then trying the chats list`);
+        await returnTileToOriginal(id, original, 'approval-hunt');
+      }
+    } else {
+      logEvent('approval-hunt', id, `${name}: no bottom-nav approval/history button (${nav.reason}; labels=[${(nav.labels || []).map(l => JSON.stringify(l)).join(',')}]) — trying the chats list`);
     }
-    logEvent('approval-hunt', id, `${name}: opened chats list via "${chatsLabel}"`);
+    if (!openedVia) {
+      const chatsLabel = await huntClickChatsList(id);
+      if (!chatsLabel) {
+        logEvent('approval-hunt', id, `${name}: hunt aborted — no bottom-nav approval button and no chats-list control found; staying on original chat`);
+        return;
+      }
+      openedVia = `chats list via "${chatsLabel}"`;
+    }
+    logEvent('approval-hunt', id, `${name}: opened ${openedVia}`);
     let rowText = null;
     for (let attempt = 0; attempt < 3 && Date.now() < deadline; attempt++) {
       await sleep(attempt === 0 ? 1500 : 2000);
@@ -2621,13 +3355,10 @@ async function huntApproval(id, reason) {
     if (!handedOver) {
       delete huntReturnLock[id];
       if (original && original.href) {
-        const cur = await pageState(id).catch(() => null);
-        if (!cur || normalizeUrl(cur.href) !== normalizeUrl(original.href)) {
-          navigateTileTo(id, original.href);
-          logEvent('approval-hunt', id, `${name}: back on original chat ${original.href}`);
-        }
+        await returnTileToOriginal(id, original, 'approval-hunt');
       }
     }
+    recoverTileView(id, 'hunt', true); // v1.0.23 re-assert bounds+visibility
   }
 }
 
@@ -2636,42 +3367,76 @@ async function huntApproval(id, reason) {
 // when the tile shows a different chat than the pending approval
 // (Muse 2 live: only "Invite, new activity", no hunt, no allow).
 // Backup plan: every interval (default 2 min, staggered per account)
-// each Always-Allow-ON tile briefly opens Muse's Activity/Approvals
-// area (strict labels, incl. bottom-nav aria-labels), approves any
-// pending entries through the normal countdown/click-verify flow
-// (max 3), and returns to the original chat. Skips while a
+// each Always-Allow-ON tile checks EVERY place in order — (1) current
+// chat card, (2) bottom-nav approval/history page, (3) chats/side-chats
+// list unread/needs-approval rows, (4) distinct Activity area —
+// approves pending entries through the normal countdown/click-verify
+// flow (max 5, 90s, repeat passes until a full pass finds zero
+// pending), logging place=chat|bottom-nav|side-chats|activity found=N
+// per check, and returns to the original chat (bottom-nav chat button
+// or original URL, composer verified). Skips while a
 // countdown/click/hunt/return runs or the user is typing in the tile.
 // Weak indicators trigger a sweep sooner (60s cooldown). Settings
 // toggle default ON; OFF stops sweeps, direct detection unchanged.
 // Caveat: real muse.ai Activity/Approvals DOM is unproven from the
 // VM; strict labels + [approval-sweep] logs show where it stops.
-const SWEEP_TIMEOUT_MS = Number(process.env.MUSE_MULTI_SWEEP_TIMEOUT_MS) || 60000;
+const SWEEP_TIMEOUT_MS = Number(process.env.MUSE_MULTI_SWEEP_TIMEOUT_MS) || 90000; // v1.0.23 full-coverage sweep
 const SWEEP_WEAK_COOLDOWN_MS = Number(process.env.MUSE_MULTI_SWEEP_WEAK_COOLDOWN_MS) || 60000;
-const SWEEP_MAX_APPROVALS = 3;
+const SWEEP_MAX_APPROVALS = 5; // v1.0.23 (was 3)
 
 function sweepIntervalMs() {
   return Number(process.env.MUSE_MULTI_SWEEP_MS) || approvalSweepMinutes * 60 * 1000;
 }
 function resetSweepSchedule(from = Date.now()) {
   const interval = sweepIntervalMs();
-  const on = ACCOUNTS.filter(a => alwaysAllow.has(a.id));
+  const shown = visibleIds();
+  const on = ACCOUNTS.filter(a => alwaysAllow.has(a.id) && shown.includes(a.id));
   on.forEach((acc, i) => {
     // Stagger across the interval so tiles never sweep all at once.
     sweepNextAt[acc.id] = from + Math.round(interval * (i + 1) / (on.length + 1));
   });
+  // Hidden ON accounts sweep by rotation (groups of 4); first group soon.
+  if (hiddenAlwaysAllowIds().length) {
+    hiddenRotationNextAt = Math.min(hiddenRotationNextAt || Infinity, from + 15000);
+  }
 }
 function startApprovalSweepTimer() {
   if (sweepTimer) return;
   resetSweepSchedule();
+  hiddenRotationNextAt = Date.now() + 15000;
   const tick = () => {
     if (!loggedIn || !approvalSweep) return;
     const now = Date.now();
+    ensureHiddenAlwaysAllowViews('sweep-timer');
+    // Hidden rotation: groups of 4, one group per periodic interval.
+    const hidden = hiddenAlwaysAllowIds().filter(id => views.has(id));
+    if (hidden.length && now >= hiddenRotationNextAt) {
+      hiddenRotationNextAt = now + sweepIntervalMs();
+      const groups = [];
+      for (let i = 0; i < hidden.length; i += 4) groups.push(hidden.slice(i, i + 4));
+      const group = groups[hiddenRotationIndex % groups.length];
+      hiddenRotationIndex += 1;
+      logEvent('hidden-account', null,
+        `rotation group=[${group.join(',')}] (${hiddenRotationIndex}/${groups.length} groups, ${hidden.length} hidden ON accounts, every ${approvalSweepMinutes} min)`);
+      group.forEach((id, i) => {
+        if (!sweepNextAt[id] || sweepNextAt[id] > now + i * HIDDEN_SWEEP_STAGGER_MS) {
+          sweepNextAt[id] = now + i * HIDDEN_SWEEP_STAGGER_MS;
+        }
+      });
+    }
+    const shown = visibleIds();
     for (const acc of ACCOUNTS) {
       if (!alwaysAllow.has(acc.id) || !views.has(acc.id)) continue;
-      if (!sweepNextAt[acc.id]) { sweepNextAt[acc.id] = now + sweepIntervalMs(); continue; }
+      if (!sweepNextAt[acc.id]) {
+        sweepNextAt[acc.id] = shown.includes(acc.id) ? now + sweepIntervalMs() : now + 15000;
+        continue;
+      }
       if (now >= sweepNextAt[acc.id]) {
-        sweepNextAt[acc.id] = now + sweepIntervalMs();
-        sweepApproval(acc.id, 'periodic');
+        // Shown: every interval. Hidden: rotation reschedules it;
+        // park far ahead so only rotation/weak-indicator triggers it.
+        sweepNextAt[acc.id] = shown.includes(acc.id)
+          ? now + sweepIntervalMs() : now + sweepIntervalMs() * 30;
+        sweepApproval(acc.id, shown.includes(acc.id) ? 'periodic' : 'hidden-rotation');
       }
     }
   };
@@ -2709,70 +3474,198 @@ async function waitForApprovalCard(id, deadline) {
   return false;
 }
 
-// Click ONLY an Activity/Approvals control (strict labels incl.
-// bottom-nav aria-labels). "Invite, new activity" is NOT the activity
-// page and is excluded, as are chat/unread controls.
+// Click ONLY a distinct Activity/Approvals control OUTSIDE the bottom
+// nav (strict labels). If the only Activity/History control is the
+// bottom-nav button, that place was already checked as bottom-nav and
+// this returns null. "Invite, new activity" is excluded, as are
+// chat/unread/settings/grid/ideas controls.
 async function sweepClickActivity(id) {
   const view = views.get(id);
   if (!view) return null;
   try {
     return await view.webContents.executeJavaScript(`(() => {
-      const SEL = 'button, [role="button"], a, [role="tab"]';
-      function visible(el) {
-        if (!el.getClientRects || el.getClientRects().length === 0) return false;
-        const cs = getComputedStyle(el);
-        return cs.display !== 'none' && cs.visibility !== 'hidden';
-      }
+      ${BOTTOM_NAV_JS}
+      const navEls = __mmBottomNav();
+      const inNav = (el) => navEls.some(n => n === el || n.contains(el));
       let best = null;
-      for (const el of document.querySelectorAll(SEL)) {
-        if (!visible(el)) continue;
+      for (const el of document.querySelectorAll('button, [role="button"], a, [role="tab"]')) {
+        if (!__mmVisible(el) || inNav(el)) continue;
         const vals = [el.getAttribute('aria-label'), el.innerText, el.getAttribute('title')];
         for (const v of vals) {
-          const s = (v || '').trim().replace(/\\s+/g, ' ').toLowerCase();
+          const s = (v || '').trim().replace(/\s+/g, ' ').toLowerCase();
           if (!s || s.length > 60) continue;
-          if (/invite|unread|open chat|new message|new chat/.test(s)) continue;
+          if (/invite|unread|open chat|new message|new chat|settings|preferences|grid|ideas|menu/.test(s)) continue;
           let score = 0;
-          if (/^(activity|approvals|approval|review|pending approvals|approval requests)$/.test(s)) score = 3;
-          else if (/\\bapprovals?\\b/.test(s)) score = 2;
-          else if (/\\bactivity\\b/.test(s)) score = 1;
+          if (/^(activity|approvals|approval|review|pending approvals|approval requests|history)$/.test(s)) score = 3;
+          else if (/\bapprovals?\b/.test(s)) score = 2;
+          else if (/\bactivity\b/.test(s)) score = 1;
           if (score && (!best || score > best.score)) best = { el, label: s, score };
         }
       }
       if (!best) return null;
-      try { best.el.focus(); } catch {}
-      for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
-        try { best.el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window })); } catch {}
-      }
-      try { best.el.click(); } catch {}
+      __mmClickEl(best.el);
       return best.label.slice(0, 60);
     })()`);
   } catch { return null; }
 }
 
-// Wait until countdown + click + return-to-chat fully settle.
-async function waitApproveSettled(id, timeoutMs) {
+// Wait until countdown + click + return-to-chat settle, or plainly fail
+// (no-button verdict / click-ineffective keeps the flag). Returns
+// 'approved' | 'failed' | 'timeout'.
+async function waitApproveSettled(id, timeoutMs, approvedBefore) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const acc = ACCOUNTS.find(a => a.id === id);
-    if (!pendingCountdowns.has(id) && !allowClickInProgress.has(id)
-        && !returnInProgress.has(id) && !(acc && acc.needsAllow)) return true;
+    const busy = pendingCountdowns.has(id) || allowClickInProgress.has(id)
+      || returnInProgress.has(id);
+    if (!busy && (lastApprovedAt[id] || 0) > approvedBefore && !(acc && acc.needsAllow)) {
+      return 'approved';
+    }
+    if (!busy && noButton[id]) return 'failed';
+    if (!busy && !(acc && acc.needsAllow) && (lastApprovedAt[id] || 0) > approvedBefore) {
+      return 'approved';
+    }
     await sleep(400);
   }
-  return false;
+  return (lastApprovedAt[id] || 0) > approvedBefore ? 'approved' : 'timeout';
 }
 
 async function sweepApproval(id, reason) {
   if (!loggedIn || !approvalSweep || !alwaysAllow.has(id) || !views.has(id)) return false;
   if (sweepInProgress.has(id) || huntInProgress.has(id)) return false;
   const acc = ACCOUNTS.find(a => a.id === id);
-  if (!acc || acc.needsAllow || pendingCountdowns.has(id)
+  if (!acc || pendingCountdowns.has(id)
       || allowClickInProgress.has(id) || returnInProgress.has(id)) return false;
+  // A card already flagged in this chat with no countdown running is
+  // exactly what place=chat approves; a running countdown is left alone
+  // (guard above). needsAllow alone no longer skips the sweep.
   sweepInProgress.add(id);
   const name = acc.name;
+  const hiddenAccount = isHiddenAccount(id);
+  if (hiddenAccount) {
+    recordEvent('hidden_account_check', id, reason.startsWith('weak') ? 'weak-indicator' : 'rotation');
+    logEvent('hidden-account', id, `check ${name}: hidden Always-Allow account sweep (${reason}); shown layout untouched`);
+  }
   const deadline = Date.now() + SWEEP_TIMEOUT_MS;
   let original = null;
   let approved = 0;
   let outcome = 'none'; // none | approved | abort
+  let stopSweep = false;
+  const attempted = new Set(); // signatures tried this sweep (retry next sweep, never suppressed)
+  const placeFoundTotal = { chat: 0, 'bottom-nav': 0, 'side-chats': 0, activity: 0 };
+  let bottomNavCounted = false;
+  const timeLeft = () => deadline - Date.now();
+  const canContinue = () => !stopSweep && approved < SWEEP_MAX_APPROVALS && timeLeft() > 1500;
+  async function typingOrBusy(place) {
+    const st = await pageState(id);
+    if (st && st.typing) {
+      logEvent('approval-sweep', id, `${name}: sweep stopped at place=${place} — user is typing in this tile; leaving the tile as-is`);
+      stopSweep = true;
+      outcome = approved ? 'approved' : 'abort';
+      return true;
+    }
+    return false;
+  }
+  // Approve the card now visible through the normal delay/countdown/
+  // click-verify flow. A found pending is never left unapproved unless
+  // click verification fails — then it is logged plainly, marked
+  // attempted for THIS sweep only, and retried next sweep.
+  async function approveVisibleCard(place, signature) {
+    const approvedBefore = lastApprovedAt[id] || 0;
+    logEvent('approval-sweep', id, `${name}: place=${place} approval card found — auto-allow countdown started`);
+    acc.needsAllow = true;
+    delete noButton[id]; // stale verdict must not fail this attempt
+    if (!pendingCountdowns.has(id)) startCountdown(id, defaultDelay(id));
+    const waitMs = Math.max(5000, Math.min(timeLeft(), (defaultDelay(id) + 35) * 1000));
+    const result = await waitApproveSettled(id, waitMs, approvedBefore);
+    if (result === 'approved') {
+      approved += 1;
+      recordEvent('approval_sweep_approved', id, `approved ${approved}`);
+      logEvent('approval-sweep', id, `${name}: place=${place} approved (${approved} this sweep)`);
+      huntReturnLock[id] = original;
+      chatReturnState[id] = original;
+      return true;
+    }
+    attempted.add(signature);
+    logEvent('approval-sweep', id,
+      `${name}: place=${place} pending approval could NOT be approved (${result === 'failed' ? 'click verification failed / no Allow button' : 'approve did not settle in time'}) — left pending, will retry next sweep (not suppressed)`);
+    return false;
+  }
+  async function backToOriginal(place) {
+    if (stopSweep) return false;
+    const ok = await returnTileToOriginal(id, original, 'approval-sweep');
+    if (!ok) {
+      logEvent('approval-sweep', id, `${name}: sweep aborted after place=${place} — could not verify return to original chat`);
+      stopSweep = true;
+      outcome = approved ? 'approved' : 'abort';
+    }
+    return ok;
+  }
+  // Places 2 and 4 share the shape: open page, verify markers, approve
+  // pending entries one by one (reopening after each approve/return).
+  async function checkApprovalPagePlace(place, opener) {
+    let firstFound = 0;
+    let logged = false;
+    while (canContinue()) {
+      if (await typingOrBusy(place)) break;
+      const opened = await opener();
+      if (!opened || !opened.ok) {
+        if (!logged) {
+          logEvent('approval-sweep', id, `${name}: place=${place} found=0 (${(opened && opened.reason) || 'not found'})`);
+          logged = true;
+        }
+        break;
+      }
+      const verify = await waitApprovalPageVerify(id, Math.min(5000, Math.max(1000, timeLeft())));
+      if (!verify.ok) {
+        logEvent('approval-sweep', id,
+          `${name}: place=${place} aborted — page did not verify as approval/history/activity (wrong page); clicking nothing there, returning to chat`);
+        if (!logged) {
+          logEvent('approval-sweep', id, `${name}: place=${place} found=0 (verification failed)`);
+          logged = true;
+        }
+        await backToOriginal(place);
+        break;
+      }
+      await sleep(600);
+      const st = await pageState(id);
+      const cardHere = !!(st && (st.hasReview || st.hasApprove));
+      const counted = await countPendingEntries(id, { exclude: [...attempted] });
+      const found = Math.max(counted.count, cardHere ? 1 : 0);
+      logEvent('approval-sweep', id, `${name}: place=${place} found=${found} (opened ${opened.via}, verified: ${verify.markers.join(', ')}; entries: ${(counted.texts || []).join(' | ') || 'none'})`);
+      if (!logged) { firstFound = found; logged = true; placeFoundTotal[place] += found; }
+      if (!found) { await backToOriginal(place); break; }
+      if (cardHere) {
+        const sig = `${place}:card:${normalizeUrl(st.href)}`;
+        if (attempted.has(sig)) { await backToOriginal(place); break; }
+        await approveVisibleCard(place, sig);
+        if (!await backToOriginal(place)) break;
+        continue;
+      }
+      let rowText = null;
+      for (let attempt = 0; attempt < 3 && !rowText; attempt++) {
+        if (attempt) await sleep(700);
+        rowText = await huntClickPendingRow(id, { exclude: [...attempted] });
+      }
+      if (!rowText) {
+        const btns = await listVisibleButtons(id).catch(() => []);
+        logEvent('approval-sweep', id, `${name}: place=${place} pending entry counted but no clickable row — left pending, will retry next sweep; visible controls: ${(btns || []).join(' | ')}`);
+        await backToOriginal(place);
+        break;
+      }
+      logEvent('approval-sweep', id, `${name}: place=${place} opened pending entry "${rowText}" — waiting for the approval card`);
+      const cardFound = await waitForApprovalCard(id, Math.min(deadline, Date.now() + 15000));
+      if (!cardFound) {
+        attempted.add(rowText);
+        logEvent('approval-sweep', id, `${name}: place=${place} entry "${rowText}" opened but no approval card appeared — left pending, will retry next sweep`);
+        if (!await backToOriginal(place)) break;
+        continue;
+      }
+      await approveVisibleCard(place, rowText);
+      if (!await backToOriginal(place)) break;
+    }
+    return firstFound;
+  }
   try {
     const state = await pageState(id);
     if (!state || !state.href) {
@@ -2784,66 +3677,113 @@ async function sweepApproval(id, reason) {
       logEvent('approval-sweep', id, `${name}: sweep skipped — user is typing in this tile (${reason})`);
       return true;
     }
-    if (state.hasReview || state.hasApprove) {
-      logEvent('approval-sweep', id, `${name}: sweep skipped — approval card already in this chat (${reason})`);
-      return true;
-    }
     recordEvent('approval_sweep_start', id, reason.startsWith('weak') ? 'weak-indicator' : 'periodic');
     original = { href: state.href, historyLength: state.historyLength, capturedAt: Date.now() };
     huntReturnLock[id] = original;
     chatReturnState[id] = original;
-    logEvent('approval-sweep', id, `${name}: sweep start (${reason}); original chat ${original.href}`);
+    logEvent('approval-sweep', id,
+      `${name}: sweep start (${reason}); checking chat, bottom-nav, side-chats, activity; max ${SWEEP_MAX_APPROVALS} approvals, ${Math.round(SWEEP_TIMEOUT_MS / 1000)}s; original chat ${original.href}`);
     focusTileView(id);
-    while (approved < SWEEP_MAX_APPROVALS && Date.now() < deadline) {
-      const via = await sweepClickActivity(id) || await huntClickChatsList(id);
-      if (!via) {
-        logEvent('approval-sweep', id, `${name}: sweep aborted — no Activity/Approvals or chats-list control found`);
-        outcome = approved ? 'approved' : 'abort';
-        break;
-      }
-      logEvent('approval-sweep', id, `${name}: opened "${via}" — looking for pending approvals`);
-      let rowText = null;
-      let cardHere = false;
-      for (let attempt = 0; attempt < 3 && Date.now() < deadline; attempt++) {
-        await sleep(attempt === 0 ? 1200 : 1800);
+    // Repeat passes until a full pass finds zero pending, or the
+    // approval cap / timeout is hit.
+    for (let pass = 1; pass <= 4 && canContinue(); pass++) {
+      let passFound = 0;
+      // (1) Current tile chat card.
+      if (canContinue() && !await typingOrBusy('chat')) {
         const st = await pageState(id);
-        if (st && (st.hasReview || st.hasApprove)) { cardHere = true; break; }
-        rowText = await huntClickPendingRow(id);
-        if (rowText) break;
+        const cardHere = !!(st && (st.hasReview || st.hasApprove));
+        const sig = `chat:card:${normalizeUrl(original.href)}`;
+        const found = cardHere && !attempted.has(sig) ? 1 : 0;
+        logEvent('approval-sweep', id, `${name}: place=chat found=${found} (pass ${pass})`);
+        placeFoundTotal.chat += found;
+        passFound += found;
+        if (found) {
+          await approveVisibleCard('chat', sig);
+          if (!await backToOriginal('chat')) break;
+        }
       }
-      if (!cardHere && !rowText) {
-        logEvent('approval-sweep', id, `${name}: sweep found nothing pending (${approved} approved this sweep)`);
-        outcome = approved ? 'approved' : 'none';
+      // (2) Bottom-nav approval/history page.
+      if (canContinue()) {
+        passFound += await checkApprovalPagePlace('bottom-nav', async () => {
+          const nav = await bottomNavClick(id, 'approval');
+          if (!bottomNavCounted) {
+            bottomNavCounted = true;
+            recordEvent('bottom_nav_sweep', id,
+              nav.ok ? (nav.mode === 'label' ? 'label' : 'position-fallback') : 'none');
+          }
+          if (!nav.ok) {
+            return { ok: false, reason: `no bottom-nav approval/history button (${nav.reason}; labels=[${(nav.labels || []).map(l => JSON.stringify(l)).join(',')}])` };
+          }
+          return { ok: true, via: `bottom-nav (${nav.mode}${nav.label ? ` "${nav.label}"` : ''})` };
+        });
+      }
+      // (3) Chats / side-chats list: unread or needs-approval rows.
+      if (canContinue()) {
+        let firstFound = 0;
+        let logged = false;
+        while (canContinue()) {
+          if (await typingOrBusy('side-chats')) break;
+          let chatsLabel = null;
+          for (let attempt = 0; attempt < 3 && !chatsLabel; attempt++) {
+            if (attempt) await sleep(700);
+            chatsLabel = await huntClickChatsList(id);
+          }
+          if (!chatsLabel) {
+            if (!logged) {
+              logEvent('approval-sweep', id, `${name}: place=side-chats found=0 (no chats/side-chats list control)`);
+              logged = true;
+            }
+            break;
+          }
+          await sleep(900);
+          const counted = await countPendingEntries(id, { unread: true, exclude: [...attempted] });
+          logEvent('approval-sweep', id, `${name}: place=side-chats found=${counted.count} (opened chats list via "${chatsLabel}")`);
+          if (!logged) { firstFound = counted.count; logged = true; placeFoundTotal['side-chats'] += counted.count; }
+          if (!counted.count) { await backToOriginal('side-chats'); break; }
+          const rowText = await huntClickPendingRow(id, { unread: true, exclude: [...attempted] });
+          if (!rowText) {
+            logEvent('approval-sweep', id, `${name}: place=side-chats unread/pending row counted but not clickable — left pending, will retry next sweep`);
+            await backToOriginal('side-chats');
+            break;
+          }
+          logEvent('approval-sweep', id, `${name}: place=side-chats opened "${rowText}" — waiting for the approval card`);
+          const cardFound = await waitForApprovalCard(id, Math.min(deadline, Date.now() + 12000));
+          if (!cardFound) {
+            attempted.add(rowText);
+            logEvent('approval-sweep', id, `${name}: place=side-chats "${rowText}" had no approval card — checked, moving on (retried next sweep if still marked)`);
+            if (!await backToOriginal('side-chats')) break;
+            continue;
+          }
+          await approveVisibleCard('side-chats', rowText);
+          if (!await backToOriginal('side-chats')) break;
+        }
+        passFound += firstFound;
+      }
+      // (4) Activity area, only if distinct from the bottom-nav page.
+      if (canContinue()) {
+        passFound += await checkApprovalPagePlace('activity', async () => {
+          const label = await sweepClickActivity(id);
+          if (!label) return { ok: false, reason: 'no distinct Activity control outside the bottom nav' };
+          return { ok: true, via: `activity control "${label}"` };
+        });
+      }
+      logEvent('approval-sweep', id,
+        `${name}: sweep pass ${pass} complete — found ${passFound}, approved ${approved} so far`);
+      if (stopSweep) break;
+      if (passFound === 0) break; // full pass, zero pending anywhere
+      if (approved >= SWEEP_MAX_APPROVALS) {
+        logEvent('approval-sweep', id, `${name}: sweep reached max ${SWEEP_MAX_APPROVALS} approvals — any remaining pending retries next sweep`);
         break;
       }
-      if (rowText) logEvent('approval-sweep', id, `${name}: opened pending entry "${rowText}" — waiting for the approval card`);
-      const found = cardHere || await waitForApprovalCard(id, Math.min(deadline, Date.now() + 20000));
-      if (!found) {
-        logEvent('approval-sweep', id, `${name}: sweep aborted — pending entry opened but no approval card appeared`);
-        outcome = approved ? 'approved' : 'abort';
+      if (timeLeft() <= 1500) {
+        logEvent('approval-sweep', id, `${name}: sweep timeout (${Math.round(SWEEP_TIMEOUT_MS / 1000)}s) — any remaining pending retries next sweep`);
         break;
       }
-      logEvent('approval-sweep', id, `${name}: approval card found by sweep — auto-allow countdown started`);
-      const approvedBefore = lastApprovedAt[id] || 0;
-      acc.needsAllow = true;
-      if (!pendingCountdowns.has(id)) startCountdown(id, defaultDelay(id));
-      const settled = await waitApproveSettled(id, Math.max(5000, deadline - Date.now()));
-      if (settled && (lastApprovedAt[id] || 0) > approvedBefore) {
-        approved += 1;
-        recordEvent('approval_sweep_approved', id, `approved ${approved}`);
-        logEvent('approval-sweep', id, `${name}: sweep approved ${approved} approval(s) so far`);
-        // finishAutoAllow deleted the lock only on failure; keep the
-        // return target pinned for any further approvals this sweep.
-        huntReturnLock[id] = original;
-        chatReturnState[id] = original;
-        continue;
-      }
-      logEvent('approval-sweep', id, `${name}: sweep aborted — approve did not settle in time`);
-      outcome = approved ? 'approved' : 'abort';
-      break;
     }
     if (approved) outcome = 'approved';
-    logEvent('approval-sweep', id, `${name}: sweep ${outcome} — ${approved} approved (${reason})`);
+    else if (!stopSweep) outcome = 'none';
+    logEvent('approval-sweep', id,
+      `${name}: sweep ${outcome} — ${approved} approved (${reason}); places found chat=${placeFoundTotal.chat} bottom-nav=${placeFoundTotal['bottom-nav']} side-chats=${placeFoundTotal['side-chats']} activity=${placeFoundTotal.activity}`);
     return true;
   } catch (e) {
     outcome = approved ? 'approved' : 'abort';
@@ -2858,12 +3798,15 @@ async function sweepApproval(id, reason) {
     if (outcome === 'none') recordEvent('approval_sweep_none', id);
     if (outcome === 'abort') recordEvent('approval_sweep_abort', id);
     delete huntReturnLock[id];
-    if (original && original.href) {
-      const cur = await pageState(id).catch(() => null);
-      if (!cur || normalizeUrl(cur.href) !== normalizeUrl(original.href)) {
-        navigateTileTo(id, original.href);
-        logEvent('approval-sweep', id, `${name}: back on original chat ${original.href}`);
-      }
+    if (original && original.href && !stopSweep) {
+      await returnTileToOriginal(id, original, 'approval-sweep');
+    }
+    if (hiddenAccount) {
+      if (approved) recordEvent('hidden_account_approved', id, `approved ${approved}`);
+      logEvent('hidden-account', id, `approved ${name}: ${approved} approval(s) in background; account returned to hidden offscreen`);
+      layoutViews({ push: false }); // re-park offscreen, shown tiles untouched
+    } else {
+      recoverTileView(id, 'sweep', true); // v1.0.23 re-assert bounds+visibility
     }
     pushState();
   }
@@ -2899,6 +3842,54 @@ function readLogTailLines() {
   }
 }
 
+
+// v1.0.23 RAM per tile (user asked if the app became heavy — answer with
+// data, not a guess): Electron process metrics mapped to tile views by
+// OS pid. Sanitized numbers + account labels only; no URLs/emails/text.
+// Hidden OFF accounts have no view and no entry; hidden ON accounts show
+// as hidden/offscreen. Collected on app-entered, hourly, and when the
+// diagnostics doc is built (throttled), never on a fast poll.
+let lastRamMetrics = null;
+let lastRamAt = 0;
+function collectRamMetrics(reason) {
+  try {
+    const metrics = app.getAppMetrics();
+    const byPid = new Map(metrics.map(m => [m.pid, m]));
+    const mb = (kb) => Math.round((Number(kb) || 0) / 1024);
+    const shown = new Set(visibleIds());
+    const tiles = [];
+    for (const acc of ACCOUNTS) {
+      const v = views.get(acc.id);
+      if (!v) continue;
+      let pid = null;
+      try { pid = v.webContents.getOSProcessId(); } catch {}
+      const m = pid ? byPid.get(pid) : null;
+      tiles.push({
+        id: acc.id,
+        label: `Muse ${acc.id}`,
+        state: shown.has(acc.id) ? 'shown' : (alwaysAllow.has(acc.id) ? 'hidden' : 'parked'),
+        ramMB: m && m.memory ? mb(m.memory.workingSetSize) : null,
+        cpu: m && m.cpu ? Math.round(m.cpu.percentCPUUsage * 10) / 10 : null,
+      });
+    }
+    let shellMB = null;
+    try {
+      const sm = byPid.get(win.webContents.getOSProcessId());
+      if (sm && sm.memory) shellMB = mb(sm.memory.workingSetSize);
+    } catch {}
+    const totalMB = metrics.reduce((n, m) => n + (m.memory ? mb(m.memory.workingSetSize) : 0), 0);
+    lastRamMetrics = { at: new Date().toISOString(), shellMB, totalMB, tiles };
+    lastRamAt = Date.now();
+    const parts = tiles.map(t => `${t.label} ${t.state} ${t.ramMB == null ? '?' : t.ramMB}MB`);
+    logEvent('ram', null,
+      `${reason || 'check'}: shell ${shellMB == null ? '?' : shellMB}MB, total ${totalMB}MB, ${tiles.length} live view(s) [${parts.join(', ')}]`);
+    return lastRamMetrics;
+  } catch (e) {
+    logEvent('ram', null, `metrics failed: ${(e && e.message) || e}`);
+    return lastRamMetrics;
+  }
+}
+
 function buildCurrentDiagnosticsDoc() {
   let eventSummaryToday = null;
   try {
@@ -2911,6 +3902,7 @@ function buildCurrentDiagnosticsDoc() {
     platform: process.platform,
     lines: readLogTailLines(),
     eventSummaryToday,
+    ram: (Date.now() - lastRamAt > 60000 ? collectRamMetrics('diagnostics') : lastRamMetrics),
     recentEvents: eventCounts.recentEventLog(eventStore, 200),
     secrets: diagnosticsSecrets(),
   });
@@ -2942,6 +3934,39 @@ function diagnosticsTailChanged() {
   } catch { return false; }
 }
 
+function diagStatePath() { return path.join(app.getPath('userData'), 'muse-multi-diagnostics-state.json'); }
+function loadDiagState() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(diagStatePath(), 'utf8'));
+    diagState = {
+      lastUploadAt: Number(raw.lastUploadAt) || 0,
+      lastSeenVersion: raw.lastSeenVersion || null,
+      lastHash: raw.lastHash || null,
+      pending: !!raw.pending,
+    };
+  } catch {}
+  diagLastUploadAt = diagState.lastUploadAt || 0;
+  diagLastHash = diagState.lastHash || null;
+  diagVersionChanged = !!(diagState.lastSeenVersion
+    && diagState.lastSeenVersion !== app.getVersion());
+  if (diagVersionChanged) {
+    logEvent('diagnostics-upload', null,
+      `version changed ${diagState.lastSeenVersion} -> ${app.getVersion()} — diagnostics upload will fire on entry`);
+  }
+}
+function persistDiagState() {
+  diagState.lastUploadAt = diagLastUploadAt || diagState.lastUploadAt || 0;
+  diagState.lastHash = diagLastHash || diagState.lastHash || null;
+  try {
+    fs.writeFileSync(diagStatePath() + '.tmp', JSON.stringify(diagState, null, 2));
+    fs.renameSync(diagStatePath() + '.tmp', diagStatePath());
+  } catch {}
+}
+function diagUploadDue() {
+  return diagVersionChanged || diagState.pending
+    || !diagState.lastUploadAt
+    || Date.now() - diagState.lastUploadAt > DIAG_HOURLY_MS;
+}
 function scheduleDiagnosticsUpload(reason) {
   if (!uploadDiagnostics || !loggedIn || !firebaseConfig || !firebaseSession) return;
   if (diagUploadTimer) return; // one pending upload is enough
@@ -2958,8 +3983,23 @@ function scheduleDiagnosticsUpload(reason) {
 }
 
 async function uploadDiagnosticsLog(reason, opts) {
-  const force = !!(opts && opts.force); // quit: bypass the 5-min cap
-  if (!uploadDiagnostics || !loggedIn || !firebaseConfig || !firebaseSession) return false;
+  const force = !!(opts && opts.force); // bypass 5-min cap + change-hash
+  if (!uploadDiagnostics) return false; // Settings toggle OFF blocks all
+  if (!loggedIn) return false;
+  if (!firebaseConfig || !firebaseSession) {
+    if (force) {
+      // e.g. resume entry whose Firebase session could not refresh:
+      // never silently drop the upload — persist pending and retry on
+      // next login / hourly check.
+      diagState.pending = true;
+      persistDiagState();
+      diagUploadStatus = 'Diagnostics upload pending — will upload when Firebase session is available.';
+      logEvent('diagnostics-upload', null,
+        `diagnostics log upload: deferred (${reason}) — no Firebase session yet; pending upload saved, will retry`);
+      pushState();
+    }
+    return false;
+  }
   if (diagUploadInFlight) return diagUploadInFlight;
   if (!force && diagLastUploadAt && Date.now() - diagLastUploadAt < DIAG_MIN_INTERVAL_MS) {
     scheduleDiagnosticsUpload(reason);
@@ -2969,19 +4009,25 @@ async function uploadDiagnosticsLog(reason, opts) {
     try {
       const doc = buildCurrentDiagnosticsDoc();
       const hash = diagnosticsDocHash(doc);
-      if (hash === diagLastHash) return true; // change-only: nothing new
+      if (!force && hash === diagLastHash) return true; // change-only (force bypasses)
       const token = await ensureFreshIdToken();
       if (!token || !firebaseSession) throw new Error('no Firebase session');
       await firebase.uploadDiagnosticsDoc(firebaseConfig, firebaseSession.uid, token, doc);
       diagLastHash = hash;
       recordEvent('diagnostics_upload_success');
       diagLastUploadAt = Date.now();
+      diagState.pending = false;
+      diagState.lastSeenVersion = app.getVersion();
+      diagVersionChanged = false;
+      persistDiagState();
       diagUploadStatus = `Diagnostics log uploaded to Firebase (${reason}, ${new Date().toLocaleTimeString()}).`;
       logEvent('diagnostics-upload', null, `diagnostics log upload: yes (${reason}, ${doc.lines.length} lines)`);
       pushState();
       return true;
     } catch {
       recordEvent('diagnostics_upload_fail');
+      diagState.pending = true;
+      persistDiagState();
       // Offline / rules not pasted yet / quota: stay local, retry at the
       // next trigger. Never popup, never block core.
       diagUploadStatus = 'Diagnostics log is saved on this PC; Firebase upload will retry automatically.';
@@ -2998,7 +4044,12 @@ async function uploadDiagnosticsLog(reason, opts) {
 
 function startDiagnosticsTimer() {
   if (diagHourlyTimer) return;
-  diagHourlyTimer = setInterval(() => { uploadDiagnosticsLog('hourly check'); }, DIAG_HOURLY_MS);
+  diagHourlyTimer = setInterval(() => {
+    // Persisted last-upload survives restarts: stale/pending/version
+    // uploads force through; otherwise the normal change-only check.
+    if (diagUploadDue()) uploadDiagnosticsLog('hourly stale check', { force: true });
+    else uploadDiagnosticsLog('hourly check');
+  }, DIAG_HOURLY_MS);
   if (diagHourlyTimer.unref) diagHourlyTimer.unref();
 }
 
@@ -3244,6 +4295,15 @@ async function returnToChatAfterApprove(id, via) {
         returned = isChatState(state, remembered);
       } catch {}
     }
+    // 3b) v1.0.23 bottom-nav chat button (the real Muse UI control).
+    if (!returned) {
+      const viaChat = await bottomNavClick(id, 'chat');
+      if (viaChat.ok) {
+        attempts.push(`bottom-nav-chat:${viaChat.mode}`);
+        state = await waitForChatReturn(id, remembered, 3000, 900);
+        returned = isChatState(state, remembered);
+      }
+    }
     // 4) Load the remembered chat URL. Same-URL loadURL reloads the
     // chat route, which drops any in-page permission panel; the
     // session/login lives in the partition and survives.
@@ -3294,6 +4354,7 @@ async function returnToChatAfterApprove(id, via) {
   if (returnedToGrid) logEvent('approve-returned', id, `${name}: returned to grid view`);
   syncTileLoading();
   layoutViews();
+  recoverTileView(id, 'approve-return', true); // v1.0.23
 }
 
 // Wait for an in-progress return-to-chat before clicking approval
@@ -3428,6 +4489,10 @@ async function finishAutoAllow(id, delaySec) {
     if (pendingAllowFingerprint[id]) lastApprovedFingerprint[id] = pendingAllowFingerprint[id];
     delete pendingAllowFingerprint[id];
     touchActivity(id, 'allow');
+    if (isHiddenAccount(id)) {
+      recordEvent('hidden_account_approved', id, 'direct');
+      logEvent('hidden-account', id, `approved ${acc ? acc.name : 'Muse ' + id}: direct detection auto-approved in background`);
+    }
     logEvent('auto-allowed', id, `${acc ? acc.name : 'Muse ' + id} auto-allowed after ${delaySec}s${res.stage === 'review-then-approve' ? ' (Review clicked, then Approve clicked)' : ''} [allow-path: ${res.allowPath || 'plain-allow'}]`);
     saveState();
     if (win) win.webContents.send('auto-allowed', { at: autoAllowLog[autoAllowLog.length - 1].at, clicked, delay: delaySec, id, label: res.label, stage: res.stage });
@@ -4270,6 +5335,7 @@ function startCompanion() {
       alwaysAllow: (id, value) => {
         if (value) { alwaysAllow.add(id); recordEvent('toggle_on', id); maybeStartPendingCountdown(id); }
         else { alwaysAllow.delete(id); recordEvent('toggle_off', id); cancelCountdown(id, true); }
+        ensureHiddenAlwaysAllowViews('companion-toggle'); resetSweepSchedule();
         saveState(); layoutViews();
         return true;
       },
@@ -4326,6 +5392,7 @@ onApp('set-layout', (_e, n) => {
   if (layout === 1 && !wasFullscreen) recordEvent('fullscreen_enter', focusedId);
   if (layout !== 1 && wasFullscreen) recordEvent('fullscreen_exit', focusedId);
   saveState(); syncTileLoading(); layoutViews();
+  setTimeout(() => recoverAllTileViews('layout-change', true), 300); // v1.0.23
 });
 onApp('toggle-event-recording', (_e, value) => {
   eventStore.enabled = !!value;
@@ -4348,7 +5415,7 @@ onApp('toggle-upload-diagnostics', (_e, value) => {
   saveState();
   logEvent('diagnostics-upload-setting', null, `diagnostics log auto-upload ${uploadDiagnostics ? 'on' : 'off'}`);
   pushState();
-  if (uploadDiagnostics) uploadDiagnosticsLog('turned on');
+  if (uploadDiagnostics) uploadDiagnosticsLog('turned on', { force: true });
 });
 onApp('toggle-instant-ui-updates', (_e, value) => {
   instantUiUpdates = !!value;
@@ -4367,6 +5434,12 @@ onApp('toggle-instant-ui-updates', (_e, value) => {
     if (activeUiSource === 'bundle') loadShell();
     checkUiUpdate('toggle on');
   }
+  pushState();
+});
+onApp('toggle-advanced-mode', (_e, value) => {
+  advancedMode = !!value;
+  saveState();
+  logEvent('ui-mode', null, advancedMode ? 'Advanced mode on (extras visible)' : 'Lite/simple mode (accounts + Always Allow + layout + update)');
   pushState();
 });
 onApp('toggle-approval-sweep', (_e, value) => {
@@ -4439,6 +5512,8 @@ onApp('toggle-always-allow', (_e, { id, value }) => {
     if (tileScanLatest[id]) delete tileScanLatest[id].indicatorSig;
   }
   else { alwaysAllow.delete(id); cancelCountdown(id, true); }
+  ensureHiddenAlwaysAllowViews('toggle');
+  resetSweepSchedule();
   saveState(); layoutViews();
   if (win) win.webContents.send('always-allow-changed', { id, value });
 });
@@ -4458,6 +5533,8 @@ onApp('toggle-always-allow-all', (_e, value) => {
     ACCOUNTS.forEach(a => maybeStartPendingCountdown(a.id));
   }
   else { alwaysAllow.clear(); for (const id of [...pendingCountdowns.keys()]) cancelCountdown(id, true); }
+  ensureHiddenAlwaysAllowViews('toggle-all');
+  resetSweepSchedule();
   saveState(); layoutViews();
   logEvent('always-allow-all', null, value ? 'Always Allow turned ON for all accounts' : 'Always Allow turned OFF for all accounts');
 });
@@ -4525,7 +5602,7 @@ onApp('schedule-comment', (_e, { accountId, at, text }) => {
 });
 onApp('set-language', (_e, lang) => { language = lang; saveState(); layoutViews(); });
 onApp('settings-opened', () => { if (!settingsOpen) recordEvent('settings_opened'); settingsOpen = true; layoutViews(); });
-onApp('settings-closed', () => { settingsOpen = false; layoutViews(); });
+onApp('settings-closed', () => { settingsOpen = false; layoutViews(); recoverAllTileViews('settings-closed', true); });
 onApp('set-theme', (_e, t) => { theme = t; saveState(); layoutViews(); });
 // v1.0.5: the old optional PIN lock is removed — the mandatory login gate
 // is the one and only entry requirement.
@@ -4546,6 +5623,45 @@ ipcMain.handle('get-app-version', () => app.getVersion());
 ipcMain.on('ui-shell-ready', (e) => { if (win && e.sender === win.webContents) onShellReady(); });
 ipcMain.on('shell-typing', (e, value) => { if (win && e.sender === win.webContents) shellTyping = !!value; });
 ipcMain.on('network-online', () => { logEvent('network-online', null, 'renderer reported network back online'); maybeCheckUpdatesOnOnline('network back online (renderer online event)'); });
+// v1.0.23 tile-view recovery: renderer tile-body rects (see renderer
+// reportTileRects). Validated + clamped; only a material change relayouts,
+// and without a state push, so rect reports cannot loop with renders.
+onApp('tile-rects', (e, rects) => {
+  if (!win || e.sender !== win.webContents || !Array.isArray(rects)) return;
+  const [w, h] = win.getContentSize();
+  let changed = false;
+  for (const r of rects.slice(0, 40)) {
+    const id = Number(r && r.id);
+    if (!ACCOUNTS.some(a => a.id === id)) continue;
+    const clean = {
+      x: Math.max(0, Math.min(w, Math.round(Number(r.x) || 0))),
+      y: Math.max(0, Math.min(h, Math.round(Number(r.y) || 0))),
+      width: Math.max(0, Math.min(w, Math.round(Number(r.width) || 0))),
+      height: Math.max(0, Math.min(h, Math.round(Number(r.height) || 0))),
+      status: String(r.status || ''),
+      placeholder: !!r.placeholder,
+      placeholderMs: Math.max(0, Number(r.placeholderMs) || 0),
+      at: Date.now(),
+    };
+    const prev = rendererTileRects.get(id);
+    if (!prev || boundsDrifted(prev, clean) || prev.placeholder !== clean.placeholder) changed = true;
+    rendererTileRects.set(id, clean);
+  }
+  if (changed) layoutViews({ push: false });
+});
+// VM test hook only (env-gated, like the other MUSE_MULTI_* hooks):
+// simulate the blank-tile drift so the watchdog recovery can be proven.
+if (process.env.MUSE_MULTI_TEST_HOOKS === '1') {
+  onApp('test-tile-drift', (_e, id) => {
+    const view = views.get(Number(id));
+    if (!view) return;
+    try { view.setBounds({ x: 0, y: 0, width: 0, height: 0 }); } catch {}
+    try { view.setVisible(false); } catch {}
+    logEvent('tile-view', Number(id), 'test hook: simulated bounds drift (0x0, invisible)');
+  });
+  onApp('test-minimize', () => { if (win) win.minimize(); });
+  onApp('test-restore', () => { if (win) { win.restore(); win.show(); } });
+}
 onApp('get-companion-info', () => {
   if (win) win.webContents.send('companion-info', { port: COMPANION_PORT, token: companionToken, url: `http://localhost:${COMPANION_PORT}` });
 });
