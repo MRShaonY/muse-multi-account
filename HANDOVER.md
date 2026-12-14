@@ -1,6 +1,6 @@
-# Muse Multi — Handover for any Muse agent (v1.0.18, Windows)
+# Muse Multi — Handover for any Muse agent (v1.0.19, Windows)
 
-Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.18. 10+ Muse accounts in one window behind one mandatory login, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
+Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.19. 10+ Muse accounts in one window behind one mandatory login, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
 
 ## Single source of truth
 - GitHub private repo (user chose GitHub, 2026-12-09). Proposed name: **`muse-multi-account`**. Repo does NOT exist yet — see README "GitHub setup" for the exact steps. This folder is the repo root.
@@ -481,3 +481,74 @@ Evidence (user PC + Firebase diagnostics, 2026-12-14): force update 1.0.15→1.0
 - Electron Xvfb+CDP fake-Muse/mock-release 20/20: strong indicator hunt main->chats list->pending side-chat row->Review/Approve auto-allowed after 3s->return; no indicator = no hunt/navigation; strong indicator but no pending row = abort + return + no auto-allow; NSIS EXE asset staged, fake installer spawned+verified alive before quit, app exit 0, /S args received, resume token written; EXE 404 -> zip fallback, heartbeat seen before quit, app quit, new files installed, relaunch marker.
 - node --check changed JS. Parent publishes release v1.0.18 (build agent must NOT publish); GitHub Actions installer EXE must be attached to release or NSIS route falls back to zip. User one-clean-install still required once because old Program Files/portable copies remain until removed.
 
+## Version 1.0.19 (2026-12-14) — count ALL meaningful app events
+
+User asked why ordinary activity did not show in Firebase, then said
+"count all events". `events.js` now has a grouped catalog (64 counters:
+App / Tiles and accounts / Allow / Update / Sync and diagnostics /
+Companion / Settings) with per-account breakdowns, delay/layout/
+companion-command breakdowns, grouped Settings Usage report + Copy
+report, and the full counts in both the Firebase event summary and the
+diagnostics document's `eventSummaryToday`. Legacy names (`auto_allow`,
+`update_downloaded_auto`, `update_installed`, `update_fail`) stay in
+sync beside canonical aliases (`auto_approve`,
+`update_download_success`, `update_install_success/fail`,
+`approve_fail`); pre-v1.0.19 days backfill the aliases on load.
+`logout` is catalogued but reserved: there is no logout action in the
+app yet, so it stays 0. Companion connect counts once per client per
+run (state polls are not commands); companion commands count by fixed
+type only. Diagnostics change-hash now includes the event summary
+(minus the upload counters themselves) so counter-only changes flush
+on the existing login/hourly/quit/important-event triggers without
+self-triggered upload loops; event-summary upload counts itself before
+snapshotting so its signature stays stable. No core allow/update
+behavior changed.
+
+### Event catalog (v1.0.19)
+
+Daily counters, kept 30 days, per-account breakdown where relevant.
+Counts, timings, and fixed labels only — never chat text, emails,
+passwords, tokens, or URLs with query strings. Legacy v1.0.10 names
+(`auto_allow`, `update_downloaded_auto`, `update_installed`,
+`update_fail`) are kept in sync beside the clearer canonical names so
+history stays comparable.
+
+- **App:** `app_open`, `app_close`, `login_success`, `login_fail`,
+  `logout` (reserved — the app has no logout action yet, so it stays 0),
+  `update_resume_login`, `crash_or_hang`
+- **Tiles and accounts:** `tile_load_success`, `tile_load_fail`
+  (timeout/cert/crash/hang/other), `tile_reload`, `account_added`,
+  `account_removed`, `layout_changed` (+ layouts used 1/4/6/9),
+  `fullscreen_enter`, `fullscreen_exit`, `tile_focus`
+- **Allow:** `toggle_on`, `toggle_off`, `always_allow_all_on`,
+  `always_allow_all_off`, `delay_changed` (+ delay chosen 3s/4s/5s),
+  `allow_detected`, `countdown_started`, `countdown_cancelled`,
+  `auto_approve` (per account, + Always-allow toggle/button/plain path),
+  `manual_approve`, `approve_fail`, `click_ineffective`, `click_retry`,
+  `approval_hunt_start`, `approval_hunt_success`, `approval_hunt_fail`,
+  `return_to_chat_success`, `return_to_chat_fail`
+- **Update:** `update_check`, `update_check_fail`, `update_available`,
+  `update_download_start`, `update_download_success`,
+  `update_download_fail`, `update_countdown`, `update_install_start`,
+  `update_install_success`, `update_install_fail`,
+  `update_blocked_not_writable`, `heartbeat_abort`
+- **Sync and diagnostics:** `profile_sync_success`, `profile_sync_fail`,
+  `diagnostics_upload_success`, `diagnostics_upload_fail`,
+  `event_summary_upload`
+- **Companion:** `companion_connect` (once per client per app run),
+  `companion_command` (by fixed type: allow / always_allow /
+  always_allow_all / comment / other — comment text is never recorded)
+- **Settings:** `settings_opened`, `username_set`, `email_changed`,
+  `diagnostics_toggle_on`, `diagnostics_toggle_off`
+
+Settings → Usage report shows the full catalog grouped (App / Tiles and
+accounts / Allow / Update / Sync and diagnostics / Companion / Settings)
+for today and the last 7 days, with per-account rows and Copy report.
+The same counts ride in the Firebase event summary
+(`users/{uid}/eventSummaries/{date}`) and in the diagnostics document's
+`eventSummaryToday`, flushing on the existing triggers (login, hourly,
+quit, important Allow/update events). Upload cadence is unchanged.
+
+**Publish rule unchanged:** the parent publishes ONLY with the user's
+permission. v1.0.19 was built, tested, zipped, and pushed to `main`;
+the release was NOT published by the build agent.

@@ -1,4 +1,4 @@
-# Muse Multi — v1.0.18 (Windows)
+# Muse Multi — v1.0.19 (Windows)
 
 10+ Muse accounts in one Windows window, behind one mandatory login. Split grid 1 / 4 / 6 / 9, priority, Allow brings to front, per-account Always Allow with 3/4/5-second delay, Always Allow All button, Firebase login + cloud profile sync (optional), per-account usage analysis, Chrome + Mobile Live Companions, fully automatic updates (download, install and restart by itself, 10s cancel grace), and an account-wide pending-approval finder for cards waiting in another chat.
 
@@ -103,11 +103,11 @@ To publish a release (github.com, signed in as the owner, or via his Hermes agen
 - Then put the Web app's `firebaseConfig` values into `firebase-config.json` — beside `Muse Multi.exe`, in the app folder, or in `%APPDATA%\Muse Multi` — and restart the app. Dropping the file in activates Firebase login + sync with no rebuild. The shipped `firebase-config.json` is an empty placeholder (sync off). The web config is a public project identifier, not a secret — but never put a password or private key in it, and never commit a filled-in copy (it is in `.gitignore`).
 - What NEVER syncs: Muse passwords, cookies, login sessions, and your Muse Multi password. Each Muse account needs a one-time login per new PC.
 
-## Usage report — event counting + per-account analysis (v1.0.10)
+## Usage report — event counting + per-account analysis (v1.0.10; all events v1.0.19)
 
 Settings → **Usage report** counts how the app is working, like standard apps record feedback, so problems can be improved from data instead of guesses:
 
-- Counted per day: app opens, login success/failure, tile loads (count + average/slowest time) and failures by kind (timeout / certificate / crash / hang / other), Allow requests detected, auto-allows by path (Always allow toggle / Always allow button / plain Allow), manual Approves, return-to-chat success/failure, update checks / automatic downloads / installs / failures, crashes/hangs, and layouts used.
+- Counted per day: **all meaningful app events** — see the full grouped catalog under "What's new in v1.0.19" below (app, tiles/accounts, Allow, update, sync/diagnostics, companion, Settings), plus tile load timing, failure kinds, auto-allow paths, layouts/delays chosen, and companion commands by type.
 - **Per-account breakdown:** for each account label (for example "Muse 1") — Allow detected, auto-allowed, Always allow vs plain Allow, manual approvals, return-to-chat OK/failed, average/slowest tile load, and load failures. The report shows today + last 7 days, with derived rates (auto-allow success %, return-to-chat success %).
 - **Copy report** copies a clean markdown analysis to paste to AiSolution.
 - What is recorded: counts, timing totals, and your own account labels only. **Never** chat text, Muse account emails, passwords, cookies, URLs, or button labels. An email-shaped account label is replaced with "Muse <id>" in the report/upload.
@@ -147,6 +147,64 @@ Settings → **Usage report** counts how the app is working, like standard apps 
 - Unsigned installer shows SmartScreen on first run (see Install).
 - In-app update needs a published GitHub Release the app can see signed-out (public repo — see Publishing above). Without it, the app works fully and reports the check honestly in Settings.
 - Firebase sync and remote companions need the setup steps above; without them the app is local-only, which is the default.
+
+## What's new in v1.0.19
+
+**Count ALL meaningful app events** (user request 2026-12-14: "count all
+events"). The v1.0.10 daily counters now cover the whole app — app
+open/close, login and update-resume login, tiles/accounts/layout/
+fullscreen/focus, every Always Allow action (toggles, delay changes,
+countdowns, auto/manual approve, click ineffective/retry, approval
+hunts, return-to-chat), the full update pipeline (check, download,
+countdown, install, blocked-not-writable, heartbeat abort), profile
+sync, diagnostics/event-summary uploads, companion connections and
+commands by type, and Settings actions. No behavior change to the core
+allow/update flows; this version only counts.
+
+### Event catalog (v1.0.19)
+
+Daily counters, kept 30 days, per-account breakdown where relevant.
+Counts, timings, and fixed labels only — never chat text, emails,
+passwords, tokens, or URLs with query strings. Legacy v1.0.10 names
+(`auto_allow`, `update_downloaded_auto`, `update_installed`,
+`update_fail`) are kept in sync beside the clearer canonical names so
+history stays comparable.
+
+- **App:** `app_open`, `app_close`, `login_success`, `login_fail`,
+  `logout` (reserved — the app has no logout action yet, so it stays 0),
+  `update_resume_login`, `crash_or_hang`
+- **Tiles and accounts:** `tile_load_success`, `tile_load_fail`
+  (timeout/cert/crash/hang/other), `tile_reload`, `account_added`,
+  `account_removed`, `layout_changed` (+ layouts used 1/4/6/9),
+  `fullscreen_enter`, `fullscreen_exit`, `tile_focus`
+- **Allow:** `toggle_on`, `toggle_off`, `always_allow_all_on`,
+  `always_allow_all_off`, `delay_changed` (+ delay chosen 3s/4s/5s),
+  `allow_detected`, `countdown_started`, `countdown_cancelled`,
+  `auto_approve` (per account, + Always-allow toggle/button/plain path),
+  `manual_approve`, `approve_fail`, `click_ineffective`, `click_retry`,
+  `approval_hunt_start`, `approval_hunt_success`, `approval_hunt_fail`,
+  `return_to_chat_success`, `return_to_chat_fail`
+- **Update:** `update_check`, `update_check_fail`, `update_available`,
+  `update_download_start`, `update_download_success`,
+  `update_download_fail`, `update_countdown`, `update_install_start`,
+  `update_install_success`, `update_install_fail`,
+  `update_blocked_not_writable`, `heartbeat_abort`
+- **Sync and diagnostics:** `profile_sync_success`, `profile_sync_fail`,
+  `diagnostics_upload_success`, `diagnostics_upload_fail`,
+  `event_summary_upload`
+- **Companion:** `companion_connect` (once per client per app run),
+  `companion_command` (by fixed type: allow / always_allow /
+  always_allow_all / comment / other — comment text is never recorded)
+- **Settings:** `settings_opened`, `username_set`, `email_changed`,
+  `diagnostics_toggle_on`, `diagnostics_toggle_off`
+
+Settings → Usage report shows the full catalog grouped (App / Tiles and
+accounts / Allow / Update / Sync and diagnostics / Companion / Settings)
+for today and the last 7 days, with per-account rows and Copy report.
+The same counts ride in the Firebase event summary
+(`users/{uid}/eventSummaries/{date}`) and in the diagnostics document's
+`eventSummaryToday`, flushing on the existing triggers (login, hourly,
+quit, important Allow/update events). Upload cadence is unchanged.
 
 ## What's new in v1.0.18
 

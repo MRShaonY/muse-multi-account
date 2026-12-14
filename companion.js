@@ -1,4 +1,4 @@
-// Muse Multi — Live Companion server (v1.0.5, local network edition).
+// Muse Multi — Live Companion server (v1.0.19, local network edition).
 //
 // Serves a mobile-friendly companion page on the home PC. Any browser on the
 // same Wi-Fi / Tailscale network can open it with the token shown in the app
@@ -39,6 +39,13 @@ function render(s){const g=document.getElementById('grid');g.innerHTML='';s.acco
 }
 
 function start(port, token, actions) {
+  // v1.0.19 event counting: one companion_connect per client (IP +
+  // user-agent) per app run — the state poll every 3s is not a new
+  // connection or a user command. POST actions count by fixed type.
+  const seenClients = new Set();
+  const emitEvent = (type, id) => {
+    try { if (actions && typeof actions.onEvent === 'function') actions.onEvent(type, id); } catch {}
+  };
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -59,28 +66,37 @@ function start(port, token, actions) {
     });
     try {
       if (url.pathname === '/api/state' && req.method === 'GET') {
+        const clientKey = `${req.socket && req.socket.remoteAddress || ''}|${req.headers['user-agent'] || ''}`;
+        if (!seenClients.has(clientKey)) {
+          seenClients.add(clientKey);
+          emitEvent('connect', null);
+        }
         res.writeHead(200, { 'content-type': 'application/json' });
         return res.end(JSON.stringify(actions.getState()));
       }
       const mAllow = url.pathname.match(/^\/api\/allow\/(\d+)$/);
       if (mAllow && req.method === 'POST') {
+        emitEvent('allow', Number(mAllow[1]));
         const ok = actions.allow(Number(mAllow[1]));
         res.writeHead(200, { 'content-type': 'application/json' });
         return res.end(JSON.stringify({ ok }));
       }
       const mAA = url.pathname.match(/^\/api\/always-allow\/(\d+)$/);
       if (mAA && req.method === 'POST') {
+        emitEvent('always_allow', Number(mAA[1]));
         actions.alwaysAllow(Number(mAA[1]), !!body.value);
         res.writeHead(200, { 'content-type': 'application/json' });
         return res.end(JSON.stringify({ ok: true }));
       }
       if (url.pathname === '/api/always-allow-all' && req.method === 'POST') {
+        emitEvent('always_allow_all', null);
         actions.alwaysAllowAll(!!body.value);
         res.writeHead(200, { 'content-type': 'application/json' });
         return res.end(JSON.stringify({ ok: true }));
       }
       const mC = url.pathname.match(/^\/api\/comment\/(\d+)$/);
       if (mC && req.method === 'POST') {
+        emitEvent('comment', Number(mC[1]));
         const ok = await actions.comment(Number(mC[1]), String(body.text || ''));
         res.writeHead(200, { 'content-type': 'application/json' });
         return res.end(JSON.stringify({ ok }));

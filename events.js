@@ -1,4 +1,4 @@
-// Muse Multi v1.0.14 — local event counting for the Usage report.
+// Muse Multi v1.0.19 — local event counting for the Usage report.
 //
 // Counts only, plus the user's own account labels (for example "Muse 1")
 // so the report can break approvals down per account. This module has no
@@ -11,35 +11,64 @@
 // the same day again without double-counting in Firestore.
 'use strict';
 
-const COUNT_KEYS = [
-  'app_open',
-  'login_success',
-  'login_fail',
-  'tile_load_success',
-  'tile_load_fail',
-  'allow_detected',
-  'auto_allow',
-  'auto_allow_fail',
-  'manual_approve',
-  'manual_approve_fail',
-  'return_to_chat_success',
-  'return_to_chat_fail',
-  'update_check',
-  'update_check_fail',
-  'update_available',
-  'update_downloaded_auto',
-  'update_installed',
-  'update_fail',
-  'crash_or_hang',
+// v1.0.19: count ALL meaningful app events (user request 2026-12-14).
+// Existing v1.0.10 names are kept stable for history/report compatibility;
+// clearer canonical aliases (for example auto_approve beside auto_allow)
+// are counted alongside them. Groups drive the Settings Usage report and
+// the markdown Copy report. Counts/timings/fixed labels only — never chat
+// text, emails, passwords, tokens, or URLs.
+const EVENT_GROUPS = [
+  { name: 'App', keys: [
+    'app_open', 'app_close', 'login_success', 'login_fail', 'logout',
+    'update_resume_login', 'crash_or_hang',
+  ] },
+  { name: 'Tiles and accounts', keys: [
+    'tile_load_success', 'tile_load_fail', 'tile_reload',
+    'account_added', 'account_removed', 'layout_changed',
+    'fullscreen_enter', 'fullscreen_exit', 'tile_focus',
+  ] },
+  { name: 'Allow', keys: [
+    'toggle_on', 'toggle_off', 'always_allow_all_on', 'always_allow_all_off',
+    'delay_changed', 'allow_detected', 'countdown_started',
+    'countdown_cancelled', 'auto_approve', 'auto_allow', 'auto_allow_fail',
+    'manual_approve', 'manual_approve_fail', 'approve_fail',
+    'click_ineffective', 'click_retry', 'approval_hunt_start',
+    'approval_hunt_success', 'approval_hunt_fail',
+    'return_to_chat_success', 'return_to_chat_fail',
+  ] },
+  { name: 'Update', keys: [
+    'update_check', 'update_check_fail', 'update_available',
+    'update_download_start', 'update_download_success', 'update_download_fail',
+    'update_downloaded_auto', 'update_countdown', 'update_install_start',
+    'update_install_success', 'update_install_fail', 'update_installed',
+    'update_fail', 'update_blocked_not_writable', 'heartbeat_abort',
+  ] },
+  { name: 'Sync and diagnostics', keys: [
+    'profile_sync_success', 'profile_sync_fail',
+    'diagnostics_upload_success', 'diagnostics_upload_fail',
+    'event_summary_upload',
+  ] },
+  { name: 'Companion', keys: ['companion_connect', 'companion_command'] },
+  { name: 'Settings', keys: [
+    'settings_opened', 'username_set', 'email_changed',
+    'diagnostics_toggle_on', 'diagnostics_toggle_off',
+  ] },
 ];
+const COUNT_KEYS = EVENT_GROUPS.flatMap((group) => group.keys);
 const AUTO_ALLOW_PATHS = ['always-allow-toggle', 'always-allow-button', 'plain-allow'];
 const TILE_FAIL_KINDS = ['timeout', 'cert', 'crash', 'hang', 'other'];
 const LAYOUTS = ['1', '4', '6', '9'];
+const DELAY_VALUES = ['3', '4', '5'];
+const COMPANION_COMMANDS = ['allow', 'always_allow', 'always_allow_all', 'comment', 'other'];
 const ACCOUNT_COUNT_KEYS = [
-  'allow_detected', 'auto_allow', 'auto_allow_fail',
-  'manual_approve', 'manual_approve_fail',
-  'return_to_chat_success', 'return_to_chat_fail',
-  'tile_load_success', 'tile_load_fail',
+  'tile_load_success', 'tile_load_fail', 'tile_reload', 'layout_changed',
+  'fullscreen_enter', 'fullscreen_exit', 'tile_focus',
+  'toggle_on', 'toggle_off', 'delay_changed', 'allow_detected',
+  'countdown_started', 'countdown_cancelled', 'auto_approve', 'auto_allow',
+  'auto_allow_fail', 'manual_approve', 'manual_approve_fail', 'approve_fail',
+  'click_ineffective', 'click_retry', 'approval_hunt_start',
+  'approval_hunt_success', 'approval_hunt_fail',
+  'return_to_chat_success', 'return_to_chat_fail', 'companion_command',
 ];
 const MAX_DAYS_KEPT = 30;
 
@@ -70,6 +99,8 @@ function emptyDay(date, appVersion) {
     autoAllowPaths: cleanBreakdown(null, AUTO_ALLOW_PATHS),
     tileLoadFailKinds: cleanBreakdown(null, TILE_FAIL_KINDS),
     layoutUsed: cleanBreakdown(null, LAYOUTS),
+    delayUsed: cleanBreakdown(null, DELAY_VALUES),
+    companionCommands: cleanBreakdown(null, COMPANION_COMMANDS),
     accounts: {},
   };
 }
@@ -89,6 +120,8 @@ function emptyAccount(id, label) {
     tileLoad: { count: 0, totalMs: 0, maxMs: 0 },
     autoAllowPaths: cleanBreakdown(null, AUTO_ALLOW_PATHS),
     tileLoadFailKinds: cleanBreakdown(null, TILE_FAIL_KINDS),
+    delayUsed: cleanBreakdown(null, DELAY_VALUES),
+    companionCommands: cleanBreakdown(null, COMPANION_COMMANDS),
   };
 }
 
@@ -104,6 +137,14 @@ function sanitizeAccount(raw, id) {
   };
   account.autoAllowPaths = cleanBreakdown(raw.autoAllowPaths, AUTO_ALLOW_PATHS);
   account.tileLoadFailKinds = cleanBreakdown(raw.tileLoadFailKinds, TILE_FAIL_KINDS);
+  account.delayUsed = cleanBreakdown(raw.delayUsed, DELAY_VALUES);
+  account.companionCommands = cleanBreakdown(raw.companionCommands, COMPANION_COMMANDS);
+  // Backfill canonical aliases for days recorded before v1.0.19.
+  if (!account.counts.auto_approve) account.counts.auto_approve = account.counts.auto_allow || 0;
+  if (!account.counts.approve_fail) {
+    account.counts.approve_fail = (account.counts.auto_allow_fail || 0)
+      + (account.counts.manual_approve_fail || 0);
+  }
   return account;
 }
 
@@ -120,6 +161,22 @@ function sanitizeDay(raw, date, appVersion) {
   day.autoAllowPaths = cleanBreakdown(raw.autoAllowPaths, AUTO_ALLOW_PATHS);
   day.tileLoadFailKinds = cleanBreakdown(raw.tileLoadFailKinds, TILE_FAIL_KINDS);
   day.layoutUsed = cleanBreakdown(raw.layoutUsed, LAYOUTS);
+  day.delayUsed = cleanBreakdown(raw.delayUsed, DELAY_VALUES);
+  day.companionCommands = cleanBreakdown(raw.companionCommands, COMPANION_COMMANDS);
+  // Backfill canonical aliases for days recorded before v1.0.19, without
+  // rewriting the legacy counters those days already carry.
+  if (!day.counts.auto_approve) day.counts.auto_approve = day.counts.auto_allow || 0;
+  if (!day.counts.approve_fail) {
+    day.counts.approve_fail = (day.counts.auto_allow_fail || 0)
+      + (day.counts.manual_approve_fail || 0);
+  }
+  if (!day.counts.update_download_success) {
+    day.counts.update_download_success = day.counts.update_downloaded_auto || 0;
+  }
+  if (!day.counts.update_install_success) {
+    day.counts.update_install_success = day.counts.update_installed || 0;
+  }
+  if (!day.counts.update_install_fail) day.counts.update_install_fail = day.counts.update_fail || 0;
   if (raw.accounts && typeof raw.accounts === 'object') {
     for (const [id, account] of Object.entries(raw.accounts)) {
       if (/^\d+$/.test(id)) day.accounts[id] = sanitizeAccount(account, id);
@@ -257,21 +314,56 @@ function recordAutoAllow(store, appVersion, path, dateKey = localDateKey(), acco
   if (!store || !store.enabled) return false;
   const day = ensureDay(store, appVersion, dateKey);
   day.counts.auto_allow += 1;
+  day.counts.auto_approve += 1;
   const cleanPath = normalizeAutoAllowPath(path);
   day.autoAllowPaths[cleanPath] += 1;
   const perAccount = ensureAccount(day, account);
   if (perAccount) {
     perAccount.counts.auto_allow += 1;
+    perAccount.counts.auto_approve += 1;
     perAccount.autoAllowPaths[cleanPath] += 1;
   }
   return true;
 }
 
-function recordLayout(store, appVersion, layout, dateKey = localDateKey()) {
+function recordLayout(store, appVersion, layout, dateKey = localDateKey(), account = null, countChange = true) {
   if (!store || !store.enabled) return false;
   const key = String(layout);
   if (!LAYOUTS.includes(key)) return false;
-  ensureDay(store, appVersion, dateKey).layoutUsed[key] += 1;
+  const day = ensureDay(store, appVersion, dateKey);
+  day.layoutUsed[key] += 1;
+  if (countChange) day.counts.layout_changed += 1;
+  const perAccount = ensureAccount(day, account);
+  if (perAccount && countChange) perAccount.counts.layout_changed += 1;
+  return true;
+}
+
+function recordDelayChanged(store, appVersion, delay, dateKey = localDateKey(), account = null) {
+  if (!store || !store.enabled) return false;
+  const key = String(delay);
+  if (!DELAY_VALUES.includes(key)) return false;
+  const day = ensureDay(store, appVersion, dateKey);
+  day.counts.delay_changed += 1;
+  day.delayUsed[key] += 1;
+  const perAccount = ensureAccount(day, account);
+  if (perAccount) {
+    perAccount.counts.delay_changed += 1;
+    perAccount.delayUsed[key] += 1;
+  }
+  return true;
+}
+
+function recordCompanionCommand(store, appVersion, type, dateKey = localDateKey(), account = null) {
+  if (!store || !store.enabled) return false;
+  const cleanType = COMPANION_COMMANDS.includes(type) ? type : 'other';
+  const day = ensureDay(store, appVersion, dateKey);
+  day.counts.companion_command += 1;
+  day.companionCommands[cleanType] += 1;
+  const perAccount = ensureAccount(day, account);
+  if (perAccount) {
+    perAccount.counts.companion_command += 1;
+    perAccount.companionCommands[cleanType] += 1;
+  }
   return true;
 }
 
@@ -322,6 +414,8 @@ function totalsForDays(days) {
     for (const key of AUTO_ALLOW_PATHS) total.autoAllowPaths[key] += cleanCount(day.autoAllowPaths && day.autoAllowPaths[key]);
     for (const key of TILE_FAIL_KINDS) total.tileLoadFailKinds[key] += cleanCount(day.tileLoadFailKinds && day.tileLoadFailKinds[key]);
     for (const key of LAYOUTS) total.layoutUsed[key] += cleanCount(day.layoutUsed && day.layoutUsed[key]);
+    for (const key of DELAY_VALUES) total.delayUsed[key] += cleanCount(day.delayUsed && day.delayUsed[key]);
+    for (const key of COMPANION_COMMANDS) total.companionCommands[key] += cleanCount(day.companionCommands && day.companionCommands[key]);
     for (const [id, account] of Object.entries(day.accounts || {})) {
       if (!total.accounts[id]) total.accounts[id] = emptyAccount(id, account.label);
       const target = total.accounts[id];
@@ -332,6 +426,8 @@ function totalsForDays(days) {
       target.tileLoad.maxMs = Math.max(target.tileLoad.maxMs, cleanCount(account.tileLoad && account.tileLoad.maxMs));
       for (const key of AUTO_ALLOW_PATHS) target.autoAllowPaths[key] += cleanCount(account.autoAllowPaths && account.autoAllowPaths[key]);
       for (const key of TILE_FAIL_KINDS) target.tileLoadFailKinds[key] += cleanCount(account.tileLoadFailKinds && account.tileLoadFailKinds[key]);
+      for (const key of DELAY_VALUES) target.delayUsed[key] += cleanCount(account.delayUsed && account.delayUsed[key]);
+      for (const key of COMPANION_COMMANDS) target.companionCommands[key] += cleanCount(account.companionCommands && account.companionCommands[key]);
     }
   }
   return total;
@@ -339,36 +435,86 @@ function totalsForDays(days) {
 
 const LABELS = {
   app_open: 'App opened',
+  app_close: 'App closed',
   login_success: 'Login succeeded',
   login_fail: 'Login failed',
+  logout: 'Logout',
+  update_resume_login: 'Login skipped after update restart',
+  crash_or_hang: 'Tile/app crashes / hangs',
   tile_load_success: 'Tiles loaded',
   tile_load_fail: 'Tile loads failed',
+  tile_reload: 'Tile reloads',
+  account_added: 'Accounts added',
+  account_removed: 'Accounts removed',
+  layout_changed: 'Layout changes',
+  fullscreen_enter: 'Fullscreen tile entered',
+  fullscreen_exit: 'Fullscreen tile exited',
+  tile_focus: 'Tiles focused',
+  toggle_on: 'Always Allow turned ON (per account)',
+  toggle_off: 'Always Allow turned OFF (per account)',
+  always_allow_all_on: 'Always Allow All turned ON',
+  always_allow_all_off: 'Always Allow All turned OFF',
+  delay_changed: 'Auto-allow delay changes',
   allow_detected: 'Allow requests detected',
-  auto_allow: 'Auto-allowed',
+  countdown_started: 'Auto-allow countdowns started',
+  countdown_cancelled: 'Auto-allow countdowns cancelled',
+  auto_approve: 'Auto-approved',
+  auto_allow: 'Auto-allowed (legacy name)',
   auto_allow_fail: 'Auto-allow found no button',
   manual_approve: 'Manual Approve clicked',
   manual_approve_fail: 'Manual Approve found no button',
+  approve_fail: 'Approve attempts failed',
+  click_ineffective: 'Auto clicks ineffective',
+  click_retry: 'Auto click retries',
+  approval_hunt_start: 'Approval hunts started',
+  approval_hunt_success: 'Approval hunts found a card',
+  approval_hunt_fail: 'Approval hunts found no card / aborted',
   return_to_chat_success: 'Returned to chat',
   return_to_chat_fail: 'Could not return to chat',
   update_check: 'Update checks',
   update_check_fail: 'Update checks failed',
   update_available: 'Updates became available',
-  update_downloaded_auto: 'Updates downloaded automatically',
-  update_installed: 'Updates installed',
-  update_fail: 'Updates failed',
-  crash_or_hang: 'Tile crashes / hangs',
+  update_download_start: 'Update downloads started',
+  update_download_success: 'Update downloads succeeded',
+  update_download_fail: 'Update downloads failed',
+  update_downloaded_auto: 'Updates downloaded automatically (legacy name)',
+  update_countdown: 'Update install countdowns',
+  update_install_start: 'Update installs started',
+  update_install_success: 'Update installs succeeded',
+  update_install_fail: 'Update installs failed',
+  update_installed: 'Updates installed (legacy name)',
+  update_fail: 'Updates failed (legacy name)',
+  update_blocked_not_writable: 'Updates blocked (install folder not writable)',
+  heartbeat_abort: 'Update helper heartbeat aborts',
+  profile_sync_success: 'Profile syncs succeeded',
+  profile_sync_fail: 'Profile syncs failed',
+  diagnostics_upload_success: 'Diagnostics uploads succeeded',
+  diagnostics_upload_fail: 'Diagnostics uploads failed',
+  event_summary_upload: 'Event summary uploads',
+  companion_connect: 'Companion connections',
+  companion_command: 'Companion commands',
+  settings_opened: 'Settings opened',
+  username_set: 'User ID set/changed',
+  email_changed: 'Login email changed',
+  diagnostics_toggle_on: 'Diagnostics upload turned ON',
+  diagnostics_toggle_off: 'Diagnostics upload turned OFF',
 };
 
 function formatDayLines(day) {
-  const lines = COUNT_KEYS.map((key) => `- ${LABELS[key]}: ${day.counts[key] || 0}`);
+  const lines = [];
+  for (const group of EVENT_GROUPS) {
+    lines.push(`**${group.name}**`);
+    for (const key of group.keys) lines.push(`- ${LABELS[key] || key}: ${day.counts[key] || 0}`);
+  }
   const avg = day.tileLoad.count ? Math.round(day.tileLoad.totalMs / day.tileLoad.count) : 0;
   lines.push(`- Tile load time: average ${avg} ms, slowest ${day.tileLoad.maxMs || 0} ms (${day.tileLoad.count || 0} timed loads)`);
   lines.push(`- Auto-allow paths: Always allow toggle ${day.autoAllowPaths['always-allow-toggle'] || 0}, Always allow button ${day.autoAllowPaths['always-allow-button'] || 0}, plain Allow ${day.autoAllowPaths['plain-allow'] || 0}`);
   lines.push(`- Tile failure kinds: timeout ${day.tileLoadFailKinds.timeout || 0}, certificate ${day.tileLoadFailKinds.cert || 0}, crash ${day.tileLoadFailKinds.crash || 0}, hang ${day.tileLoadFailKinds.hang || 0}, other ${day.tileLoadFailKinds.other || 0}`);
   lines.push(`- Layouts used: 1 tile ${day.layoutUsed['1'] || 0}, 4 tiles ${day.layoutUsed['4'] || 0}, 6 tiles ${day.layoutUsed['6'] || 0}, 9 tiles ${day.layoutUsed['9'] || 0}`);
+  lines.push(`- Delay chosen: 3s ${day.delayUsed['3'] || 0}, 4s ${day.delayUsed['4'] || 0}, 5s ${day.delayUsed['5'] || 0}`);
+  lines.push(`- Companion commands by type: Allow ${day.companionCommands.allow || 0}, Always Allow ${day.companionCommands.always_allow || 0}, Always Allow All ${day.companionCommands.always_allow_all || 0}, comment ${day.companionCommands.comment || 0}, other ${day.companionCommands.other || 0}`);
   return lines;
 }
-
 function percent(part, whole) {
   return whole > 0 ? `${Math.round((part / whole) * 100)}%` : '—';
 }
@@ -383,8 +529,8 @@ function formatAccountTable(day) {
   const rows = accountRows(day);
   if (!rows.length) return ['No per-account activity recorded yet.'];
   const lines = [
-    '| Account | Allow detected | Auto-allowed | Always allow | Plain Allow | Manual | Return OK | Return failed | Avg load | Slowest load | Load failed |',
-    '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
+    '| Account | Allow detected | Countdowns | Auto-approved | Always allow | Plain Allow | Manual | Approve failed | Click ineffective | Hunts OK/failed | Return OK | Return failed | Avg load | Slowest load | Load failed |',
+    '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
   ];
   for (const account of rows) {
     const always = (account.autoAllowPaths['always-allow-toggle'] || 0)
@@ -393,7 +539,7 @@ function formatAccountTable(day) {
       ? `${Math.round(account.tileLoad.totalMs / account.tileLoad.count)} ms`
       : '—';
     const label = account.label.replace(/\|/g, '/');
-    lines.push(`| ${label} | ${account.counts.allow_detected || 0} | ${account.counts.auto_allow || 0} | ${always} | ${account.autoAllowPaths['plain-allow'] || 0} | ${account.counts.manual_approve || 0} | ${account.counts.return_to_chat_success || 0} | ${account.counts.return_to_chat_fail || 0} | ${avg} | ${account.tileLoad.maxMs || 0} ms | ${account.counts.tile_load_fail || 0} |`);
+    lines.push(`| ${label} | ${account.counts.allow_detected || 0} | ${account.counts.countdown_started || 0} | ${account.counts.auto_approve || account.counts.auto_allow || 0} | ${always} | ${account.autoAllowPaths['plain-allow'] || 0} | ${account.counts.manual_approve || 0} | ${account.counts.approve_fail || 0} | ${account.counts.click_ineffective || 0} | ${account.counts.approval_hunt_success || 0}/${account.counts.approval_hunt_fail || 0} | ${account.counts.return_to_chat_success || 0} | ${account.counts.return_to_chat_fail || 0} | ${avg} | ${account.tileLoad.maxMs || 0} ms | ${account.counts.tile_load_fail || 0} |`);
   }
   return lines;
 }
@@ -445,7 +591,11 @@ function formatReport(store, appVersion, today = new Date()) {
 
 module.exports = {
   ACCOUNT_COUNT_KEYS,
+  COMPANION_COMMANDS,
   COUNT_KEYS,
+  DELAY_VALUES,
+  EVENT_GROUPS,
+  LABELS,
   accountRows,
   cleanAccountLabel,
   formatAccountTable,
@@ -458,7 +608,9 @@ module.exports = {
   pendingDays,
   recentDays,
   recordAutoAllow,
+  recordCompanionCommand,
   recordCount,
+  recordDelayChanged,
   recordLayout,
   recordTileLoad,
   recordTileLoadFail,

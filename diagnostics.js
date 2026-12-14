@@ -1,4 +1,4 @@
-// Muse Multi v1.0.16 — diagnostics log sanitizing for auto-upload.
+// Muse Multi v1.0.19 — diagnostics log sanitizing for auto-upload.
 //
 // The user asked (2026-12-14) for the app log to upload itself to his
 // Firebase so the assistant can read it without him relaying lines by
@@ -68,10 +68,13 @@ function sanitizeLogLines(lines, secrets) {
 }
 
 // Change-only uploads: hash of exactly what would be sent (lines +
-// version), so an unchanged tail is never re-written.
-function tailHash(version, lines) {
+// version + event summary when supplied), so an unchanged document is
+// never re-written, while new event counters still flush on the
+// existing upload triggers (v1.0.19).
+function tailHash(version, lines, eventSummaryToday) {
   return crypto.createHash('sha256')
-    .update(String(version || '') + '\n' + (lines || []).join('\n'))
+    .update(String(version || '') + '\n' + (lines || []).join('\n')
+      + '\n' + JSON.stringify(eventSummaryToday || null))
     .digest('hex');
 }
 

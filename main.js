@@ -1,4 +1,4 @@
-// Muse Multi v1.0.18 — Windows Electron app.
+// Muse Multi v1.0.19 — Windows Electron app.
 // One isolated WebContentsView per Muse account, each with its own session
 // partition persist:muse-<id>. Logins live in the partition (Electron
 // userData), NOT in the app folder, so updating the app never logs anyone out.
@@ -99,7 +99,8 @@ let diagLastHash = null;
 let diagUploadTimer = null; // pending debounced/rate-capped upload
 let diagHourlyTimer = null;
 let diagUploadInFlight = null;
-let eventStore = eventCounts.sanitizeStore(null, '1.0.13');
+let eventStore = eventCounts.sanitizeStore(null, '1.0.19');
+let appCloseCounted = false; // v1.0.19: count app_close once per launch
 let eventSaveTimer = null;
 let eventUploadTimer = null;
 let eventUploadInFlight = null;
@@ -442,11 +443,13 @@ async function uploadProfileNow() {
     const idToken = await ensureFreshIdToken();
     await firebase.uploadProfileDoc(firebaseConfig, firebaseSession.uid, idToken, profile);
     lastUploadedProfileJson = json;
+    recordEvent('profile_sync_success');
     syncStatus = `Profile sync: on (Firebase) — profile saved ${new Date().toLocaleTimeString()}.`;
     logEvent('profile-synced', null, 'Profile uploaded to Firestore');
     pushState();
     return true;
   } catch (e) {
+    recordEvent('profile_sync_fail');
     syncStatus = `Profile sync: could not upload (${(e && e.message) || e}) — working with the local profile; will retry on the next change.`;
     logEvent('profile-sync-failed', null, `Profile upload failed: ${(e && e.message) || e}`);
     pushState();
@@ -472,16 +475,19 @@ async function syncProfileOnLogin() {
     const remote = await firebase.downloadProfileDoc(firebaseConfig, firebaseSession.uid, firebaseSession.idToken);
     if (remote) {
       applyDownloadedProfile(remote);
+      recordEvent('profile_sync_success');
       syncStatus = `Profile sync: on (Firebase) — profile downloaded ${new Date().toLocaleTimeString()}.`;
       logEvent('profile-synced', null, 'Profile downloaded from Firestore and applied');
     } else {
       const profile = currentProfile();
       await firebase.uploadProfileDoc(firebaseConfig, firebaseSession.uid, firebaseSession.idToken, profile);
       lastUploadedProfileJson = profileJson(profile);
+      recordEvent('profile_sync_success');
       syncStatus = `Profile sync: on (Firebase) — profile saved ${new Date().toLocaleTimeString()}.`;
       logEvent('profile-synced', null, 'No cloud profile yet — local profile uploaded');
     }
   } catch (e) {
+    recordEvent('profile_sync_fail');
     syncStatus = `Profile sync: could not reach Firebase (${(e && e.message) || e}) — working with the local profile.`;
     logEvent('profile-sync-failed', null, `Profile download failed: ${(e && e.message) || e}`);
   }
@@ -669,6 +675,7 @@ function loadEventStore() {
   if (applyResult && typeof applyResult.version === 'string') {
     if (applyResult.ok && applyResult.version === app.getVersion()) {
       eventCounts.recordCount(eventStore, app.getVersion(), 'update_installed');
+      eventCounts.recordCount(eventStore, app.getVersion(), 'update_install_success');
       eventStore.updateFailStreak = 0;
       eventStore.lastUpdateFailure = null;
       updateInstallFailure = null;
@@ -678,6 +685,7 @@ function loadEventStore() {
         ? applyResult.error.slice(0, 300)
         : `apply reported ok=${!!applyResult.ok} for v${applyResult.version} while running v${app.getVersion()}`;
       eventCounts.recordCount(eventStore, app.getVersion(), 'update_fail');
+      eventCounts.recordCount(eventStore, app.getVersion(), 'update_install_fail');
       eventStore.updateFailStreak = (eventStore.updateFailStreak || 0) + 1;
       eventStore.lastUpdateFailure = {
         version: applyResult.version,
@@ -702,6 +710,7 @@ function loadEventStore() {
   if (eventStore.pendingUpdateVersion) {
     if (eventStore.pendingUpdateVersion === app.getVersion()) {
       eventCounts.recordCount(eventStore, app.getVersion(), 'update_installed');
+      eventCounts.recordCount(eventStore, app.getVersion(), 'update_install_success');
       eventStore.updateFailStreak = 0;
       eventStore.lastUpdateFailure = null;
       updateInstallFailure = null;
@@ -709,6 +718,7 @@ function loadEventStore() {
       // Apply rolled back (or never ran): count it, remember the
       // streak, and surface it honestly in the update control.
       eventCounts.recordCount(eventStore, app.getVersion(), 'update_fail');
+      eventCounts.recordCount(eventStore, app.getVersion(), 'update_install_fail');
       eventStore.updateFailStreak = (eventStore.updateFailStreak || 0) + 1;
       eventStore.lastUpdateFailure = {
         version: eventStore.pendingUpdateVersion,
@@ -744,6 +754,11 @@ function recordEvent(key, accountId) {
     }
   } catch {}
 }
+// v1.0.19: count several fixed event names for one action (canonical +
+// legacy names stay in sync). Fire-and-forget, like recordEvent.
+function recordEvents(keys, accountId) {
+  for (const key of keys) recordEvent(key, accountId);
+}
 function usageReportPayload() {
   const days = eventCounts.recentDays(eventStore, app.getVersion(), 7);
   return {
@@ -760,6 +775,11 @@ async function uploadEventSummaries(reason) {
   if (!eventStore.enabled || !firebaseConfig || !firebaseSession) return false;
   if (eventUploadInFlight) return eventUploadInFlight;
   const run = (async () => {
+    if (!eventCounts.pendingDays(eventStore, 1).length) return true;
+    // Count the upload attempt BEFORE snapshotting, so the uploaded
+    // summary already includes it and its signature stays stable (no
+    // self-triggered re-upload loop).
+    recordEvent('event_summary_upload');
     const pending = eventCounts.pendingDays(eventStore, 7);
     if (!pending.length) return true;
     try {
@@ -1061,7 +1081,7 @@ function enterApp() {
   appEntered = true;
   // v1.0.6: shown tiles load together, instantly, like v1.0.2;
   // background accounts load when first shown.
-  try { if (eventCounts.recordLayout(eventStore, app.getVersion(), layout)) scheduleEventSave(); } catch {}
+  try { if (eventCounts.recordLayout(eventStore, app.getVersion(), layout, eventCounts.localDateKey(), null, false)) scheduleEventSave(); } catch {}
   logEvent('app-entered', null, `entered app v${app.getVersion()} — ${visibleIds().length} tiles shown and loading together; ${ACCOUNTS.length - visibleIds().length} accounts load when shown`);
   syncTileLoading();
   startTileScanTimer();
@@ -1198,7 +1218,7 @@ async function tryResumeAfterUpdate(meta) {
     }
   }
   firebaseSession = session;
-  recordEvent('login_success');
+  recordEvents(['login_success', 'update_resume_login']);
   logEvent('update-resume', null, `entered without password after update to v${app.getVersion()}`);
   if (session) {
     await syncProfileOnLogin();
@@ -1352,6 +1372,7 @@ async function handleSetUsername(d) {
     return;
   }
   username = clean;
+  recordEvent('username_set');
   accountEmail = accountEmail || (loginId && loginId.includes('@') ? loginId : null);
   saveAliasCache();
   const synced = await uploadProfileNow();
@@ -1415,6 +1436,7 @@ async function handleChangeEmail(d) {
       expiresAt: updated.expiresAt,
     };
     accountEmail = firebaseSession.email;
+    recordEvent('email_changed');
     loginId = accountEmail;
     cacheLocalCredential(accountEmail, password); // offline fallback follows the new email
     saveAliasCache(); // username now resolves to the new email
@@ -1511,6 +1533,7 @@ function addAccount(name) {
   saveAccounts(); saveState();
   syncTileLoading(); // sleeps until shown (v1.0.6)
   layoutViews();
+  recordEvent('account_added', id);
   logEvent('account-added', id, `${acc.name} added`);
   return acc;
 }
@@ -1529,6 +1552,7 @@ function removeAccount(id) {
   if (focusedId === id) focusedId = priorityOrder[0];
   saveAccounts(); saveState();
   layoutViews();
+  recordEvent('account_removed', id);
   logEvent('account-removed', id, `${acc.name} removed (its login partition stays on disk until cleared manually)`);
   return true;
 }
@@ -2038,8 +2062,10 @@ async function verifyAutoClick(id, res) {
   await sleep(CLICK_VERIFY_WAIT_MS);
   let probe = await probeApprovalCard(id, false);
   if (!sameCard(probe, fingerprint)) return res; // resolved (gone / Allowed / new card)
+  recordEvent('click_ineffective', id);
   const retryMethod = res.method === 'mouse' ? 'DOM' : 'real mouse input';
   logEvent('allow-click-ineffective', id, `${name}: Allow button "${probe.label}" still present ${Math.round(CLICK_VERIFY_WAIT_MS / 1000)}s after auto click — retrying once with ${retryMethod}`);
+  recordEvent('click_retry', id);
   focusTileView(id);
   if (res.method === 'mouse') {
     const retry = await clickApproval(id);
@@ -2314,6 +2340,7 @@ async function huntClickPendingRow(id) {
 async function huntApproval(id, reason) {
   if (huntInProgress.has(id)) return;
   huntInProgress.add(id);
+  recordEvent('approval_hunt_start', id);
   const acc = ACCOUNTS.find(a => a.id === id);
   const name = acc ? acc.name : 'Muse ' + id;
   const deadline = Date.now() + HUNT_TIMEOUT_MS;
@@ -2370,10 +2397,12 @@ async function huntApproval(id, reason) {
     if (acc) acc.needsAllow = true;
     if (!pendingCountdowns.has(id)) startCountdown(id, defaultDelay(id));
     handedOver = true;
+    recordEvent('approval_hunt_success', id);
   } catch (e) {
     logEvent('approval-hunt', id, `${name}: hunt failed (${(e && e.message) || e}) — returning to original chat`);
   } finally {
     huntInProgress.delete(id);
+    if (!handedOver) recordEvent('approval_hunt_fail', id);
     if (!handedOver) {
       delete huntReturnLock[id];
       if (original && original.href) {
@@ -2432,10 +2461,26 @@ function buildCurrentDiagnosticsDoc() {
   });
 }
 
+function diagnosticsDocHash(doc) {
+  // v1.0.19: counters flush into the diagnostics doc on the existing
+  // triggers, so the change hash covers the event summary too — except
+  // the diagnostics/event-summary upload counters themselves, whose
+  // increments must not make every later trigger re-upload forever.
+  try {
+    const summary = JSON.parse(JSON.stringify(doc.eventSummaryToday || null));
+    if (summary && summary.counts) {
+      delete summary.counts.diagnostics_upload_success;
+      delete summary.counts.diagnostics_upload_fail;
+      delete summary.counts.event_summary_upload;
+    }
+    return diagLog.tailHash(doc.version, doc.lines, summary);
+  } catch {
+    return diagLog.tailHash(doc.version, doc.lines);
+  }
+}
 function diagnosticsTailChanged() {
   try {
-    const doc = buildCurrentDiagnosticsDoc();
-    return diagLog.tailHash(doc.version, doc.lines) !== diagLastHash;
+    return diagnosticsDocHash(buildCurrentDiagnosticsDoc()) !== diagLastHash;
   } catch { return false; }
 }
 
@@ -2465,18 +2510,20 @@ async function uploadDiagnosticsLog(reason, opts) {
   const run = (async () => {
     try {
       const doc = buildCurrentDiagnosticsDoc();
-      const hash = diagLog.tailHash(doc.version, doc.lines);
+      const hash = diagnosticsDocHash(doc);
       if (hash === diagLastHash) return true; // change-only: nothing new
       const token = await ensureFreshIdToken();
       if (!token || !firebaseSession) throw new Error('no Firebase session');
       await firebase.uploadDiagnosticsDoc(firebaseConfig, firebaseSession.uid, token, doc);
       diagLastHash = hash;
+      recordEvent('diagnostics_upload_success');
       diagLastUploadAt = Date.now();
       diagUploadStatus = `Diagnostics log uploaded to Firebase (${reason}, ${new Date().toLocaleTimeString()}).`;
       logEvent('diagnostics-upload', null, `diagnostics log upload: yes (${reason}, ${doc.lines.length} lines)`);
       pushState();
       return true;
     } catch {
+      recordEvent('diagnostics_upload_fail');
       // Offline / rules not pasted yet / quota: stay local, retry at the
       // next trigger. Never popup, never block core.
       diagUploadStatus = 'Diagnostics log is saved on this PC; Firebase upload will retry automatically.';
@@ -2823,7 +2870,7 @@ async function manualApprove(id) {
     layoutViews();
     returnToChatAfterApprove(id, 'manual');
   } else {
-    recordEvent('manual_approve_fail', id);
+    recordEvents(['manual_approve_fail', 'approve_fail'], id);
     if (acc) {
       acc.needsAllow = true;
       if (!queue.some(q => q.id === id)) queue.push({ at: new Date().toISOString(), id, snoozedUntil: null });
@@ -2884,6 +2931,7 @@ function startCountdown(id, delaySec) {
     }
   }, 250);
   pendingCountdowns.set(id, { delay: delaySec, endsAt, timer });
+  recordEvent('countdown_started', id);
   if (win) win.webContents.send('auto-allow-tick', { delay: delaySec, id, left: delaySec });
   return true;
 }
@@ -2924,7 +2972,7 @@ async function finishAutoAllow(id, delaySec) {
   }
   delete huntReturnLock[id]; // v1.0.18: approve failed — tile stays where the card is
   // Muse changed its UI — fall back to manual Allow flow
-  recordEvent('auto_allow_fail', id);
+  recordEvents(['auto_allow_fail', 'approve_fail'], id);
   if (acc) acc.needsAllow = true;
   if (!queue.some(q => q.id === id)) queue.push({ at: new Date().toISOString(), id, snoozedUntil: null });
   // Diagnostic: record what buttons the page actually shows, so the
@@ -3193,6 +3241,7 @@ function maybeScheduleAutoInstall() {
     installUpdate();
   };
   autoInstallTimer = setInterval(tick, 250);
+  recordEvent('update_countdown');
   logEvent('update-auto-install', null, `v${version} staged — automatic install in ${Math.round(AUTO_INSTALL_DELAY_MS / 1000)}s (Cancel postpones)`);
   notify('Updating Muse Multi', `Version ${version} will install by itself in ${Math.round(AUTO_INSTALL_DELAY_MS / 1000)} seconds.`);
   tick();
@@ -3309,6 +3358,7 @@ async function downloadUpdateInBackground(res) {
         staged = await downloadInstallerAsset(version, exeAsset, versionDir);
       } catch (e) {
         exeError = e;
+        recordEvent('update_download_fail');
         logEvent('update-download-auto-failed', null,
           `installer download of v${version} failed: ${(e && e.message) || e} — falling back to zip staging`);
       }
@@ -3320,7 +3370,7 @@ async function downloadUpdateInBackground(res) {
     stagedUpdate = staged;
     fs.mkdirSync(base, { recursive: true });
     fs.writeFileSync(path.join(base, 'ready.json'), JSON.stringify(stagedUpdate, null, 2));
-    recordEvent('update_downloaded_auto');
+    recordEvents(['update_downloaded_auto', 'update_download_success']);
     if (updateInstallFailure && updateInstallFailure.version === version) {
       setUpdateState({
         asset,
@@ -3342,7 +3392,7 @@ async function downloadUpdateInBackground(res) {
     // Fall back to click-to-download; retry on the next check cycle.
     // No error popup — the button simply returns to "Update available".
     cleanupStagedUpdate(version);
-    recordEvent('update_fail');
+    recordEvents(['update_fail', 'update_download_fail']);
     setUpdateState({
       asset,
       message: `Version ${version} is available. Automatic download did not finish — click Update to download and install.`,
@@ -3362,6 +3412,7 @@ async function downloadInstallerAsset(version, asset, versionDir) {
     asset, message: `Downloading update v${version} in the background…`,
     progress: 0, status: 'downloading', version,
   });
+  recordEvent('update_download_start');
   logEvent('update-download-auto', null, `downloading ${asset.name} (${asset.size ? `${asset.size} bytes` : 'size from server'}) in background (NSIS route)`);
   let lastPct = -1;
   await updater.downloadAsset(asset, partialPath, (received, total) => {
@@ -3381,6 +3432,7 @@ async function downloadZipAsset(version, asset, versionDir) {
     asset, message: `Downloading update v${version} in the background…`,
     progress: 0, status: 'downloading', version,
   });
+  recordEvent('update_download_start');
   logEvent('update-download-auto', null, `downloading ${asset.name} (${asset.size ? `${asset.size} bytes` : 'size from server'}) in background (zip fallback)`);
   let lastPct = -1;
   await updater.downloadAsset(asset, partialPath, (received, total) => {
@@ -3509,6 +3561,9 @@ function installBlockedMessage(version) {
   return `Update v${version} is ready, but the install folder needs admin permission, so the app cannot update itself here. Reinstall Muse Multi choosing "Only for me", or run the new installer — logins and settings are preserved.`;
 }
 function blockUpdateNotWritable(version, asset, installDir, error) {
+  if (!(updateState.status === 'install-blocked' && updateState.version === version)) {
+    recordEvent('update_blocked_not_writable');
+  }
   clearAutoInstallTimer();
   setUpdateState({
     asset: asset || updateState.asset || null, countdownSec: null,
@@ -3526,6 +3581,7 @@ function guardInstallWritable(version, asset, installDir) {
   return false;
 }
 async function applyStagedUpdate(version, stagingRoot, installDir) {
+  recordEvent('update_install_start');
   setUpdateState({ message: `Installing v${version} — the app will close and reopen by itself…`, progress: null, status: 'applying', version });
   logEvent('update-apply', null, `handing over to updater-apply (install=${installDir}) and quitting`);
   eventStore.pendingUpdateVersion = version; // counted installed/failed next launch
@@ -3573,7 +3629,7 @@ async function applyStagedUpdate(version, stagingRoot, installDir) {
     const msg = `Update v${version} could not start installing (the update helper did not respond) — nothing was changed and the app stays open. Click to retry.`;
     setUpdateState({ message: msg, progress: null, status: 'install-failed', version });
     logEvent('updater', null, `apply heartbeat not seen within ${Math.round(heartbeatWaitMs / 1000)}s — aborting update v${version}, app NOT quitting`);
-    recordEvent('update_fail');
+    recordEvents(['update_fail', 'update_install_fail', 'heartbeat_abort']);
     return false;
   }
   logEvent('updater', null, `apply heartbeat seen — quitting so v${version} can install`);
@@ -3608,6 +3664,7 @@ function installInfo() {
 // launch can tell installed vs failed. Installer not started = abort,
 // stay open, plain failure — never a silent close.
 async function applyNsisUpdate(version, installerPath) {
+  recordEvent('update_install_start');
   setUpdateState({ message: `Installing v${version} — the app will close and reopen by itself…`, progress: null, status: 'applying', version });
   logEvent('update-apply', null, `handing over to NSIS installer ${installerPath} (silent) and quitting`);
   eventStore.pendingUpdateVersion = version;
@@ -3622,7 +3679,7 @@ async function applyNsisUpdate(version, installerPath) {
     const msg = `Update v${version} could not start installing (the installer did not start${res.error ? `: ${res.error}` : ''}) — nothing was changed and the app stays open. Click to retry.`;
     setUpdateState({ message: msg, progress: null, status: 'install-failed', version });
     logEvent('updater', null, `NSIS installer not started for v${version} (${res.error || 'unknown'}) — aborting update, app NOT quitting`);
-    recordEvent('update_fail');
+    recordEvents(['update_fail', 'update_install_fail']);
     return false;
   }
   logEvent('updater', null, `NSIS installer running (pid ${res.pid}) — quitting so v${version} can install and relaunch`);
@@ -3656,7 +3713,7 @@ async function installUpdate() {
         await applyStagedUpdate(version, stagedUpdate.stagingRoot, installDir);
       }
     } catch (e) {
-      recordEvent('update_fail');
+      recordEvents(['update_fail', 'update_install_fail']);
       const msg = `Update failed: ${(e && e.message) || e} Nothing was changed — click to retry.`;
       setUpdateState({ message: msg, progress: null, status: 'install-failed', version, asset });
       logEvent('update-failed', null, msg);
@@ -3678,6 +3735,7 @@ async function installUpdate() {
       staged = await downloadInstallerAsset(version, exeAsset, versionDir);
     } catch (e) {
       exeError = e;
+      recordEvent('update_download_fail');
       logEvent('update-download-failed', null,
         `installer download of v${version} failed: ${(e && e.message) || e} — falling back to zip staging`);
     }
@@ -3686,12 +3744,15 @@ async function installUpdate() {
       staged = await downloadZipAsset(version, zipAsset, versionDir);
     }
     stagedUpdate = staged;
+    recordEvent('update_download_success');
     fs.mkdirSync(base, { recursive: true });
     fs.writeFileSync(path.join(base, 'ready.json'), JSON.stringify(stagedUpdate, null, 2));
     if (staged.kind === 'nsis') await applyNsisUpdate(version, staged.installerPath);
     else await applyStagedUpdate(version, staged.stagingRoot, installDir);
   } catch (e) {
-    recordEvent('update_fail');
+    recordEvents(stagedUpdate && stagedUpdate.version === version
+      ? ['update_fail', 'update_install_fail']
+      : ['update_fail', 'update_download_fail']);
     const msg = `Update failed: ${(e && e.message) || e} Nothing was changed — click Update to try again.`;
     setUpdateState({ message: msg, progress: null, status: 'available' });
     logEvent('update-failed', null, msg);
@@ -3714,12 +3775,13 @@ function startCompanion() {
       getState: () => statePayload(),
       allow: async (id) => { const v = views.get(id); if (!v) return false; return manualApprove(id); },
       alwaysAllow: (id, value) => {
-        if (value) { alwaysAllow.add(id); maybeStartPendingCountdown(id); }
-        else alwaysAllow.delete(id);
+        if (value) { alwaysAllow.add(id); recordEvent('toggle_on', id); maybeStartPendingCountdown(id); }
+        else { alwaysAllow.delete(id); recordEvent('toggle_off', id); cancelCountdown(id, true); }
         saveState(); layoutViews();
         return true;
       },
       alwaysAllowAll: (value) => {
+        recordEvent(value ? 'always_allow_all_on' : 'always_allow_all_off');
         if (value) {
           ACCOUNTS.forEach(a => alwaysAllow.add(a.id));
           ACCOUNTS.forEach(a => maybeStartPendingCountdown(a.id));
@@ -3730,6 +3792,16 @@ function startCompanion() {
         return true;
       },
       comment: async (id, text) => fillComposer(id, text),
+      // v1.0.19: companion activity counts (fixed command types only;
+      // comment text is never recorded).
+      onEvent: (type, id) => {
+        if (type === 'connect') recordEvent('companion_connect');
+        else {
+          try {
+            if (eventCounts.recordCompanionCommand(eventStore, app.getVersion(), type, eventCounts.localDateKey(), accountForEvent(id))) scheduleEventSave();
+          } catch {}
+        }
+      },
     });
     console.log(`Companion server on http://localhost:${COMPANION_PORT} (token ${companionToken})`);
   } catch (e) { console.error('companion server failed to start:', e.message); }
@@ -3754,8 +3826,12 @@ ipcMain.on('cancel-auto-install', () => cancelAutoInstall()); // open pre-login,
 ipcMain.on('download-update', () => installUpdate()); // legacy channel name
 ipcMain.on('quit-and-install', () => installUpdate()); // legacy channel name
 onApp('set-layout', (_e, n) => {
+  if (![1, 4, 6, 9].includes(n) || n === layout) { layoutViews(); return; }
+  const wasFullscreen = layout === 1;
   layout = n;
   try { if (eventCounts.recordLayout(eventStore, app.getVersion(), layout)) scheduleEventSave(); } catch {}
+  if (layout === 1 && !wasFullscreen) recordEvent('fullscreen_enter', focusedId);
+  if (layout !== 1 && wasFullscreen) recordEvent('fullscreen_exit', focusedId);
   saveState(); syncTileLoading(); layoutViews();
 });
 onApp('toggle-event-recording', (_e, value) => {
@@ -3772,6 +3848,9 @@ onApp('copy-text', (_e, text) => {
   try { clipboard.writeText(String(text || '').slice(0, 100000)); } catch {}
 });
 onApp('toggle-upload-diagnostics', (_e, value) => {
+  if (uploadDiagnostics !== !!value) {
+    recordEvent(value ? 'diagnostics_toggle_on' : 'diagnostics_toggle_off');
+  }
   uploadDiagnostics = !!value;
   saveState();
   logEvent('diagnostics-upload-setting', null, `diagnostics log auto-upload ${uploadDiagnostics ? 'on' : 'off'}`);
@@ -3807,8 +3886,13 @@ onApp('toggle-auto-download-updates', (_e, value) => {
 onApp('set-username', (_e, d) => { handleSetUsername(d); });
 onApp('change-email', (_e, d) => { handleChangeEmail(d); });
 onApp('focus-account', (_e, id) => {
+  recordEvent('tile_focus', id);
   focusedId = id;
-  if (layout !== 1 && !visibleIds().includes(id)) layout = 1;
+  if (layout !== 1 && !visibleIds().includes(id)) {
+    layout = 1;
+    try { if (eventCounts.recordLayout(eventStore, app.getVersion(), layout, eventCounts.localDateKey(), accountForEvent(id))) scheduleEventSave(); } catch {}
+    recordEvent('fullscreen_enter', id);
+  }
   syncTileLoading(); // wake it if it was sleeping (v1.0.6)
   layoutViews();
   clearAllow(id);
@@ -3820,6 +3904,7 @@ onApp('toggle-auto-front', (_e, v) => { autoFront = v; saveState(); layoutViews(
 onApp('toggle-sound', (_e, v) => { soundOn = v; saveState(); layoutViews(); });
 onApp('toggle-sleep', (_e, v) => { sleepInactive = v; saveState(); syncTileLoading(); layoutViews(); });
 onApp('toggle-always-allow', (_e, { id, value }) => {
+  recordEvent(value ? 'toggle_on' : 'toggle_off', id);
   if (value) {
     alwaysAllow.add(id); maybeStartPendingCountdown(id);
     // v1.0.16: let the next tile-indicator report log even if the same
@@ -3831,9 +3916,16 @@ onApp('toggle-always-allow', (_e, { id, value }) => {
   if (win) win.webContents.send('always-allow-changed', { id, value });
 });
 onApp('set-always-allow-delay', (_e, { delay, id }) => {
-  if (DELAYS.includes(delay)) { delays[id] = delay; saveState(); layoutViews(); }
+  if (DELAYS.includes(delay) && delays[id] !== delay) {
+    delays[id] = delay;
+    try {
+      if (eventCounts.recordDelayChanged(eventStore, app.getVersion(), delay, eventCounts.localDateKey(), accountForEvent(id))) scheduleEventSave();
+    } catch {}
+    saveState(); layoutViews();
+  }
 });
 onApp('toggle-always-allow-all', (_e, value) => {
+  recordEvent(value ? 'always_allow_all_on' : 'always_allow_all_off');
   if (value) {
     ACCOUNTS.forEach(a => alwaysAllow.add(a.id));
     ACCOUNTS.forEach(a => maybeStartPendingCountdown(a.id));
@@ -3845,6 +3937,7 @@ onApp('toggle-always-allow-all', (_e, value) => {
 onApp('manual-approve', (_e, id) => { manualApprove(id); });
 onApp('cancel-auto-allow', (_e, id) => {
   if (cancelCountdown(id)) {
+    recordEvent('countdown_cancelled', id);
     const acc = ACCOUNTS.find(a => a.id === id);
     if (acc) { acc.needsAllow = true; queue.push({ at: new Date().toISOString(), id, snoozedUntil: null }); }
     layoutViews();
@@ -3860,6 +3953,7 @@ onApp('snooze-allow', (_e, { id, minutes }) => {
 });
 onApp('simulate-allow', (_e, id) => { handleAllow(id, true); });
 onApp('reload-account', (_e, id) => {
+  recordEvent('tile_reload', id);
   logEvent('view-reload-requested', id, 'Retry/reload pressed');
   startLoad(id, true);
 });
@@ -3873,7 +3967,14 @@ onApp('load-set', (_e, name) => {
   if (Array.isArray(ids) && ids.length) { priorityOrder = [...ids, ...priorityOrder.filter(x => !ids.includes(x))]; saveState(); syncTileLoading(); layoutViews(); }
 });
 onApp('reset-priority', () => { priorityOrder = ACCOUNTS.map(a => a.id); saveState(); syncTileLoading(); layoutViews(); });
-onApp('reset-layout', () => { layout = 4; focusedId = priorityOrder[0]; saveState(); syncTileLoading(); layoutViews(); });
+onApp('reset-layout', () => {
+  if (layout !== 4) {
+    if (layout === 1) recordEvent('fullscreen_exit', focusedId);
+    layout = 4;
+    try { if (eventCounts.recordLayout(eventStore, app.getVersion(), layout)) scheduleEventSave(); } catch {}
+  }
+  focusedId = priorityOrder[0]; saveState(); syncTileLoading(); layoutViews();
+});
 onApp('reset-all', () => {
   priorityOrder = ACCOUNTS.map(a => a.id); layout = 4; alwaysAllow.clear();
   saveState(); syncTileLoading(); layoutViews();
@@ -3896,7 +3997,7 @@ onApp('schedule-comment', (_e, { accountId, at, text }) => {
   logEvent('scheduled', accountId, `Comment scheduled for ${new Date(at).toLocaleString()}`);
 });
 onApp('set-language', (_e, lang) => { language = lang; saveState(); layoutViews(); });
-onApp('settings-opened', () => { settingsOpen = true; layoutViews(); });
+onApp('settings-opened', () => { if (!settingsOpen) recordEvent('settings_opened'); settingsOpen = true; layoutViews(); });
 onApp('settings-closed', () => { settingsOpen = false; layoutViews(); });
 onApp('set-theme', (_e, t) => { theme = t; saveState(); layoutViews(); });
 // v1.0.5: the old optional PIN lock is removed — the mandatory login gate
@@ -4021,6 +4122,7 @@ app.on('certificate-error', (_event, webContents, url, error, certificate, callb
 app.whenReady().then(createWindow);
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
 app.on('before-quit', (event) => {
+  if (!appCloseCounted) { appCloseCounted = true; recordEvent('app_close'); }
   saveState();
   saveEventStore();
   try { companionServer && companionServer.close(); } catch {}

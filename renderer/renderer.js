@@ -1,4 +1,4 @@
-// Muse Multi v1.0.18 renderer — login gate, simple main screen, Settings panel.
+// Muse Multi v1.0.19 renderer — login gate, simple main screen, Settings panel.
 // English-first, EN / বাংলা / Mixed switcher. All state comes from
 // main.js via the 'state' event; this file only renders.
 'use strict';
@@ -504,7 +504,7 @@ function usageAccountRows(day) {
 function renderUsageDay(title, day) {
   if (!day) return '';
   const c = day.counts || {};
-  const autoAttempts = (c.auto_allow || 0) + (c.auto_allow_fail || 0);
+  const autoAttempts = (c.auto_approve || c.auto_allow || 0) + (c.auto_allow_fail || 0);
   const returnAttempts = (c.return_to_chat_success || 0) + (c.return_to_chat_fail || 0);
   const avg = day.tileLoad && day.tileLoad.count
     ? `${Math.round(day.tileLoad.totalMs / day.tileLoad.count)} ms` : '—';
@@ -515,12 +515,25 @@ function renderUsageDay(title, day) {
     const aAvg = account.tileLoad && account.tileLoad.count
       ? `${Math.round(account.tileLoad.totalMs / account.tileLoad.count)} ms` : '—';
     const label = String(account.label || '').replace(/</g, '&lt;');
-    return `<div class="usage-row"><b>${label}</b><span>Allow ${ac.allow_detected || 0}</span><span>Auto ${ac.auto_allow || 0}</span><span>Always ${always}</span><span>Plain ${(account.autoAllowPaths || {})['plain-allow'] || 0}</span><span>Manual ${ac.manual_approve || 0}</span><span>Return ${ac.return_to_chat_success || 0}/${(ac.return_to_chat_success || 0) + (ac.return_to_chat_fail || 0)}</span><span>Avg load ${aAvg}</span><span>Load failed ${ac.tile_load_fail || 0}</span></div>`;
+    return `<div class="usage-row"><b>${label}</b><span>Allow ${ac.allow_detected || 0}</span><span>Countdown ${ac.countdown_started || 0}</span><span>Auto ${ac.auto_approve || ac.auto_allow || 0}</span><span>Always ${always}</span><span>Plain ${(account.autoAllowPaths || {})['plain-allow'] || 0}</span><span>Manual ${ac.manual_approve || 0}</span><span>Failed ${ac.approve_fail || 0}</span><span>Hunt ${ac.approval_hunt_success || 0}/${ac.approval_hunt_fail || 0}</span><span>Return ${ac.return_to_chat_success || 0}/${(ac.return_to_chat_success || 0) + (ac.return_to_chat_fail || 0)}</span><span>Avg load ${aAvg}</span><span>Load failed ${ac.tile_load_fail || 0}</span></div>`;
   }).join('');
+  // v1.0.19: full event catalog, grouped. Labels are fixed strings from
+  // the app (never user/chat content); counts only.
+  const groups = [
+    ['App', [['Opened', 'app_open'], ['Closed', 'app_close'], ['Login ok', 'login_success'], ['Login failed', 'login_fail'], ['Logout', 'logout'], ['Update-resume login', 'update_resume_login'], ['Crashes/hangs', 'crash_or_hang']]],
+    ['Tiles and accounts', [['Loaded', 'tile_load_success'], ['Load failed', 'tile_load_fail'], ['Reloads', 'tile_reload'], ['Accounts added', 'account_added'], ['Accounts removed', 'account_removed'], ['Layout changes', 'layout_changed'], ['Fullscreen in', 'fullscreen_enter'], ['Fullscreen out', 'fullscreen_exit'], ['Tile focus', 'tile_focus']]],
+    ['Allow', [['Toggle ON', 'toggle_on'], ['Toggle OFF', 'toggle_off'], ['Allow All ON', 'always_allow_all_on'], ['Allow All OFF', 'always_allow_all_off'], ['Delay changes', 'delay_changed'], ['Detected', 'allow_detected'], ['Countdowns', 'countdown_started'], ['Cancelled', 'countdown_cancelled'], ['Auto-approved', 'auto_approve'], ['Manual', 'manual_approve'], ['Approve failed', 'approve_fail'], ['Click ineffective', 'click_ineffective'], ['Click retries', 'click_retry'], ['Hunts started', 'approval_hunt_start'], ['Hunts found', 'approval_hunt_success'], ['Hunts failed', 'approval_hunt_fail'], ['Return OK', 'return_to_chat_success'], ['Return failed', 'return_to_chat_fail']]],
+    ['Update', [['Checks', 'update_check'], ['Check failed', 'update_check_fail'], ['Available', 'update_available'], ['Download started', 'update_download_start'], ['Download OK', 'update_download_success'], ['Download failed', 'update_download_fail'], ['Countdowns', 'update_countdown'], ['Install started', 'update_install_start'], ['Install OK', 'update_install_success'], ['Install failed', 'update_install_fail'], ['Blocked (not writable)', 'update_blocked_not_writable'], ['Heartbeat aborts', 'heartbeat_abort']]],
+    ['Sync and diagnostics', [['Profile sync OK', 'profile_sync_success'], ['Profile sync failed', 'profile_sync_fail'], ['Diagnostics upload OK', 'diagnostics_upload_success'], ['Diagnostics upload failed', 'diagnostics_upload_fail'], ['Event summary uploads', 'event_summary_upload']]],
+    ['Companion', [['Connections', 'companion_connect'], ['Commands', 'companion_command']]],
+    ['Settings', [['Settings opened', 'settings_opened'], ['User ID set', 'username_set'], ['Email changed', 'email_changed'], ['Diagnostics ON', 'diagnostics_toggle_on'], ['Diagnostics OFF', 'diagnostics_toggle_off']]],
+  ];
+  const groupHtml = groups.map(([name, items]) =>
+    `<div><b>${name}:</b> ${items.map(([label, key]) => `${label} ${c[key] || 0}`).join(' · ')}</div>`).join('');
+  const cc = day.companionCommands || {};
   return `<h4>${title} (${day.date})</h4>`
-    + `<div>App opened ${c.app_open || 0} · Login ${c.login_success || 0} ok / ${c.login_fail || 0} failed · Tiles loaded ${c.tile_load_success || 0} · Load failed ${c.tile_load_fail || 0} · Avg load ${avg}</div>`
-    + `<div>Allow detected ${c.allow_detected || 0} · Auto-allowed ${c.auto_allow || 0} (${usagePercent(c.auto_allow || 0, autoAttempts)} success) · Manual ${c.manual_approve || 0} · Return to chat ${c.return_to_chat_success || 0}/${returnAttempts} (${usagePercent(c.return_to_chat_success || 0, returnAttempts)})</div>`
-    + `<div>Updates: checks ${c.update_check || 0} · downloaded automatically ${c.update_downloaded_auto || 0} · installed ${c.update_installed || 0} · failed ${c.update_fail || 0} · Crashes/hangs ${c.crash_or_hang || 0}</div>`
+    + groupHtml
+    + `<div>Companion by type: Allow ${cc.allow || 0} · Always Allow ${cc.always_allow || 0} · Always Allow All ${cc.always_allow_all || 0} · Comment ${cc.comment || 0} · Other ${cc.other || 0} · Avg load ${avg} · Auto success ${usagePercent(c.auto_approve || c.auto_allow || 0, autoAttempts)} · Return success ${usagePercent(c.return_to_chat_success || 0, returnAttempts)}</div>`
     + (rows || '<div>No per-account activity recorded yet.</div>');
 }
 function renderUsageReport() {
