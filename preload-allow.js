@@ -171,6 +171,62 @@ function scanKind(kind) {
   return hit;
 }
 
+
+// v1.0.16: possible pending-approval indicator labels (see scan()).
+let lastIndicatorCheckAt = 0;
+let lastIndicatorSig = '';
+let lastIndicatorSentAt = 0;
+function collectIndicatorLabels(root, out) {
+  if (!root || !root.querySelectorAll || out.length >= 10) return;
+  for (const el of root.querySelectorAll(REVIEW_SELECTOR)) {
+    if (out.length >= 10) return;
+    if (!isRendered(el)) continue;
+    for (const v of textsOf(el)) {
+      const t = (v || '').trim().replace(/\s+/g, ' ');
+      if (!t || t.length > 80) continue;
+      const low = t.toLowerCase();
+      if (!/review|approve|allow|pending|activity/.test(low)) continue;
+      // The known approval card itself is allow-detected's job, and an
+      // Always-allow toggle is part of that card — neither is an
+      // "outside the card" indicator.
+      if (low === 'review' || isApprovalLabel(low)) continue;
+      if (/^always (allow|approve)/.test(low)) continue;
+      const label = t.slice(0, 60);
+      if (!out.includes(label)) out.push(label);
+      break;
+    }
+  }
+  for (const el of root.querySelectorAll('*')) {
+    if (out.length >= 10) return;
+    if (el.shadowRoot) collectIndicatorLabels(el.shadowRoot, out);
+  }
+}
+function maybeReportIndicators(now) {
+  if (now - lastIndicatorCheckAt < 3000) return;
+  lastIndicatorCheckAt = now;
+  const labels = [];
+  try {
+    collectIndicatorLabels(document, labels);
+    if (labels.length < 10) {
+      for (const f of document.querySelectorAll('iframe')) {
+        try { if (f.contentDocument) collectIndicatorLabels(f.contentDocument, labels); } catch {}
+        if (labels.length >= 10) break;
+      }
+    }
+  } catch {}
+  const sig = labels.join('|');
+  // Resend an unchanged set every 30s: main only logs it for
+  // Always-Allow-ON accounts, so an indicator that appeared BEFORE the
+  // user turned Always Allow on must still get reported after. Main
+  // dedupes identical sets for 5 minutes, so this cannot spam the log.
+  if (sig === lastIndicatorSig && now - lastIndicatorSentAt < 30000) return;
+  lastIndicatorSig = sig;
+  if (labels.length) {
+    lastIndicatorSentAt = now;
+    ipcRenderer.send('tile-indicator', { labels, path: location.pathname || '/' });
+  }
+}
+
 let scanTimer = null;
 let lastScanAt = 0;
 // Coalesce mutation bursts into at most one scan per 400ms (trailing).
@@ -211,6 +267,14 @@ function scan() {
     });
     return;
   }
+  // v1.0.16 tile-scan diagnostics (evidence only, never clicks): when no
+  // approval card is detected, report labels that LOOK like a pending-
+  // approval indicator (review/approve/allow/pending/activity) outside
+  // the known card — e.g. a sidebar/activity badge while the tile shows
+  // a different conversation (the 2026-12-14 missed-card case). Main
+  // logs it only for Always-Allow-ON accounts. Throttled to one check
+  // per 3s and sent only when the label set changes.
+  maybeReportIndicators(now);
   // ROUND 5 — defensive cleanup: after an approval is granted, the
   // detail page shows "Allowed · just now" but no clickable control
   // remains. If the user approved inside the Muse page (not via the app's

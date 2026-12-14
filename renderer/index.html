@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Muse Multi — v1.0.15</title>
+<title>Muse Multi — v1.0.16</title>
 <link rel="stylesheet" href="styles.css" />
 </head>
 <body data-theme="dark">
@@ -12,7 +12,7 @@
      companion/scheduler until login succeeds. -->
 <div id="authOverlay">
   <div class="auth-box">
-    <div class="brand auth-brand">Muse <span>Multi</span><small>v1.0.15 · Windows</small></div>
+    <div class="brand auth-brand">Muse <span>Multi</span><small>v1.0.16 · Windows</small></div>
     <h2 id="authTitle">Log in</h2>
     <p id="authSub">Enter your login to open Muse Multi.</p>
     <label id="authIdLabel" for="authId">Login ID</label>
@@ -45,8 +45,8 @@
 </div>
 
 <aside id="sidebar">
-  <div class="brand">Muse <span>Multi</span><small>v1.0.15 · Windows</small></div>
-  <!-- v1.0.15: Update + Settings live in the sidebar under the logo as
+  <div class="brand">Muse <span>Multi</span><small>v1.0.16 · Windows</small></div>
+  <!-- v1.0.16: Update + Settings live in the sidebar under the logo as
        full-width labelled rows. They were top-bar corner icons and got
        pushed off the right edge by top-bar overflow (user screenshot). -->
   <div class="side-actions">
@@ -155,6 +155,10 @@
       <section>
         <h3>Diagnostics</h3>
         <div class="row"><button id="copyDiagBtn">Copy diagnostics</button><span class="hint">Copy the load state of every tile — send it to AiSolution if a tile stays blank.</span></div>
+        <div class="row"><button id="copyTileScanBtn" data-i18n="copyTileScan">Copy tile scan</button><span class="hint" data-i18n="tileScanHint">Latest tile-scan line per account — paste it to AiSolution if an Allow card was missed.</span></div>
+        <label class="check"><input type="checkbox" id="uploadDiagnosticsOn" checked /> <span data-i18n="uploadDiagnostics">Upload diagnostics log</span></label>
+        <p class="hint" id="uploadDiagHint" data-i18n="uploadDiagHint">The sanitized app log (last 300 lines, emails/tokens removed) uploads to your own Firebase so AiSolution can read it without you relaying lines. A handful of writes a day, free Spark plan.</p>
+        <div class="row"><span class="hint" id="diagUploadStatus"></span></div>
         <div id="diagBox">Loading…</div>
         <h4>App log</h4>
         <div id="logBox">Loading…</div>

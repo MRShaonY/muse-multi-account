@@ -1,11 +1,11 @@
-// Muse Multi v1.0.15 — Windows Electron app.
+// Muse Multi v1.0.16 — Windows Electron app.
 // One isolated WebContentsView per Muse account, each with its own session
 // partition persist:muse-<id>. Logins live in the partition (Electron
 // userData), NOT in the app folder, so updating the app never logs anyone out.
 // Partition rule (NEVER break it): an existing account keeps its
 // persist:muse-<id> forever. Renaming a partition logs that account out.
 'use strict';
-const { app, BrowserWindow, WebContentsView, ipcMain, session, Notification, dialog, safeStorage } = require('electron');
+const { app, BrowserWindow, WebContentsView, ipcMain, session, Notification, dialog, safeStorage, clipboard } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
@@ -13,6 +13,7 @@ const firebase = require('./firebase'); // Auth + Firestore REST (v1.0.5)
 const { buildProfile, sanitizeProfile, validUsername } = require('./sync'); // profile shape
 const updater = require('./updater'); // in-app update via GitHub Releases (v1.0.6+)
 const eventCounts = require('./events'); // v1.0.10 daily usage counters + analysis report
+const diagLog = require('./diagnostics'); // v1.0.16 sanitized log auto-upload
 
 // Test hook (VM fake-Muse server); unset in normal use.
 const MUSE_URL = process.env.MUSE_MULTI_URL || 'https://muse.ai';
@@ -90,6 +91,14 @@ let language = 'en'; // en | bn | mixed
 let theme = 'dark'; // dark | light
 let autoDownloadUpdates = true; // v1.0.10: download updates in background
 let autoInstallUpdates = true; // v1.0.14: install + restart by itself too (user decision 2026-12-14, supersedes restart-on-click)
+let uploadDiagnostics = true; // v1.0.16: sanitized log tail auto-uploads to Firebase diagnostics/{uid}
+let tileScanLatest = {}; // v1.0.16 id -> { at, line, indicator, ... } latest tile-scan evidence
+let diagUploadStatus = '';
+let diagLastUploadAt = 0;
+let diagLastHash = null;
+let diagUploadTimer = null; // pending debounced/rate-capped upload
+let diagHourlyTimer = null;
+let diagUploadInFlight = null;
 let eventStore = eventCounts.sanitizeStore(null, '1.0.13');
 let eventSaveTimer = null;
 let eventUploadTimer = null;
@@ -584,6 +593,9 @@ let recentLogLines = []; // ring buffer for Diagnostics (last 60)
 function logFilePath() { return path.join(app.getPath('userData'), 'muse-multi.log'); }
 function writeLogLine(line) {
   recentLogLines.push(line);
+  // v1.0.16: an allow/update-failure line schedules a prompt (debounced)
+  // diagnostics upload so the assistant can read what just happened.
+  try { if (diagLog.isImportantLogLine(line)) scheduleDiagnosticsUpload('important log line'); } catch {}
   if (recentLogLines.length > 60) recentLogLines = recentLogLines.slice(-60);
   try {
     const p = logFilePath();
@@ -791,6 +803,7 @@ function applyStateObject(s) {
   if (s.theme) theme = s.theme;
   if (typeof s.autoDownloadUpdates === 'boolean') autoDownloadUpdates = s.autoDownloadUpdates;
   if (typeof s.autoInstallUpdates === 'boolean') autoInstallUpdates = s.autoInstallUpdates;
+  if (typeof s.uploadDiagnostics === 'boolean') uploadDiagnostics = s.uploadDiagnostics;
   // v1.0.5: the old optional PIN is gone (superseded by the mandatory
   // login gate). A pinHash left in an older state file is simply ignored
   // here and dropped on the next save; accounts/settings are untouched.
@@ -825,7 +838,7 @@ function saveState() {
     const data = JSON.stringify({
       activity, alwaysAllow: [...alwaysAllow], autoFront, delays, history,
       language, layout, pinnedSets, priorityMode, priorityOrder,
-      autoDownloadUpdates, autoInstallUpdates, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
+      autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
     }, null, 2);
     const tmp = statePath() + '.tmp';
     fs.writeFileSync(tmp, data);
@@ -877,7 +890,7 @@ function statePayload() {
       auth: authPayload(), delays: {}, focusedId, history: [], language, layout,
       needsAllow: [], noButton: {}, pinnedSets: { A: null, B: null, C: null },
       priorityMode, priorityOrder: [], queue: [], scheduled: [], sleepInactive,
-      autoDownloadUpdates, autoInstallUpdates, soundOn, starred: [], templates: [], theme, update: updateState, usageReport: null, version: app.getVersion(), viewLoad: {}, diagnostics: { logPath: '', recentLog: [] },
+      autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, soundOn, starred: [], templates: [], theme, update: updateState, usageReport: null, version: app.getVersion(), viewLoad: {}, diagnostics: { logPath: '', recentLog: [], tileScan: {}, uploadStatus: '' },
     };
   }
   return {
@@ -888,11 +901,11 @@ function statePayload() {
     needsAllow: ACCOUNTS.filter(a => a.needsAllow).map(a => a.id),
     noButton,
     pinnedSets, priorityMode, priorityOrder, queue: queue.map(q => ({ at: q.at, id: q.id, snoozedUntil: q.snoozedUntil })),
-    autoDownloadUpdates, autoInstallUpdates, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
+    autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
     update: updateState,
     usageReport: usageReportPayload(),
     version: app.getVersion(),
-    diagnostics: { logPath: logFilePath(), recentLog: recentLogLines.slice(-30) },
+    diagnostics: { logPath: logFilePath(), recentLog: recentLogLines.slice(-30), tileScan: tileScanLatest, uploadStatus: diagUploadStatus },
     viewLoad: Object.fromEntries([...viewLoad.entries()].map(([id, v]) => [id, { certInfo: v.certInfo, error: v.error, lastError: v.lastError, status: v.status, url: v.url }])),
   };
 }
@@ -1038,6 +1051,8 @@ function enterApp() {
   try { if (eventCounts.recordLayout(eventStore, app.getVersion(), layout)) scheduleEventSave(); } catch {}
   logEvent('app-entered', null, `entered app v${app.getVersion()} — ${visibleIds().length} tiles shown and loading together; ${ACCOUNTS.length - visibleIds().length} accounts load when shown`);
   syncTileLoading();
+  startTileScanTimer();
+  startDiagnosticsTimer();
   startScheduler();
   startCompanion();
   layoutViews();
@@ -1140,6 +1155,7 @@ async function completeLogin(id, session) {
   // Fire-and-forget: pending daily summaries upload after entry, never
   // delaying the tiles. No Firebase session = stays local for later.
   setTimeout(() => { uploadEventSummaries('after login'); }, 0);
+  setTimeout(() => { uploadDiagnosticsLog('after login'); }, 0);
 }
 // v1.0.15: enter without password ONLY on the launch right after an
 // update restart (valid one-time token, version landed). Normal
@@ -1179,6 +1195,7 @@ async function tryResumeAfterUpdate(meta) {
   sendAuthResult({ ok: true });
   enterApp();
   setTimeout(() => { uploadEventSummaries('after update resume'); }, 0);
+  setTimeout(() => { uploadDiagnosticsLog('after update resume'); }, 0);
 }
 function validateNewLogin(id, password, confirm) {
   if (!id) return 'Enter a login ID.';
@@ -1883,6 +1900,201 @@ async function listVisibleButtons(id) {
       return out;
     })()`);
   } catch { return []; }
+}
+
+// ------------------------------------------------ tile-scan diagnostics
+// v1.0.16 (test update + missed-card evidence). 2026-12-14 16:26: an
+// approval card in a side chat was NOT auto-allowed because the Muse 1
+// tile had a DIFFERENT conversation open — the card never entered the
+// tile DOM and the log had zero allow lines. The permanent fix (find a
+// pending approval account-wide, go approve it, return) needs real Muse
+// sidebar DOM evidence. This gathers it, diagnostic only, NO clicking:
+//   - every ~60s, for each Always-Allow-ON account with no approval
+//     card currently detected: one [tile-scan] log line with the tile's
+//     URL path + visible button/link labels (deduped, max 40, each
+//     truncated to 60 chars — labels only, no chat text);
+//   - immediately (preload 'tile-indicator' IPC above) when a label
+//     matching /review|approve|allow|pending|activity/i appears outside
+//     the known approval card.
+// Latest line per account is kept for Settings → "Copy tile scan".
+const TILE_SCAN_MS = Number(process.env.MUSE_MULTI_TILE_SCAN_MS) || 60000; // test hook
+let tileScanTimer = null;
+
+async function scanTileLabels(id) {
+  const view = views.get(id);
+  if (!view) return null;
+  try {
+    return await view.webContents.executeJavaScript(`(() => {
+      const SEL = 'button, [role="button"], a, input[type="button"], input[type="submit"]';
+      const out = [];
+      function labelOf(el) {
+        const vals = [el.innerText, el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.value];
+        for (const v of vals) { const t = (v || '').trim().replace(/\\s+/g, ' '); if (t) return t.slice(0, 60); }
+        return '';
+      }
+      function walk(root) {
+        if (!root || !root.querySelectorAll) return;
+        for (const el of root.querySelectorAll(SEL)) {
+          if (!el.getClientRects || el.getClientRects().length === 0) continue;
+          const label = labelOf(el);
+          if (label && !out.includes(label)) out.push(label);
+          if (out.length >= 40) return;
+        }
+        for (const el of root.querySelectorAll('*')) {
+          if (out.length >= 40) return;
+          if (el.shadowRoot) walk(el.shadowRoot);
+        }
+      }
+      walk(document);
+      if (out.length < 40) {
+        for (const f of document.querySelectorAll('iframe')) {
+          try { if (f.contentDocument) walk(f.contentDocument); } catch {}
+          if (out.length >= 40) break;
+        }
+      }
+      return { path: location.pathname || '/', labels: out };
+    })()`);
+  } catch { return null; }
+}
+
+async function runTileScan() {
+  if (!loggedIn) return;
+  for (const acc of ACCOUNTS) {
+    if (!alwaysAllow.has(acc.id)) continue; // OFF accounts: no scan, no spam
+    if (!views.has(acc.id)) continue;
+    // A card is already detected/being handled — the allow lines in the
+    // log are the evidence; the periodic line is for "nothing detected".
+    if (acc.needsAllow || pendingCountdowns.has(acc.id) || allowClickInProgress.has(acc.id)) continue;
+    const res = await scanTileLabels(acc.id);
+    if (!res) continue;
+    const line = `path=${String(res.path || '/').slice(0, 120)} labels=${JSON.stringify(res.labels || [])}`;
+    tileScanLatest[acc.id] = {
+      ...(tileScanLatest[acc.id] || {}),
+      at: new Date().toISOString(),
+      line,
+    };
+    logEvent('tile-scan', acc.id, line);
+  }
+  pushState();
+}
+
+function startTileScanTimer() {
+  if (tileScanTimer) return;
+  const firstDelay = Math.min(15000, TILE_SCAN_MS);
+  const first = setTimeout(() => { runTileScan(); }, firstDelay);
+  if (first.unref) first.unref();
+  tileScanTimer = setInterval(() => { runTileScan(); }, TILE_SCAN_MS);
+  if (tileScanTimer.unref) tileScanTimer.unref();
+}
+
+// ------------------------------------------- diagnostics log auto-upload
+// v1.0.16 (user request 2026-12-14): the sanitized log tail uploads
+// itself to Firestore diagnostics/{uid} (single doc, overwritten) so
+// the assistant can read it without the user relaying lines. Triggers:
+// after login, hourly, on quit (best effort), and ~30s after an
+// [allow-detected]/[auto-allowed]/install-failed/update-error line.
+// Debounced, max ~1 write per 5 min (quit excepted), change-only
+// (unchanged tail hash = no write). Spark free: a handful of writes a
+// day. Local-only mode never uploads. Settings toggle, default ON.
+const DIAG_MIN_INTERVAL_MS = Number(process.env.MUSE_MULTI_DIAG_MIN_INTERVAL_MS) || 5 * 60 * 1000; // test hook
+const DIAG_DEBOUNCE_MS = Number(process.env.MUSE_MULTI_DIAG_DEBOUNCE_MS) || 30000; // test hook
+const DIAG_HOURLY_MS = Number(process.env.MUSE_MULTI_DIAG_HOURLY_MS) || 60 * 60 * 1000; // test hook
+
+function diagnosticsSecrets() {
+  const secrets = [companionToken];
+  if (firebaseSession) {
+    secrets.push(firebaseSession.idToken, firebaseSession.refreshToken);
+  }
+  return secrets.filter(Boolean);
+}
+
+function readLogTailLines() {
+  try {
+    const text = fs.readFileSync(logFilePath(), 'utf8');
+    return text.split('\n').filter(Boolean).slice(-diagLog.MAX_LINES);
+  } catch {
+    return recentLogLines.slice(-diagLog.MAX_LINES);
+  }
+}
+
+function buildCurrentDiagnosticsDoc() {
+  let eventSummaryToday = null;
+  try {
+    const today = eventCounts.recentDays(eventStore, app.getVersion(), 1)[0];
+    eventSummaryToday = today || null;
+  } catch {}
+  return diagLog.buildDiagnosticsDoc({
+    version: app.getVersion(),
+    platform: process.platform,
+    lines: readLogTailLines(),
+    eventSummaryToday,
+    secrets: diagnosticsSecrets(),
+  });
+}
+
+function diagnosticsTailChanged() {
+  try {
+    const doc = buildCurrentDiagnosticsDoc();
+    return diagLog.tailHash(doc.version, doc.lines) !== diagLastHash;
+  } catch { return false; }
+}
+
+function scheduleDiagnosticsUpload(reason) {
+  if (!uploadDiagnostics || !loggedIn || !firebaseConfig || !firebaseSession) return;
+  if (diagUploadTimer) return; // one pending upload is enough
+  const wait = Math.max(
+    DIAG_DEBOUNCE_MS,
+    diagLastUploadAt + DIAG_MIN_INTERVAL_MS - Date.now(),
+    0,
+  );
+  diagUploadTimer = setTimeout(() => {
+    diagUploadTimer = null;
+    uploadDiagnosticsLog(reason);
+  }, wait);
+  if (diagUploadTimer.unref) diagUploadTimer.unref();
+}
+
+async function uploadDiagnosticsLog(reason, opts) {
+  const force = !!(opts && opts.force); // quit: bypass the 5-min cap
+  if (!uploadDiagnostics || !loggedIn || !firebaseConfig || !firebaseSession) return false;
+  if (diagUploadInFlight) return diagUploadInFlight;
+  if (!force && diagLastUploadAt && Date.now() - diagLastUploadAt < DIAG_MIN_INTERVAL_MS) {
+    scheduleDiagnosticsUpload(reason);
+    return false;
+  }
+  const run = (async () => {
+    try {
+      const doc = buildCurrentDiagnosticsDoc();
+      const hash = diagLog.tailHash(doc.version, doc.lines);
+      if (hash === diagLastHash) return true; // change-only: nothing new
+      const token = await ensureFreshIdToken();
+      if (!token || !firebaseSession) throw new Error('no Firebase session');
+      await firebase.uploadDiagnosticsDoc(firebaseConfig, firebaseSession.uid, token, doc);
+      diagLastHash = hash;
+      diagLastUploadAt = Date.now();
+      diagUploadStatus = `Diagnostics log uploaded to Firebase (${reason}, ${new Date().toLocaleTimeString()}).`;
+      logEvent('diagnostics-upload', null, `diagnostics log upload: yes (${reason}, ${doc.lines.length} lines)`);
+      pushState();
+      return true;
+    } catch {
+      // Offline / rules not pasted yet / quota: stay local, retry at the
+      // next trigger. Never popup, never block core.
+      diagUploadStatus = 'Diagnostics log is saved on this PC; Firebase upload will retry automatically.';
+      logEvent('diagnostics-upload', null, `diagnostics log upload: no (${reason})`);
+      pushState();
+      return false;
+    } finally {
+      diagUploadInFlight = null;
+    }
+  })();
+  diagUploadInFlight = run;
+  return run;
+}
+
+function startDiagnosticsTimer() {
+  if (diagHourlyTimer) return;
+  diagHourlyTimer = setInterval(() => { uploadDiagnosticsLog('hourly check'); }, DIAG_HOURLY_MS);
+  if (diagHourlyTimer.unref) diagHourlyTimer.unref();
 }
 
 // ------------------------------------------------- return to chat (v1.0.7)
@@ -2870,6 +3082,7 @@ function startCompanion() {
         if (value) {
           ACCOUNTS.forEach(a => alwaysAllow.add(a.id));
           ACCOUNTS.forEach(a => maybeStartPendingCountdown(a.id));
+    for (const k of Object.keys(tileScanLatest)) delete tileScanLatest[k].indicatorSig; // v1.0.16, as above
         }
         else alwaysAllow.clear();
         saveState(); layoutViews();
@@ -2910,6 +3123,19 @@ onApp('toggle-event-recording', (_e, value) => {
   logEvent('event-recording', null, `event recording ${eventStore.enabled ? 'on' : 'off'}`);
   pushState();
   if (eventStore.enabled) uploadEventSummaries('recording turned on');
+});
+// v1.0.16: Copy tile scan via the main-process clipboard — renderer
+// navigator.clipboard/execCommand need a focused document and can fail
+// silently; Electron's clipboard always works.
+onApp('copy-text', (_e, text) => {
+  try { clipboard.writeText(String(text || '').slice(0, 100000)); } catch {}
+});
+onApp('toggle-upload-diagnostics', (_e, value) => {
+  uploadDiagnostics = !!value;
+  saveState();
+  logEvent('diagnostics-upload-setting', null, `diagnostics log auto-upload ${uploadDiagnostics ? 'on' : 'off'}`);
+  pushState();
+  if (uploadDiagnostics) uploadDiagnosticsLog('turned on');
 });
 onApp('toggle-auto-install-updates', (_e, value) => {
   autoInstallUpdates = !!value;
@@ -2953,7 +3179,12 @@ onApp('toggle-auto-front', (_e, v) => { autoFront = v; saveState(); layoutViews(
 onApp('toggle-sound', (_e, v) => { soundOn = v; saveState(); layoutViews(); });
 onApp('toggle-sleep', (_e, v) => { sleepInactive = v; saveState(); syncTileLoading(); layoutViews(); });
 onApp('toggle-always-allow', (_e, { id, value }) => {
-  if (value) { alwaysAllow.add(id); maybeStartPendingCountdown(id); }
+  if (value) {
+    alwaysAllow.add(id); maybeStartPendingCountdown(id);
+    // v1.0.16: let the next tile-indicator report log even if the same
+    // indicator was seen while Always Allow was still OFF.
+    if (tileScanLatest[id]) delete tileScanLatest[id].indicatorSig;
+  }
   else { alwaysAllow.delete(id); cancelCountdown(id, true); }
   saveState(); layoutViews();
   if (win) win.webContents.send('always-allow-changed', { id, value });
@@ -3077,6 +3308,30 @@ onApp('allow-detected', (e, d) => {
 // set and no countdown is pending — otherwise this is just the approval
 // history of an old, already-handled request. Clearing also returns the
 // view to the chat (same goBack as the app-driven approve paths).
+// v1.0.16 tile-scan diagnostics: the preload reports labels that look
+// like a pending-approval indicator (review/approve/allow/pending/
+// activity) OUTSIDE the known approval card. Diagnostic only — nothing
+// is clicked. Logged once per distinct label set per account (5 min
+// dedupe) and only for Always-Allow-ON accounts, so a missed card can
+// be diagnosed from the log: was there an indicator, and what did it say?
+onApp('tile-indicator', (e, d) => {
+  for (const [id, view] of views) {
+    if (view.webContents === e.sender) {
+      if (!alwaysAllow.has(id)) break;
+      const labels = (d && Array.isArray(d.labels) ? d.labels : [])
+        .map(l => String(l).slice(0, 60)).filter(Boolean).slice(0, 10);
+      if (!labels.length) break;
+      const sig = labels.join('|');
+      const prev = tileScanLatest[id] || {};
+      if (prev.indicatorSig === sig && Date.now() - (prev.indicatorAtMs || 0) < 5 * 60 * 1000) break;
+      const line = `possible-indicator path=${String((d && d.path) || '').slice(0, 120)} labels=${JSON.stringify(labels)}`;
+      tileScanLatest[id] = { ...prev, indicator: line, indicatorSig: sig, indicatorAt: new Date().toISOString(), indicatorAtMs: Date.now() };
+      logEvent('tile-scan', id, line);
+      pushState();
+      break;
+    }
+  }
+});
 onApp('allow-resolved', (e) => {
   for (const [id, view] of views) {
     if (view.webContents === e.sender) {
@@ -3129,12 +3384,19 @@ app.on('before-quit', (event) => {
   try { companionServer && companionServer.close(); } catch {}
   // Best-effort final upload, capped so quitting (or an update restart)
   // is never held hostage by the network.
-  if (!quitUploadStarted && eventStore.enabled && firebaseConfig && firebaseSession
-      && eventCounts.pendingDays(eventStore, 1).length) {
+  const wantEventUpload = eventStore.enabled && firebaseConfig && firebaseSession
+    && eventCounts.pendingDays(eventStore, 1).length;
+  const wantDiagUpload = uploadDiagnostics && firebaseConfig && firebaseSession && loggedIn
+    && diagnosticsTailChanged();
+  if (!quitUploadStarted && (wantEventUpload || wantDiagUpload)) {
     quitUploadStarted = true;
     event.preventDefault();
     Promise.race([
-      uploadEventSummaries('on quit'),
+      Promise.all([
+        wantEventUpload ? uploadEventSummaries('on quit') : Promise.resolve(true),
+        // Quit bypasses the 5-minute rate cap (change-only still applies).
+        wantDiagUpload ? uploadDiagnosticsLog('on quit', { force: true }) : Promise.resolve(true),
+      ]),
       new Promise((resolve) => setTimeout(resolve, 2500)),
     ]).finally(() => app.quit());
   }

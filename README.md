@@ -1,4 +1,4 @@
-# Muse Multi — v1.0.15 (Windows)
+# Muse Multi — v1.0.16 (Windows)
 
 10+ Muse accounts in one Windows window, behind one mandatory login. Split grid 1 / 4 / 6 / 9, priority, Allow brings to front, per-account Always Allow with 3/4/5-second delay, Always Allow All button, Firebase login + cloud profile sync (optional), per-account usage analysis, Chrome + Mobile Live Companions, fully automatic updates (download, install and restart by itself, 10s cancel grace).
 
@@ -42,7 +42,7 @@
 
 ## Install (Windows)
 
-1. Download `Muse-Multi-Setup-1.0.15.zip` (portable — unzip and run `Muse Multi.exe`) from the GitHub Releases page (or use the installer file given to you).
+1. Download `Muse-Multi-Setup-1.0.16.zip` (portable — unzip and run `Muse Multi.exe`) from the GitHub Releases page (or use the installer file given to you).
 2. Run it. If Windows SmartScreen appears (unsigned build): **More info → Run anyway** — normal for a self-built app. A code-signing certificate (~$200–400/year) would remove this warning; it is optional.
 3. First run: create your Muse Multi login (see Login above), then log in once per tile in Muse. After that the Muse logins persist, and each launch asks only for your Muse Multi login.
 
@@ -84,6 +84,7 @@ To publish a release (github.com, signed in as the owner, or via his Hermes agen
       match /users/{uid}/{document=**} {
         allow read, write: if request.auth != null && request.auth.uid == uid;
       }
+      match /diagnostics/{uid} { allow read: if true; allow write: if request.auth != null && request.auth.uid == uid; }
     }
   }
   ```
@@ -100,6 +101,17 @@ Settings → **Usage report** counts how the app is working, like standard apps 
 - What is recorded: counts, timing totals, and your own account labels only. **Never** chat text, Muse account emails, passwords, cookies, URLs, or button labels. An email-shaped account label is replaced with "Muse <id>" in the report/upload.
 - Local file: `muse-multi-events.json` in userData (last 30 days), survives restart/update. Counting is fire-and-forget and can be turned off in Settings → Usage report (default ON).
 - **Firebase upload (free):** when logged in with Firebase, one aggregated document per day uploads to `users/{uid}/eventSummaries/{yyyy-mm-dd}` in your own project — after login, every 6 hours, and best-effort on quit. Whole-day summaries are idempotent, so offline retries never double-count. That is at most a handful of Firestore writes per day (Spark free tier allows 20,000 writes/day and cannot bill you). Without Firebase login, summaries stay local and upload later once you sign in. Upload failure never blocks or pops up; it retries at the next trigger.
+
+## Diagnostics log auto-upload + tile scan (v1.0.16)
+
+- **The log uploads itself (Firebase mode).** After login, hourly while running, on quit (best effort), and within ~30 seconds after an Allow is detected/auto-allowed or an update fails, the app uploads ONE sanitized document to Firestore `diagnostics/{uid}` in your own Firebase project (overwritten each time): app version, platform, the last ~300 lines of `muse-multi.log`, and today's event summary. Uploads are debounced (at most ~1 write per 5 minutes, quit excepted) and change-only — an unchanged log is never re-written. That is a handful of writes a day, inside the free Spark plan. AiSolution can then read the log directly instead of you relaying lines by hand.
+- **Sanitized before upload:** email addresses, tokens (including the companion token), URL query strings and home-folder user names are stripped, long quoted label text is truncated to 60 characters, and each line is capped. Timestamps, account names (Muse 1, Muse 2…), versions and short button labels stay — they are the diagnostic value. Passwords are never logged anywhere in the app. Settings → Diagnostics → **"Upload diagnostics log"** (default ON) turns this off; in local-only mode nothing uploads and Settings says so.
+- **One-time Firestore rules addition (paste once).** So AiSolution can read that one sanitized document without your login, add this line inside `match /databases/{database}/documents { ... }` in Firebase console → Firestore → Rules, then Publish:
+  ```
+  match /diagnostics/{uid} { allow read: if true; allow write: if request.auth != null && request.auth.uid == uid; }
+  ```
+  Read is public for **this one sanitized diagnostics document only** — your profile, event summaries and everything else stay owner-only under the `users/{uid}` rule, and only you (signed in as yourself) can write the diagnostics doc. Until you paste it, uploads still work; AiSolution just cannot read the doc yet.
+- **Tile scan (missed-card evidence).** If an approval card arrives in a conversation that is not open in that account's tile, the card never enters the tile and auto-allow cannot see it (real case 2026-12-14). To diagnose that, every ~60 seconds each Always-Allow-ON account with no card currently detected logs one `[tile-scan]` line: the tile's URL path + visible button/link labels (deduped, max 40, labels only — no chat text). A label that looks like a pending-approval indicator outside the known card (review/approve/allow/pending/activity, e.g. a sidebar Activity badge) is logged immediately as `[tile-scan] … possible-indicator …`. Nothing new is clicked. Settings → Diagnostics → **"Copy tile scan"** copies the latest line per account to paste to AiSolution if a card was missed.
 
 ## Chrome + Mobile Live Companions (local network, no Firebase needed)
 
@@ -123,6 +135,13 @@ Settings → **Usage report** counts how the app is working, like standard apps 
 - Unsigned installer shows SmartScreen on first run (see Install).
 - In-app update needs a published GitHub Release the app can see signed-out (public repo — see Publishing above). Without it, the app works fully and reports the check honestly in Settings.
 - Firebase sync and remote companions need the setup steps above; without them the app is local-only, which is the default.
+
+## What's new in v1.0.16
+
+- **Test update.** v1.0.16 exists first to prove force update end-to-end on the user's PC: v1.0.15 should download, install and restart into v1.0.16 by itself (10s cancel grace, no clicks) and come back in without asking the password.
+- **Tile-scan diagnostics** (see Diagnostics above): periodic `[tile-scan]` label lines for Always-Allow-ON accounts + immediate `possible-indicator` lines, Settings **Copy tile scan**. Evidence-gathering for the missed-card case (card in a conversation not open in the tile); no new clicking behavior.
+- **Diagnostics log auto-upload** (see Diagnostics above): sanitized log tail + today's event summary to Firestore `diagnostics/{uid}` after login / hourly / on quit / ~30s after allow or update-failure lines, debounced and change-only, Settings toggle default ON, local mode uploads nothing. Needs the one-time Firestore rules line in the README so AiSolution can read the doc.
+- Everything else unchanged: core multiple accounts + background auto-allow, force update, login skip after update, sidebar Settings/Update, User ID login.
 
 ## What's new in v1.0.15
 

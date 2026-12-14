@@ -1,6 +1,6 @@
-# Muse Multi — Handover for any Muse agent (v1.0.15, Windows)
+# Muse Multi — Handover for any Muse agent (v1.0.16, Windows)
 
-Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.15. 10+ Muse accounts in one window behind one mandatory login, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
+Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.16. 10+ Muse accounts in one window behind one mandatory login, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
 
 ## Single source of truth
 - GitHub private repo (user chose GitHub, 2026-12-09). Proposed name: **`muse-multi-account`**. Repo does NOT exist yet — see README "GitHub setup" for the exact steps. This folder is the repo root.
@@ -416,3 +416,27 @@ User evidence: full-screen screenshot, ⚙ + update control pushed off the right
 - pwsh syntax + 3 run cases above.
 - Electron Xvfb+CDP 42/42 (mock Firebase/Firestore + fake-Muse): create label Email, login label Email or User ID + new-PC hint, email login, sidebar controls present/not in topbar/labelled, visible + no top-bar clipping at 1600/900/700 (CDP device metrics), Account email shown, invalid username rejected, username saved + alias file + profile upload carries username, email change wrong-password/EMAIL_EXISTS/success + UI+alias follow, Review->Approve auto-clicked x4 tiles, long Bangla approve label never clicked, normal launch asks login, login by User ID resolves to new email, valid resume token enters without password + consumed + logged, expired token -> login + deleted, staged v1.0.16 force countdown on sidebar control -> zero-click apply, result ok, install replaced, resume token written with target+loginId, relaunch on old version -> login asked + token deleted + install-failed retry control honest.
 - node --check all JS. Parent publishes release v1.0.15 (do not publish from build agent); installer EXE via GitHub Actions after push.
+
+## Version 1.0.16 (2026-12-14) — TEST UPDATE: tile-scan diagnostics + diagnostics log auto-upload
+
+Purpose: prove force update end-to-end on the user's PC (1.0.15 installed via EXE over 1.0.14; user approved a test update 16:42). Parent publishes release v1.0.16 (zip + Actions EXE); the app must download/install/restart by itself and skip login. Small, safe, diagnostic only — no new clicking behavior; force update, login skip, sidebar, username, background allow untouched.
+
+Context: 2026-12-14 16:26 approval card in a side chat NOT auto-allowed on 1.0.14 because Muse 1 tile had a different conversation open (Hermes log: zero allow lines in the 1.0.14 session). Permanent fix (find pending approval account-wide, go approve, return) needs real Muse sidebar DOM evidence — pending user screenshot. v1.0.16 gathers that evidence from the log itself.
+
+### Tile scan
+- Main `runTileScan()` every ~60s (env MUSE_MULTI_TILE_SCAN_MS; first at min(15s, interval)): for each Always-Allow-ON account with a view and NO card currently detected (needsAllow/countdown/click in progress skips), log `[tile-scan] Muse N: path=<pathname> labels=[...]` — visible button/link labels via executeJavaScript (shadow DOM + same-origin iframes), deduped, max 40, each ≤60 chars, labels only. OFF accounts never scanned.
+- Preload `maybeReportIndicators()`: when no approval hit, ≤1 check/3s, labels matching /review|approve|allow|pending|activity/i excluding exact Review, short approval labels and Always-allow toggles (known card), max 10, sent via `tile-indicator` IPC on set change or 30s resend (so turning Always Allow ON after the indicator appeared still reports; toggle-ON also clears main dedupe sig). Main logs `[tile-scan] Muse N: possible-indicator path=... labels=[...]` only for ON accounts, deduped 5 min per label set.
+- Latest periodic + indicator line per account in statePayload diagnostics.tileScan; Settings → Diagnostics "Copy tile scan" (main-process clipboard IPC `copy-text` — renderer clipboard needs focused document and failed in VM; copied-feedback guarded against i18n re-render on state pushes).
+
+### Diagnostics log auto-upload (user request 16:43)
+- New `diagnostics.js` (pure, unit-tested): sanitizeLogLine(s) strips emails, URL query/fragment, Bearer/token=/api-key values, long hex/base64 blobs, exact known secrets (companion + session tokens), home-path user names; quoted labels truncated >60; line cap 500; tail cap 300. buildDiagnosticsDoc {version, updatedAt, platform, lines, eventSummaryToday}; tailHash change-only; isImportantLogLine (allow-detected/auto-allowed/install-failed/update fail-error; never diagnostics-upload's own lines).
+- `firebase.uploadDiagnosticsDoc` PATCH `diagnostics/{uid}` (single doc overwrite). Triggers: after login + after update-resume, hourly (MUSE_MULTI_DIAG_HOURLY_MS), on quit best-effort (2.5s cap shared with event upload; quit bypasses rate cap, change-only still applies), ~30s after important line (writeLogLine hook; MUSE_MULTI_DIAG_DEBOUNCE_MS). Max ~1 write/5 min (MUSE_MULTI_DIAG_MIN_INTERVAL_MS) except quit. Guards: loggedIn + firebaseConfig + firebaseSession + toggle. Failure silent + status in Settings, retry next trigger.
+- Settings toggle "Upload diagnostics log" default ON (state uploadDiagnostics persisted; EN/বাংলা/Mixed label+hint); OFF stops uploads; local-only mode: toggle disabled + plain note, nothing uploads.
+- README carries the exact one-time Firestore rules line the user must paste so the assistant can read diagnostics only:
+  `match /diagnostics/{uid} { allow read: if true; allow write: if request.auth != null && request.auth.uid == uid; }`
+  Read public for that one sanitized doc only; everything else owner-only. Assistant then reads via Firestore REST with the web config.
+
+### Testing (VM; real muse.ai/Windows apply/Firestore rules unproven — user PC + rules paste are the proof)
+- Unit 21/21: sanitize email/query/bearer/secret/home-path/long-label/line+tail caps, doc shape, hash change-only, important-line + no self-trigger, uploadDiagnosticsDoc PATCH diagnostics/{uid} mock.
+- Electron Xvfb+CDP 28/28 (mock Firebase/Firestore + fake Muse with Activity/Pending-approvals labels): title 1.0.16, Firebase login, diagnostics upload after login (sanitized, no email, eventSummaryToday), periodic tile-scan ON account with sidebar labels, possible-indicator logged, no scan for OFF account, Review->Approve auto-clicked, long Bangla label never clicked, allow lines trigger debounced diagnostics upload containing [auto-allowed], toggle ON/enabled, Copy tile scan, toggle OFF blocks + ON resumes, resume token enters without password, staged v1.0.17 force countdown -> zero-click apply + resume token written, local-only login + toggle disabled + note + zero uploads.
+- node --check all JS. Parent publishes release v1.0.16 (do not publish from build agent); installer EXE via GitHub Actions after push.

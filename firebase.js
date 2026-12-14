@@ -235,6 +235,31 @@ async function uploadEventSummaryDoc(cfg, uid, idToken, summary) {
   return true;
 }
 
+// v1.0.16 diagnostics log auto-upload: ONE document at
+// diagnostics/{uid}, overwritten on every upload (sanitized log tail +
+// today's event summary — see diagnostics.js for what is stripped).
+// The Firestore rule the user pastes makes ONLY this doc readable
+// without login, so the assistant can fetch it; write stays owner-only.
+function diagnosticsDocUrl(cfg, uid) {
+  const base = cfg.firestoreBaseUrl || FIRESTORE_BASE;
+  return `${base}/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/(default)/documents/diagnostics/${encodeURIComponent(uid)}`;
+}
+
+async function uploadDiagnosticsDoc(cfg, uid, idToken, doc) {
+  const fields = {};
+  for (const [k, val] of Object.entries(doc || {})) fields[k] = toFirestoreValue(val);
+  const { status, body } = await fetchJson(diagnosticsDocUrl(cfg, uid), {
+    method: 'PATCH',
+    headers: { Authorization: `Bearer ${idToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fields }),
+  });
+  if (status !== 200) {
+    const msg = (body && body.error && body.error.message) || `Firestore diagnostics upload failed (HTTP ${status}).`;
+    throw new FirebaseError(msg, (body && body.error && body.error.status) || `HTTP_${status}`);
+  }
+  return true;
+}
+
 module.exports = {
   FirebaseError,
   isValidConfig,
@@ -246,6 +271,7 @@ module.exports = {
   downloadProfileDoc,
   uploadProfileDoc,
   uploadEventSummaryDoc,
+  uploadDiagnosticsDoc,
   toFirestoreValue,
   fromFirestoreValue,
 };

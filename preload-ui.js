@@ -13,6 +13,8 @@ contextBridge.exposeInMainWorld('museMulti', {
   toggleEventRecording: (v) => ipcRenderer.send('toggle-event-recording', v),
   toggleAutoDownloadUpdates: (v) => ipcRenderer.send('toggle-auto-download-updates', v),
   toggleAutoInstallUpdates: (v) => ipcRenderer.send('toggle-auto-install-updates', v),
+  toggleUploadDiagnostics: (v) => ipcRenderer.send('toggle-upload-diagnostics', v),
+  copyText: (t) => ipcRenderer.send('copy-text', t),
   setUsername: (d) => ipcRenderer.send('set-username', d),
   changeEmail: (d) => ipcRenderer.send('change-email', d),
   cancelAutoInstall: () => ipcRenderer.send('cancel-auto-install'),

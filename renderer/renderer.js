@@ -1,4 +1,4 @@
-// Muse Multi v1.0.15 renderer — login gate, simple main screen, Settings panel.
+// Muse Multi v1.0.16 renderer — login gate, simple main screen, Settings panel.
 // English-first, EN / বাংলা / Mixed switcher. All state comes from
 // main.js via the 'state' event; this file only renders.
 'use strict';
@@ -20,6 +20,10 @@ const I18N = {
     settings: 'Settings', account: 'Account', currentEmail: 'Email', userId: 'User ID',
     saveUserId: 'Save User ID', newEmail: 'New email', currentPassword: 'Current password', changeEmail: 'Change email',
     userIdHint: '3-30 characters: letters, numbers, dot, underscore or hyphen. After saving, you can log in with your email or this User ID. On a brand-new PC, log in with email once first — then the User ID works there too.',
+    copyTileScan: 'Copy tile scan', tileScanHint: 'Latest tile-scan line per account — paste it to AiSolution if an Allow card was missed.',
+    uploadDiagnostics: 'Upload diagnostics log',
+    uploadDiagHint: 'The sanitized app log (last 300 lines, emails/tokens removed) uploads to your own Firebase so AiSolution can read it without you relaying lines. A handful of writes a day, free Spark plan.',
+    uploadDiagLocal: 'Local login mode: diagnostics log upload needs Firebase login — the log stays on this PC.',
   },
   bn: {
     accounts: 'অ্যাকাউন্ট', priorityMode: 'Priority মোড', sets: 'সেট', autoFront: 'Allow এলে অটো সামনে আনবে',
@@ -38,6 +42,10 @@ const I18N = {
     settings: 'Settings', account: 'অ্যাকাউন্ট', currentEmail: 'Email', userId: 'User ID',
     saveUserId: 'User ID save করুন', newEmail: 'নতুন email', currentPassword: 'বর্তমান password', changeEmail: 'Email বদলান',
     userIdHint: '৩-৩০ অক্ষর: letter, number, dot, underscore বা hyphen। Save করার পর email দিয়েও login হবে, এই User ID দিয়েও হবে। একদম নতুন PC-তে প্রথমবার email দিয়ে login করুন — তারপর User ID-ও চলবে।',
+    copyTileScan: 'Tile scan copy করুন', tileScanHint: 'প্রতিটা account-এর সর্বশেষ tile-scan লাইন — Allow card miss হলে AiSolution-কে paste করে পাঠান।',
+    uploadDiagnostics: 'Diagnostics log upload করুন',
+    uploadDiagHint: 'পরিষ্কার করা app log (শেষ ৩০০ লাইন, email/token বাদ) আপনার নিজের Firebase-এ upload হবে, যাতে আপনাকে লাইন পাঠাতে না হয় — AiSolution নিজে পড়তে পারবে। দিনে মাত্র কয়েকটা write, free Spark plan।',
+    uploadDiagLocal: 'Local login mode: diagnostics log upload-এর জন্য Firebase login লাগবে — log এই PC-তেই থাকবে।',
   },
   mixed: {
     accounts: 'Accounts', priorityMode: 'Priority মোড', sets: 'Sets', autoFront: 'Allow এলে auto সামনে আনবে',
@@ -56,6 +64,10 @@ const I18N = {
     settings: 'Settings', account: 'Account', currentEmail: 'Email', userId: 'User ID',
     saveUserId: 'User ID save করুন', newEmail: 'New email', currentPassword: 'Current password', changeEmail: 'Email change করুন',
     userIdHint: '3-30 characters: letters, numbers, dot, underscore বা hyphen। Save করার পর email দিয়েও login হবে, User ID দিয়েও হবে। Brand-new PC-তে প্রথমবার email দিয়ে login করুন — তারপর User ID চলবে।',
+    copyTileScan: 'Copy tile scan', tileScanHint: 'প্রতিটা account-এর latest tile-scan লাইন — Allow card miss হলে AiSolution-কে paste করুন।',
+    uploadDiagnostics: 'Diagnostics log upload করুন',
+    uploadDiagHint: 'Sanitized app log (শেষ 300 লাইন, email/token বাদ) আপনার নিজের Firebase-এ upload হবে, যাতে AiSolution নিজে পড়তে পারে — আপনাকে লাইন relay করতে হবে না। দিনে কয়েকটা write, free Spark plan।',
+    uploadDiagLocal: 'Local login mode: diagnostics log upload-এর জন্য Firebase login লাগবে — log এই PC-তেই থাকবে।',
   },
 };
 const t = (key) => (I18N[state.language] || I18N.en)[key] || I18N.en[key] || key;
@@ -70,7 +82,7 @@ let state = {
   focusedId: 1, history: [], language: 'en', layout: 4, needsAllow: [],
   pinnedSets: { A: null, B: null, C: null }, priorityMode: 'hybrid', priorityOrder: [],
   queue: [], scheduled: [], sleepInactive: false, soundOn: true, starred: [], templates: [], theme: 'dark',
-  viewLoad: {}, autoDownloadUpdates: true, autoInstallUpdates: true, usageReport: null, update: { status: 'idle', version: null, progress: null, message: '', lastCheckedAt: null },
+  viewLoad: {}, autoDownloadUpdates: true, autoInstallUpdates: true, uploadDiagnostics: true, usageReport: null, update: { status: 'idle', version: null, progress: null, message: '', lastCheckedAt: null },
   diagnostics: { logPath: '', recentLog: [] },
 };
 // Login gate UI state: 'create' (first run) or 'login'. Null = follow the
@@ -102,7 +114,12 @@ function aaState() { return aaCount() === 0 ? 'off' : aaCount() === state.accoun
 function loadStateFor(id) { return (state.viewLoad && state.viewLoad[id]) || { error: null, status: 'loading' }; }
 
 function applyI18n() {
-  document.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = t(el.dataset.i18n); });
+  document.querySelectorAll('[data-i18n]').forEach(el => {
+    // v1.0.16: don't wipe the Copy tile scan "Copied ✓" feedback on the
+    // next state push (tile scans push state every minute).
+    if (el.id === 'copyTileScanBtn' && Number(el.dataset.copiedUntil || 0) > Date.now()) return;
+    el.textContent = t(el.dataset.i18n);
+  });
   $('searchBox').placeholder = t('search');
   // The main process owns the sync wording (configured / synced / offline /
   // failed); fall back to the static note before the first state push.
@@ -287,6 +304,10 @@ function renderTop() {
   $('sleepOn').checked = state.sleepInactive;
   $('autoDownloadUpdatesOn').checked = state.autoDownloadUpdates !== false;
   $('autoInstallUpdatesOn').checked = state.autoInstallUpdates !== false;
+  $('uploadDiagnosticsOn').checked = state.uploadDiagnostics !== false;
+  $('uploadDiagnosticsOn').disabled = !(state.auth && state.auth.firebase);
+  $('uploadDiagHint').textContent = (state.auth && state.auth.firebase) ? t('uploadDiagHint') : t('uploadDiagLocal');
+  $('diagUploadStatus').textContent = (state.diagnostics && state.diagnostics.uploadStatus) || '';
   renderUpdate();
   // v1.0.15 Account section (Settings). Inputs are not clobbered while
   // typing; email change needs Firebase, local mode explains itself.
@@ -594,6 +615,26 @@ $('sleepOn').onchange = (e) => window.museMulti.toggleSleep(e.target.checked);
 $('eventRecordingOn').onchange = (e) => window.museMulti.toggleEventRecording(e.target.checked);
 $('autoDownloadUpdatesOn').onchange = (e) => window.museMulti.toggleAutoDownloadUpdates(e.target.checked);
 $('autoInstallUpdatesOn').onchange = (e) => window.museMulti.toggleAutoInstallUpdates(e.target.checked);
+$('uploadDiagnosticsOn').onchange = (e) => window.museMulti.toggleUploadDiagnostics(e.target.checked);
+$('copyTileScanBtn').onclick = async () => {
+  const scan = (state.diagnostics && state.diagnostics.tileScan) || {};
+  const lines = state.accounts.map(a => {
+    const e = scan[a.id] || scan[String(a.id)];
+    if (!e) return `${a.name}: no tile scan yet`;
+    let out = `${a.name} [${e.at || ''}] ${e.line || 'no periodic scan yet'}`;
+    if (e.indicator) out += `\n${a.name} [${e.indicatorAt || ''}] ${e.indicator}`;
+    return out;
+  });
+  const text = `Muse Multi v${state.version || ''} tile scan — ${new Date().toISOString()}\n` + lines.join('\n');
+  let done = false;
+  try { window.museMulti.copyText(text); done = true; } catch {}
+  if (!done) {
+    try { await navigator.clipboard.writeText(text); done = true; } catch {}
+  }
+  $('copyTileScanBtn').dataset.copiedUntil = String(Date.now() + 2000);
+  $('copyTileScanBtn').textContent = done ? 'Copied ✓' : 'Copy failed';
+  setTimeout(() => { $('copyTileScanBtn').textContent = t('copyTileScan'); }, 2000);
+};
 $('updateBannerCancel').onclick = () => window.museMulti.cancelAutoInstall();
 $('copyReportBtn').onclick = async () => {
   const text = (state.usageReport && state.usageReport.reportText) || 'No usage recorded yet.';

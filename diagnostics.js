@@ -1,0 +1,110 @@
+// Muse Multi v1.0.16 — diagnostics log sanitizing for auto-upload.
+//
+// The user asked (2026-12-14) for the app log to upload itself to his
+// Firebase so the assistant can read it without him relaying lines by
+// hand. The uploaded document is ONE sanitized doc (diagnostics/{uid},
+// overwritten each time): version, platform, the last ~300 log lines and
+// today's event summary. Because the Firestore rule he pastes makes that
+// single doc readable without login (so the assistant can fetch it),
+// every line is sanitized HERE first:
+//   - email addresses -> [email]
+//   - URL query strings / fragments stripped (paths kept)
+//   - tokens (Bearer ..., token=..., long hex/base64 blobs, and exact
+//     known secrets like the companion token) -> [redacted]
+//   - Windows/macOS/Linux home paths lose the user name
+//   - quoted label text longer than 60 chars is truncated
+//   - each line capped at 500 chars
+// Timestamps, account names (Muse N), versions and short button labels
+// are kept — they are the diagnostic value. Passwords are never logged
+// anywhere in the app, so there is nothing of that kind to strip.
+'use strict';
+const crypto = require('crypto');
+
+const MAX_LINES = 300;
+const MAX_LINE_CHARS = 500;
+const MAX_LABEL_CHARS = 60;
+
+function truncateLabel(s) {
+  const t = String(s || '');
+  return t.length > MAX_LABEL_CHARS ? t.slice(0, MAX_LABEL_CHARS) + '…' : t;
+}
+
+function sanitizeLogLine(line, secrets) {
+  let s = String(line == null ? '' : line);
+  // Exact known secrets first (companion token, session tokens if known).
+  for (const secret of secrets || []) {
+    if (secret && String(secret).length >= 8) {
+      s = s.split(String(secret)).join('[redacted]');
+    }
+  }
+  // Email addresses (login lines carry the login email).
+  s = s.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[email]');
+  // URL query strings and fragments (paths are kept: /chat/... is fine,
+  // ?token=... is not).
+  s = s.replace(/(https?:\/\/[^\s"')\]]+?)[?#][^\s"')\]]*/g, '$1');
+  // Bearer tokens and token= / token: values.
+  s = s.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]');
+  s = s.replace(/\b(token|api[_-]?key|secret|password|passwd|authorization)\b(\s*[:=]\s*|\s+)[^\s"',\]]+/gi, '$1$2[redacted]');
+  // Long hex / base64-looking blobs (session ids, hashes, tokens).
+  // Timestamps, versions and short fingerprints do not match.
+  s = s.replace(/\b[0-9a-fA-F]{32,}\b/g, '[redacted]');
+  s = s.replace(/\b[A-Za-z0-9+/=_-]{40,}\b/g, (m) => (/[0-9]/.test(m) && /[A-Za-z]/.test(m) ? '[redacted]' : m));
+  // Home-directory user names in paths.
+  s = s.replace(/([A-Za-z]:\\Users\\)[^\\]+/g, '$1[user]');
+  s = s.replace(/(\/home\/)[^/\s]+/g, '$1[user]');
+  s = s.replace(/(\/Users\/)[^/\s]+/g, '$1[user]');
+  // Quoted label text: keep short button labels, truncate long ones
+  // (a long quoted string could be chat text, not a button).
+  s = s.replace(/"([^"]*)"/g, (_m, inner) => `"${truncateLabel(inner)}"`);
+  if (s.length > MAX_LINE_CHARS) s = s.slice(0, MAX_LINE_CHARS) + '…';
+  return s;
+}
+
+function sanitizeLogLines(lines, secrets) {
+  return (Array.isArray(lines) ? lines : [])
+    .slice(-MAX_LINES)
+    .map((l) => sanitizeLogLine(l, secrets))
+    .filter((l) => l.trim().length > 0);
+}
+
+// Change-only uploads: hash of exactly what would be sent (lines +
+// version), so an unchanged tail is never re-written.
+function tailHash(version, lines) {
+  return crypto.createHash('sha256')
+    .update(String(version || '') + '\n' + (lines || []).join('\n'))
+    .digest('hex');
+}
+
+function buildDiagnosticsDoc({ version, platform, lines, eventSummaryToday, secrets, now }) {
+  const cleanLines = sanitizeLogLines(lines, secrets);
+  return {
+    version: String(version || ''),
+    updatedAt: (now instanceof Date ? now : new Date()).toISOString(),
+    platform: String(platform || ''),
+    lines: cleanLines,
+    eventSummaryToday: eventSummaryToday || null,
+  };
+}
+
+// Lines worth uploading promptly (within ~30s, debounced): an approval
+// was detected/auto-allowed, or an update failed. The diagnostics
+// upload's own log lines must never match (no self-trigger loop).
+function isImportantLogLine(line) {
+  const s = String(line || '');
+  if (/\[diagnostics-upload\]/.test(s)) return false;
+  return /\[(allow-detected|auto-allowed)\]/.test(s)
+    || /install-failed|failed to install/i.test(s)
+    || /\[update[^\]]*\][^\n]*(fail|error)/i.test(s);
+}
+
+module.exports = {
+  MAX_LINES,
+  MAX_LINE_CHARS,
+  MAX_LABEL_CHARS,
+  truncateLabel,
+  sanitizeLogLine,
+  sanitizeLogLines,
+  tailHash,
+  buildDiagnosticsDoc,
+  isImportantLogLine,
+};
