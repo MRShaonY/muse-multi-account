@@ -1,6 +1,6 @@
-# Muse Multi — Handover for any Muse agent (v1.0.11, Windows)
+# Muse Multi — Handover for any Muse agent (v1.0.12, Windows)
 
-Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.11. 10+ Muse accounts in one window behind one mandatory login, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
+Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.12. 10+ Muse accounts in one window behind one mandatory login, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
 
 ## Single source of truth
 - GitHub private repo (user chose GitHub, 2026-12-09). Proposed name: **`muse-multi-account`**. Repo does NOT exist yet — see README "GitHub setup" for the exact steps. This folder is the repo root.
@@ -332,3 +332,19 @@ User screenshot (2026-12-14 14:12, v1.0.9 on his laptop): Settings showed "Updat
 - Electron 15/15: mock redirect + API 403 → auth screen "Update ready: v9.9.9 — Restart to update" pre-login (auto-downloaded, API call count 0), login created + entered, top-right Ready button inside, tiles rendered, auto-allow clicked fake Allow (allow-path logged, redirect route logged), click Restart applied staged v9.9.9 + relaunched (mock), firebase-config.json + accounts.json beside exe preserved. Both routes failing (500 + 403) → plain retry status, no raw HTTP codes in UI, no Update button, login + app fully usable, log carries route + codes.
 - node --check all JS; fresh asar verified (1.0.11, placeholder config). Sign step fails on VM after pack as before; portable zip is the deliverable.
 - Deliverables: Muse-Multi-Setup-1.0.11-firebase.zip (real config beside exe, verified inside, never in GitHub — user extracts this over his 1.0.9-firebase folder once), Muse-Multi-Setup-1.0.11.zip (PLAIN release asset, placeholder config — parent publishes release v1.0.11 via custom.github-releases), source zip.
+
+## Version 1.0.12 (2026-12-14) — update control always visible on the main screen (one improvement)
+
+User requirement (2026-12-14 14:24): "check for update / update available — this should be on the first screen, on the main screen, somewhere." His standing rule: update option everywhere, first screen and inside. Before this, the main screen showed an Update button ONLY when an update was found; otherwise nothing, so the option looked missing.
+
+### Change (renderer only; core unchanged)
+- Main-screen top bar: one always-visible update control left of the ⚙ Settings button (`#updateBtn`, no longer hidden). Label by state (EN/বাংলা/Mixed i18n): checking "Checking for updates…" (disabled), up-to-date "✓ Up to date" (click = check again), downloading "⬆ Downloading update… N%" (disabled), ready "⬆ Update ready — Restart to update (vX.Y.Z)" (click = apply + relaunch), available "⬆ Update available — click to update (vX.Y.Z)" (click = download+install), error "Update check failed — retry" (click = check again), idle/no-release "Check for updates". Colour: neutral / green (ready+available) / amber (error), both themes. Tooltip carries the plain status message + last-checked time.
+- Auth screen: existing Check for updates link + state button kept; status line now also shows the idle state. Settings Check for updates unchanged. Auto-download + restart-only-on-click, redirect-route check, event counting unchanged.
+
+### Testing (VM Xvfb + CDP, mock redirect/API-403/fake-Muse; real muse.ai/Windows apply unproven — user confirms on PC)
+- 23/23 assertions PASS. Up-to-date: auth status + Check link visible pre-login; main control visible left of gear, "✓ Up to date", click rechecks (checking label + disabled observed with slowed mock, redirect route hit), returns up-to-date. Core regression in same run: 4 tiles loaded together, auto-allow + return-to-chat counts, per-account usage report renders, Settings check present.
+- Downloading→ready: slow mock asset → main control "⬆ Downloading update… 0%" visible+disabled, then green "⬆ Update ready — Restart to update (v9.9.9)"; auto-downloaded once with no click; click applied (mock) + relaunched, firebase-config.json + accounts.json preserved.
+- Check failed (redirect 500 + API 403): auth plain failure status (no HTTP codes), main control amber "Update check failed — retry"; click retries and honestly stays failed; mock recovers → click shows "✓ Up to date".
+- Available with auto-download OFF (seeded state): auth + main "⬆ Update available — click to update (v9.9.9)", nothing downloaded; click downloads once + applies + relaunches (mock).
+- node --check all JS; fresh asar verified (1.0.12, placeholder config). Sign step fails on VM after pack as before; portable zip is the deliverable.
+- Deliverables: Muse-Multi-Setup-1.0.12-firebase.zip (real config beside exe, verified inside, never in GitHub), Muse-Multi-Setup-1.0.12.zip (PLAIN release asset, placeholder config — parent publishes release v1.0.12 so his 1.0.11 auto-downloads it), source zip.

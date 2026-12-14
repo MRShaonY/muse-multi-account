@@ -1,4 +1,4 @@
-// Muse Multi v1.0.11 renderer — login gate, simple main screen, Settings panel.
+// Muse Multi v1.0.12 renderer — login gate, simple main screen, Settings panel.
 // English-first, EN / বাংলা / Mixed switcher. All state comes from
 // main.js via the 'state' event; this file only renders.
 'use strict';
@@ -11,6 +11,10 @@ const I18N = {
     usageReport: 'Usage report', recordEvents: 'Record usage events (counts + account labels only)',
     usageHint: 'Counts only — no chat text, Muse account emails, passwords, cookies, or URLs. When you are logged in with Firebase, one small daily summary uploads to your own Firebase (free Spark plan: a handful of writes a day).',
     copyReport: 'Copy report', autoDownloadUpdates: 'Download updates automatically (restart only when I click)',
+    updCheck: 'Check for updates', updChecking: 'Checking for updates…', updUpToDate: '✓ Up to date',
+    updDownloading: '⬆ Downloading update…', updReady: '⬆ Update ready — Restart to update',
+    updAvailable: '⬆ Update available — click to update', updFailed: 'Update check failed — retry',
+    updApplying: 'Installing update — app will reopen…',
   },
   bn: {
     accounts: 'অ্যাকাউন্ট', priorityMode: 'Priority মোড', sets: 'সেট', autoFront: 'Allow এলে অটো সামনে আনবে',
@@ -20,6 +24,10 @@ const I18N = {
     usageReport: 'ব্যবহারের রিপোর্ট', recordEvents: 'ব্যবহারের event গুনুন (শুধু সংখ্যা + account label)',
     usageHint: 'শুধু সংখ্যা — chat-এর লেখা, Muse account-এর email, password, cookie বা URL নয়। Firebase দিয়ে login থাকলে প্রতিদিন একটা ছোট summary আপনার নিজের Firebase-এ যাবে (free Spark plan: দিনে মাত্র কয়েকটা write)।',
     copyReport: 'রিপোর্ট copy করুন', autoDownloadUpdates: 'Update নিজে নিজে download হোক (restart শুধু আমার click-এ)',
+    updCheck: 'Update check করুন', updChecking: 'Update check হচ্ছে…', updUpToDate: '✓ Up to date',
+    updDownloading: '⬆ Update download হচ্ছে…', updReady: '⬆ Update ready — Restart করে update করুন',
+    updAvailable: '⬆ Update আছে — click করে update করুন', updFailed: 'Update check fail — আবার চেষ্টা করুন',
+    updApplying: 'Update বসছে — অ্যাপ আবার খুলবে…',
   },
   mixed: {
     accounts: 'Accounts', priorityMode: 'Priority মোড', sets: 'Sets', autoFront: 'Allow এলে auto সামনে আনবে',
@@ -29,6 +37,10 @@ const I18N = {
     usageReport: 'Usage report', recordEvents: 'Usage event গুনুন (শুধু counts + account label)',
     usageHint: 'শুধু counts — chat text, Muse account email, password, cookie বা URL নয়। Firebase login থাকলে প্রতিদিন একটা ছোট summary আপনার নিজের Firebase-এ যাবে (free Spark plan: দিনে মাত্র কয়েকটা write)।',
     copyReport: 'Copy report', autoDownloadUpdates: 'Update automatic download হোক (restart শুধু আমার click-এ)',
+    updCheck: 'Update check করুন', updChecking: 'Update check হচ্ছে…', updUpToDate: '✓ Up to date',
+    updDownloading: '⬆ Update download হচ্ছে…', updReady: '⬆ Update ready — Restart করে update করুন',
+    updAvailable: '⬆ Update available — click করে update করুন', updFailed: 'Update check failed — retry করুন',
+    updApplying: 'Update install হচ্ছে — অ্যাপ আবার খুলবে…',
   },
 };
 const t = (key) => (I18N[state.language] || I18N.en)[key] || I18N.en[key] || key;
@@ -196,24 +208,37 @@ function renderGrid() {
   });
 }
 
-// Top-right Update button (v1.0.6): appears only when an update exists
-// (or is downloading/installing). One click updates inside the app —
-// no manual zip download. Settings shows the honest check result.
+// Update control (v1.0.12): ALWAYS visible in the main-screen top bar,
+// left of the Settings gear — the user asked for the update option on
+// the first screen AND the main screen, somewhere he can always see it.
+// Before this it appeared only when an update existed, so it looked
+// missing. The label shows the state; the click does the right thing:
+// ready/available installs, up-to-date/failed checks again.
+function updateLabel(u) {
+  switch (u.status) {
+    case 'checking': return t('updChecking');
+    case 'up-to-date': return t('updUpToDate');
+    case 'downloading': return `${t('updDownloading')}${u.progress != null ? ' ' + u.progress + '%' : ''}`;
+    case 'ready': return `${t('updReady')}${u.version ? ' (v' + u.version + ')' : ''}`;
+    case 'available': return `${t('updAvailable')}${u.version ? ' (v' + u.version + ')' : ''}`;
+    case 'applying': return t('updApplying');
+    case 'error': return t('updFailed');
+    default: return t('updCheck'); // idle / no-release: click checks again
+  }
+}
 function renderUpdate() {
   const u = state.update || {};
   const btn = $('updateBtn');
-  const show = ['available', 'downloading', 'ready', 'applying'].includes(u.status);
-  btn.classList.toggle('hidden', !show);
-  btn.disabled = u.status === 'downloading' || u.status === 'applying';
-  if (u.status === 'ready') btn.textContent = `⬆ Update ready: v${u.version} — Restart to update`;
-  else if (u.status === 'available') btn.textContent = `⬆ Update available — v${u.version} · Click to update`;
-  else if (u.status === 'downloading') btn.textContent = `Downloading update… ${u.progress ?? 0}%`;
-  else if (u.status === 'applying') btn.textContent = 'Installing update — app will reopen…';
+  btn.classList.remove('hidden');
+  btn.className = u.status === 'ready' ? 'upd-ready'
+    : u.status === 'available' ? 'upd-available'
+    : u.status === 'error' ? 'upd-error' : '';
+  btn.disabled = ['checking', 'downloading', 'applying'].includes(u.status);
+  btn.textContent = updateLabel(u);
+  const checked = u.lastCheckedAt ? ` (checked ${new Date(u.lastCheckedAt).toLocaleTimeString()})` : '';
+  btn.title = `${u.message || t('updCheck')}${checked}`;
   const st = $('updateStatus');
-  if (st) {
-    const checked = u.lastCheckedAt ? ` (checked ${new Date(u.lastCheckedAt).toLocaleTimeString()})` : '';
-    st.textContent = u.status === 'checking' ? 'Checking…' : `${u.message || ''}${checked}`;
-  }
+  if (st) st.textContent = u.status === 'checking' ? 'Checking…' : `${u.message || ''}${checked}`;
 }
 function renderTop() {
   const btn = $('aaAllBtn');
@@ -308,7 +333,7 @@ function renderAuth() {
         : `Installing v${u.version} — the app will close and reopen…`;
   }
   const us = $('authUpdateStatus');
-  const showStatus = ['checking', 'up-to-date', 'no-release', 'error'].includes(u.status);
+  const showStatus = ['idle', 'checking', 'up-to-date', 'no-release', 'error'].includes(u.status);
   us.classList.toggle('hidden', !showStatus);
   if (showStatus) us.textContent = u.status === 'checking' ? 'Checking for updates…' : (u.message || '');
 }
@@ -614,7 +639,11 @@ window.museMulti.onCloudConfigResult((d) => {
 });
 $('popoutBtn').onclick = () => window.museMulti.popoutAccount(state.focusedId);
 $('checkUpdateBtn').onclick = () => { $('updateStatus').textContent = 'Checking…'; window.museMulti.checkForUpdates(); };
-$('updateBtn').onclick = () => { window.museMulti.installUpdate(); };
+$('updateBtn').onclick = () => {
+  const st = (state.update || {}).status;
+  if (st === 'ready' || st === 'available') window.museMulti.installUpdate();
+  else if (!['checking', 'downloading', 'applying'].includes(st)) window.museMulti.checkForUpdates();
+};
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && settingsOpen) { closeSettings(); return; }
   if (e.key === 'Escape' && state.layout === 1) window.museMulti.setLayout(4);

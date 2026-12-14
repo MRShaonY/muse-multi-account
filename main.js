@@ -1,4 +1,4 @@
-// Muse Multi v1.0.11 — Windows Electron app.
+// Muse Multi v1.0.12 — Windows Electron app.
 // One isolated WebContentsView per Muse account, each with its own session
 // partition persist:muse-<id>. Logins live in the partition (Electron
 // userData), NOT in the app folder, so updating the app never logs anyone out.
@@ -89,7 +89,7 @@ let templates = [
 let language = 'en'; // en | bn | mixed
 let theme = 'dark'; // dark | light
 let autoDownloadUpdates = true; // v1.0.10: download in background, restart only on user click
-let eventStore = eventCounts.sanitizeStore(null, '1.0.11');
+let eventStore = eventCounts.sanitizeStore(null, '1.0.12');
 let eventSaveTimer = null;
 let eventUploadTimer = null;
 let eventUploadInFlight = null;

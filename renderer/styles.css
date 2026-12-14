@@ -65,8 +65,14 @@ body[data-theme="light"] .layouts button, body[data-theme="light"] .lang-switch 
 .aa-all.off { background: #4b5563; color: #fff; }
 .aa-all.on { background: var(--green); color: #fff; }
 .aa-all.partial { background: var(--amber); color: #111; }
-#updateBtn { background: var(--green); color: #fff; border-color: var(--green); font-weight: 700; }
-#updateBtn.hidden { display: none; }
+/* v1.0.12: update control is ALWAYS visible on the main screen; colour
+   shows the state (neutral = up to date / check, green = update waiting,
+   amber = check failed). */
+#updateBtn { font-weight: 600; white-space: nowrap; }
+#updateBtn.upd-ready, #updateBtn.upd-available { background: var(--green); color: #fff; border-color: var(--green); font-weight: 700; }
+#updateBtn.upd-error { background: var(--amber); color: #111; border-color: var(--amber); }
+body[data-theme="light"] #updateBtn.upd-ready, body[data-theme="light"] #updateBtn.upd-available { background: var(--green); color: #fff; border-color: var(--green); }
+body[data-theme="light"] #updateBtn.upd-error { background: var(--amber); color: #111; border-color: var(--amber); }
 #status { font-size: 13px; color: #8b93a5; flex: 1; min-width: 180px; }
 
 /* ---------- Allow banner + queue strip ---------- */
