@@ -1,6 +1,6 @@
-# Muse Multi — Handover for any Muse agent (v1.0.20, Windows)
+# Muse Multi — Handover for any Muse agent (v1.0.21, Windows)
 
-Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.20. 10+ Muse accounts in one window behind one mandatory login, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
+Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.21. 10+ Muse accounts in one window behind one mandatory login, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
 
 ## Single source of truth
 - GitHub private repo (user chose GitHub, 2026-12-09). Proposed name: **`muse-multi-account`**. Repo does NOT exist yet — see README "GitHub setup" for the exact steps. This folder is the repo root.
@@ -613,3 +613,41 @@ for everything counted with date/time log for analysis/feedback.
 - node --check all JS. Parent publishes ONLY with user permission;
   attach GitHub Actions installer EXE to the release or the NSIS
   update route falls back to zip.
+
+
+## Version 1.0.21 (2026-12-14) — dynamic version label everywhere
+
+Bug (Hermes verified on user PC): installed 1.0.20
+(ProductVersion 1.0.20.0, %LOCALAPPDATA%\Programs\Muse Multi) but UI
+showed hardcoded v1.0.19 in sidebar brand, page title and login card,
+while status said up to date v1.0.20. User: update version display in
+sidebar, login screen, everywhere.
+
+Fix: single source of truth = `app.getVersion()` (package.json).
+- preload-ui.js: `getAppVersion()` → `ipcMain.handle('get-app-version')`.
+- renderer/index.html: title "Muse Multi", both brand `<small>` are
+  `.app-version` with plain "Windows" fallback (no stale number).
+- renderer.js: `applyAppVersion()` sets document.title + all
+  `.app-version` labels; called from getAppVersion() on load and from
+  every state payload (`version: app.getVersion()`, pre- and post-login).
+- companion.js: `start(port, token, actions, version)`; page title/h1
+  show the passed version (main passes app.getVersion()).
+- main.js: eventStore initial sanitize version was hardcoded '1.0.20' →
+  app.getVersion(). Settings/Diagnostics already dynamic
+  (installInfo().version). Updater untouched (heartbeat/installer
+  guards kept); 1.0.20 → 1.0.21 is the next NSIS force-update proof.
+- Regression guard: grep over renderer/preload/companion/main finds no
+  version literal outside comments; Electron Xvfb harness asserts
+  title + both labels read v1.0.21 with login gate visible.
+- Publish rule unchanged: parent publishes ONLY with user permission;
+  attach the GitHub Actions installer EXE or NSIS route falls back to zip.
+
+- Auto-update triggers added same version (user emphasis: update by
+  itself whenever it comes online): startup pre-login (1s), after login
+  (debounced), renderer window 'online' event -> 'network-online' IPC,
+  main net.isOnline() 60s poll offline->online transition, window focus
+  (5 min debounce), periodic 30 min. Every check logs
+  [update-check-trigger] with its reason; online re-check bypasses
+  debounce after a failed check; in-flight guard prevents duplicates.
+  Force flow/guards unchanged (download, 10s cancel, silent NSIS,
+  heartbeat, stay open with plain reason on failure, resume no-login).

@@ -5,7 +5,7 @@
 // Partition rule (NEVER break it): an existing account keeps its
 // persist:muse-<id> forever. Renaming a partition logs that account out.
 'use strict';
-const { app, BrowserWindow, WebContentsView, ipcMain, session, Notification, dialog, safeStorage, clipboard } = require('electron');
+const { app, BrowserWindow, WebContentsView, ipcMain, net, session, Notification, dialog, safeStorage, clipboard } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
@@ -101,7 +101,7 @@ let diagLastHash = null;
 let diagUploadTimer = null; // pending debounced/rate-capped upload
 let diagHourlyTimer = null;
 let diagUploadInFlight = null;
-let eventStore = eventCounts.sanitizeStore(null, '1.0.20');
+let eventStore = eventCounts.sanitizeStore(null, app.getVersion());
 let appCloseCounted = false; // v1.0.19: count app_close once per launch
 let eventSaveTimer = null;
 let eventUploadTimer = null;
@@ -218,7 +218,18 @@ let updateCheckTimer = null;
 // debounced so focus flapping cannot hammer the check (min 5 min apart).
 const UPDATE_CHECK_INTERVAL_MS = Number(process.env.MUSE_MULTI_UPDATE_CHECK_MS) || 30 * 60 * 1000;
 const UPDATE_FOCUS_DEBOUNCE_MS = Number(process.env.MUSE_MULTI_UPDATE_FOCUS_DEBOUNCE_MS) || 5 * 60 * 1000;
+// Auto-update triggers (user 2026-12-14: the app must update by itself
+// whenever it comes online, zero clicks): startup pre-login, after
+// login, network-online (renderer 'online' event + main net.isOnline()
+// poll transition), window focus, and every 30 min. Sidebar click only
+// speeds a check up; it is never required.
+const UPDATE_ONLINE_DEBOUNCE_MS = Number(process.env.MUSE_MULTI_UPDATE_ONLINE_DEBOUNCE_MS) || 5 * 1000;
+const UPDATE_NET_POLL_MS = Number(process.env.MUSE_MULTI_UPDATE_NET_POLL_MS) || 60 * 1000;
 let lastUpdateCheckStartedAt = 0;
+let lastUpdateCheckFailed = false;
+let updateCheckInFlight = false;
+let wasOnline = null; // net.isOnline() transition tracking
+let updateNetPollTimer = null;
 let settingsOpen = false; // v1.0.4: while the Settings modal is open,
 // the views must be hidden — a WebContentsView is a native overlay that
 // sits ON TOP of all renderer DOM, so a positioned view would cover the
@@ -1102,6 +1113,11 @@ function enterApp() {
   startDiagnosticsTimer();
   startScheduler();
   startCompanion();
+  // Auto-update: also check right after login (debounced; the startup
+  // pre-login check usually covers it, this catches long login screens).
+  if (Date.now() - lastUpdateCheckStartedAt >= UPDATE_ONLINE_DEBOUNCE_MS) {
+    setTimeout(() => checkUpdates(false, 'after login'), 1500);
+  }
   layoutViews();
   pushState();
   if (win) {
@@ -3711,9 +3727,16 @@ async function downloadZipAsset(version, asset, versionDir) {
   try { fs.rmSync(zipPath, { force: true }); } catch {}
   return { asset, installerPath: null, kind: 'zip', stagingRoot: root, version };
 }
-async function checkUpdates(manual) {
+async function checkUpdates(manual, reason) {
+  if (updateCheckInFlight) return;
   if (['downloading', 'applying', 'countdown'].includes(updateState.status)) return;
+  updateCheckInFlight = true;
+  try { return await checkUpdatesInner(manual, reason); }
+  finally { updateCheckInFlight = false; }
+}
+async function checkUpdatesInner(manual, reason) {
   lastUpdateCheckStartedAt = Date.now(); // v1.0.17 focus debounce
+  logEvent('update-check-trigger', null, `check triggered by ${reason || (manual ? 'manual click' : 'timer')}`);
   // A Cancel postpones automatic install to the NEXT check cycle: this
   // check is that cycle, so the postponement expires here.
   if (autoInstallPostponedVersion) autoInstallPostponedVersion = null;
@@ -3721,6 +3744,7 @@ async function checkUpdates(manual) {
   const hadReady = (['ready', 'install-failed', 'install-blocked'].includes(updateState.status)) && stagedUpdate;
   if (!hadReady) setUpdateState({ status: 'checking' });
   const res = await updater.checkForUpdate(app.getVersion());
+  if (res.status !== 'error') lastUpdateCheckFailed = false;
   const at = new Date().toISOString();
   if (res.status === 'available') {
     if (lastAvailableVersion !== res.version) {
@@ -3772,6 +3796,7 @@ async function checkUpdates(manual) {
     setUpdateState({ lastCheckedAt: at, message: 'No update release found yet. (If a release was published, the GitHub repo must be public for the app to see it without sign-in — see HANDOVER.)', progress: null, status: 'no-release', version: null });
     logEvent('update-check', null, `no release found [${res.detail || res.route || 'check'}]`);
   } else {
+    lastUpdateCheckFailed = true;
     recordEvent('update_check_fail');
     if (hadReady) { setUpdateState({ lastCheckedAt: at }); return; }
     // Plain words in the UI; route + HTTP codes go to the log only.
@@ -3799,9 +3824,19 @@ function startUpdateChecker() {
   // are automatic too (10s grace countdown, Cancel postpones).
   if (updateCheckerStarted) return;
   updateCheckerStarted = true;
-  setTimeout(() => checkUpdates(false), 1000);
+  setTimeout(() => checkUpdates(false, 'app start (before login)'), 1000);
   // v1.0.17: every 30 min, not 6h.
-  updateCheckTimer = setInterval(() => checkUpdates(false), UPDATE_CHECK_INTERVAL_MS);
+  updateCheckTimer = setInterval(() => checkUpdates(false, 'periodic 30 min'), UPDATE_CHECK_INTERVAL_MS);
+  // Network-online: poll net.isOnline(); an offline -> online
+  // transition triggers a check at once (renderer 'online' event is
+  // the other path, via the 'network-online' IPC).
+  try { wasOnline = net.isOnline(); } catch { wasOnline = null; }
+  updateNetPollTimer = setInterval(() => {
+    let online = null;
+    try { online = net.isOnline(); } catch {}
+    if (online === true && wasOnline === false) maybeCheckUpdatesOnOnline('network back online (main net poll)');
+    if (online !== null) wasOnline = online;
+  }, UPDATE_NET_POLL_MS);
 }
 // v1.0.17: also check when the window regains focus, at most once per
 // UPDATE_FOCUS_DEBOUNCE_MS (5 min) so focus flapping cannot spam checks.
@@ -3809,7 +3844,15 @@ function startUpdateChecker() {
 function maybeCheckUpdatesOnFocus() {
   if (!updateCheckerStarted) return false;
   if (Date.now() - lastUpdateCheckStartedAt < UPDATE_FOCUS_DEBOUNCE_MS) return false;
-  checkUpdates(false);
+  checkUpdates(false, 'window focus');
+  return true;
+}
+// Network just came back: check now. Short debounce only, and a failed
+// (offline) check never blocks the online re-check.
+function maybeCheckUpdatesOnOnline(source) {
+  if (!updateCheckerStarted) return false;
+  if (!lastUpdateCheckFailed && Date.now() - lastUpdateCheckStartedAt < UPDATE_ONLINE_DEBOUNCE_MS) return false;
+  checkUpdates(false, source || 'network online');
   return true;
 }
 // v1.0.17 install-folder writable guard (user 2026-12-14: per-machine
@@ -4066,7 +4109,7 @@ function startCompanion() {
           } catch {}
         }
       },
-    });
+    }, app.getVersion());
     console.log(`Companion server on http://localhost:${COMPANION_PORT} (token ${companionToken})`);
   } catch (e) { console.error('companion server failed to start:', e.message); }
 }
@@ -4294,6 +4337,8 @@ onApp('popout-account', (_e, id) => {
 });
 // (check-for-updates / install-update are registered above, open
 // before login since v1.0.9 — see the IPC gate comment.)
+ipcMain.handle('get-app-version', () => app.getVersion());
+ipcMain.on('network-online', () => { logEvent('network-online', null, 'renderer reported network back online'); maybeCheckUpdatesOnOnline('network back online (renderer online event)'); });
 onApp('get-companion-info', () => {
   if (win) win.webContents.send('companion-info', { port: COMPANION_PORT, token: companionToken, url: `http://localhost:${COMPANION_PORT}` });
 });

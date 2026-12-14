@@ -1,4 +1,4 @@
-// Muse Multi — Live Companion server (v1.0.19, local network edition).
+// Muse Multi — Live Companion server (local network edition).
 //
 // Serves a mobile-friendly companion page on the home PC. Any browser on the
 // same Wi-Fi / Tailscale network can open it with the token shown in the app
@@ -12,9 +12,9 @@ const http = require('http');
 
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 
-function pageHtml(port, token) {
+function pageHtml(port, token, version) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Muse Multi — Live Companion</title><style>
+<title>Muse Multi${version ? ' — v' + esc(version) : ''} — Live Companion</title><style>
 body{font-family:Segoe UI,system-ui,sans-serif;background:#0f1115;color:#e5e7eb;margin:0;padding:16px}
 h1{font-size:20px}h1 span{color:#7c5cff}.card{background:#171a21;border:1px solid #262b36;border-radius:10px;padding:12px;margin:10px 0}
 .acc{display:flex;align-items:center;gap:10px;padding:10px;border:1px solid #262b36;border-radius:8px;margin:6px 0;background:#1f232e}
@@ -24,7 +24,7 @@ button.ghost{background:#262b38}.on{color:#22c55e;font-weight:700}.off{color:#9c
 input,select{background:#0f1115;color:#e5e7eb;border:1px solid #333;border-radius:8px;padding:8px;width:100%}
 .allow{border-color:#f59e0b;background:#3a2a0a}
 </style></head><body>
-<h1>Muse <span>Multi</span> — Live Companion</h1>
+<h1>Muse <span>Multi</span>${version ? ' v' + esc(version) : ''} — Live Companion</h1>
 <p>Connected to your home PC. Work runs on the PC — this page only shows and controls it.</p>
 <div class="card"><label>Token</label><input id="tok" type="password" placeholder="Paste the token from the app" value="">
 <button onclick="load()">Connect</button> <span id="conn"></span></div>
@@ -38,7 +38,7 @@ function render(s){const g=document.getElementById('grid');g.innerHTML='';s.acco
 </script></body></html>`;
 }
 
-function start(port, token, actions) {
+function start(port, token, actions, version) {
   // v1.0.19 event counting: one companion_connect per client (IP +
   // user-agent) per app run — the state poll every 3s is not a new
   // connection or a user command. POST actions count by fixed type.
@@ -53,7 +53,7 @@ function start(port, token, actions) {
     if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
     if (url.pathname === '/' || url.pathname === '/companion') {
       res.writeHead(200, { 'content-type': 'text/html' });
-      return res.end(pageHtml(port, token));
+      return res.end(pageHtml(port, token, version));
     }
     if (req.headers['x-token'] !== token) {
       res.writeHead(401, { 'content-type': 'application/json' });

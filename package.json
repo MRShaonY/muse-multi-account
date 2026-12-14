@@ -80,5 +80,5 @@
     "pack": "electron-builder --dir --win --x64",
     "start": "electron ."
   },
-  "version": "1.0.20"
+  "version": "1.0.21"
 }

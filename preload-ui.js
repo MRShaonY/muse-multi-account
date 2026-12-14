@@ -58,6 +58,10 @@ contextBridge.exposeInMainWorld('museMulti', {
   onCloudConfigResult: (cb) => ipcRenderer.on('cloud-config-result', (_e, d) => cb(d)),
   popoutAccount: (id) => ipcRenderer.send('popout-account', id),
   checkForUpdates: () => ipcRenderer.send('check-for-updates'),
+  // Single source of truth for the displayed version: Electron
+  // app.getVersion() (package.json). Never hardcode a version in the UI.
+  getAppVersion: () => ipcRenderer.invoke('get-app-version'),
+  networkOnline: () => ipcRenderer.send('network-online'),
   downloadUpdate: () => ipcRenderer.send('install-update'),
   installUpdate: () => ipcRenderer.send('install-update'),
   quitAndInstall: () => ipcRenderer.send('quit-and-install'),

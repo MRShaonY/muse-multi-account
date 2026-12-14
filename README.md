@@ -1,4 +1,4 @@
-# Muse Multi — v1.0.20 (Windows)
+# Muse Multi — v1.0.21 (Windows)
 
 10+ Muse accounts in one Windows window, behind one mandatory login. Split grid 1 / 4 / 6 / 9, priority, Allow brings to front, per-account Always Allow with 3/4/5-second delay, Always Allow All button, Firebase login + cloud profile sync (optional), per-account usage analysis, Chrome + Mobile Live Companions, fully automatic updates (download, install and restart by itself, 10s cancel grace), and an account-wide pending-approval finder for cards waiting in another chat.
 
@@ -147,6 +147,23 @@ Settings → **Usage report** counts how the app is working, like standard apps 
 - Unsigned installer shows SmartScreen on first run (see Install).
 - In-app update needs a published GitHub Release the app can see signed-out (public repo — see Publishing above). Without it, the app works fully and reports the check honestly in Settings.
 - Firebase sync and remote companions need the setup steps above; without them the app is local-only, which is the default.
+
+## What's new in v1.0.21
+
+Dynamic version label everywhere (user request 2026-12-14). The installed
+app was 1.0.20 but the sidebar, window title and login card still showed a
+hardcoded v1.0.19, while update status correctly said up to date v1.0.20.
+Now the only source is Electron `app.getVersion()` (package.json), exposed
+via the `get-app-version` IPC and every state payload: sidebar brand, login
+card, document/window title, Settings/Diagnostics and the companion page
+all show the running version, and no version number is hardcoded in UI
+code (regression grep guard). If the version cannot be read, the label
+shows plain "Windows" — never a stale number. Auto-update triggers (zero clicks, sidebar click only speeds a check):
+app start before login, right after login, the moment the network comes
+back online (renderer online event + main-process net poll), window
+focus, and every 30 minutes — then the existing force flow (background
+download, 10s cancel countdown, silent NSIS install, restart, no login).
+This release is the next force-update proof (1.0.20 → 1.0.21).
 
 ## What's new in v1.0.20
 

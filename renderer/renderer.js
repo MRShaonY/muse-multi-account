@@ -1,4 +1,4 @@
-// Muse Multi v1.0.20 renderer — login gate, simple main screen, Settings panel.
+// Muse Multi renderer — login gate, simple main screen, Settings panel.
 // English-first, EN / বাংলা / Mixed switcher. All state comes from
 // main.js via the 'state' event; this file only renders.
 'use strict';
@@ -814,9 +814,30 @@ document.addEventListener('keydown', (e) => {
 });
 
 // ------------------------------------------------------------ events (main)
+
+// Dynamic version label: the ONLY source is app.getVersion() from main
+// (package.json), via getAppVersion IPC and every state payload. A
+// hardcoded label went stale (showed v1.0.19 while running 1.0.20).
+let shownAppVersion = '';
+function applyAppVersion(v) {
+  if (!v || typeof v !== 'string' || v === shownAppVersion) return;
+  shownAppVersion = v;
+  document.title = `Muse Multi — v${v}`;
+  document.querySelectorAll('.app-version').forEach(el => { el.textContent = `v${v} · Windows`; });
+}
+if (window.museMulti.getAppVersion) {
+  window.museMulti.getAppVersion().then(applyAppVersion).catch(() => {});
+}
+// Auto-update: the moment the network comes back, tell main to check
+// for updates at once (zero clicks; force flow does the rest).
+window.addEventListener('online', () => {
+  if (window.museMulti.networkOnline) window.museMulti.networkOnline();
+});
+
 window.museMulti.onState((d) => {
   const langChanged = d.language !== state.language;
   authStateKnown = true;
+  applyAppVersion(d.version);
   state = { ...state, ...d };
   state.alwaysAllow = d.alwaysAllow || state.alwaysAllow;
   if (langChanged) applyI18n();
