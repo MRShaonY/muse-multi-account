@@ -1,4 +1,4 @@
-// Muse Multi v1.0.13 — Windows Electron app.
+// Muse Multi v1.0.14 — Windows Electron app.
 // One isolated WebContentsView per Muse account, each with its own session
 // partition persist:muse-<id>. Logins live in the partition (Electron
 // userData), NOT in the app folder, so updating the app never logs anyone out.
@@ -88,7 +88,8 @@ let templates = [
 ];
 let language = 'en'; // en | bn | mixed
 let theme = 'dark'; // dark | light
-let autoDownloadUpdates = true; // v1.0.10: download in background, restart only on user click
+let autoDownloadUpdates = true; // v1.0.10: download updates in background
+let autoInstallUpdates = true; // v1.0.14: install + restart by itself too (user decision 2026-12-14, supersedes restart-on-click)
 let eventStore = eventCounts.sanitizeStore(null, '1.0.13');
 let eventSaveTimer = null;
 let eventUploadTimer = null;
@@ -132,6 +133,7 @@ let noButton = {}; // id -> { at, buttons, message: string|null } — a countdow
 // Approve button appeared within 5s ('review-opened'). Shown honestly in
 // the UI instead of leaving "needs Allow" hanging with nothing to click.
 let pendingCountdowns = new Map(); // id -> { timer, endsAt, delay }
+let allowClickInProgress = new Set(); // ids whose Allow click is executing right now (v1.0.14: update restart defers for these too)
 let lastApprovedAt = {}; // id -> timestamp of the last SUCCESSFUL approve
 // (auto or manual). ROUND 5: the approval detail page keeps a Review link
 // visible after the approval is granted, so the preload keeps re-detecting
@@ -152,8 +154,18 @@ let companionToken = crypto.randomBytes(12).toString('hex');
 let companionServer = null;
 // v1.0.6 in-app update state, shown as the top-right Update button when
 // an update exists and honestly in Settings otherwise.
-let updateState = { autoDownload: true, lastCheckedAt: null, message: 'Not checked yet.', progress: null, status: 'idle', version: null };
-let stagedUpdate = null; // { version, stagingRoot, asset } downloaded + extracted, waiting for Restart click
+let updateState = { autoDownload: true, autoInstall: true, countdownSec: null, lastCheckedAt: null, message: 'Not checked yet.', progress: null, status: 'idle', version: null };
+let stagedUpdate = null; // { version, stagingRoot, asset } downloaded + extracted, ready to install
+// v1.0.14 force-update: staged update installs + restarts by itself after
+// a 10s grace countdown (Cancel postpones to the next check cycle / next
+// launch). One automatic attempt per staged version per launch — a failed
+// apply shows install-failed/retry and never auto-retries in a loop.
+let autoInstallTimer = null;
+let autoInstallCountdownEndsAt = 0;
+let autoInstallDeferredSince = 0;
+let autoInstallPostponedVersion = null; // Cancel pressed for this version
+const autoInstallAttempted = new Set(); // versions auto-attempted this launch
+const AUTO_INSTALL_DELAY_MS = Number(process.env.MUSE_MULTI_AUTO_INSTALL_DELAY_MS) || 10000; // test hook
 // v1.0.13 failure honesty: set on launch when a pending update did NOT
 // install (apply rolled back). The update control then says "Update
 // failed to install — click to retry" instead of silently showing
@@ -615,6 +627,7 @@ function applyStateObject(s) {
   if (s.language) language = s.language;
   if (s.theme) theme = s.theme;
   if (typeof s.autoDownloadUpdates === 'boolean') autoDownloadUpdates = s.autoDownloadUpdates;
+  if (typeof s.autoInstallUpdates === 'boolean') autoInstallUpdates = s.autoInstallUpdates;
   // v1.0.5: the old optional PIN is gone (superseded by the mandatory
   // login gate). A pinHash left in an older state file is simply ignored
   // here and dropped on the next save; accounts/settings are untouched.
@@ -649,7 +662,7 @@ function saveState() {
     const data = JSON.stringify({
       activity, alwaysAllow: [...alwaysAllow], autoFront, delays, history,
       language, layout, pinnedSets, priorityMode, priorityOrder,
-      autoDownloadUpdates, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
+      autoDownloadUpdates, autoInstallUpdates, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
     }, null, 2);
     const tmp = statePath() + '.tmp';
     fs.writeFileSync(tmp, data);
@@ -697,7 +710,7 @@ function statePayload() {
       auth: authPayload(), delays: {}, focusedId, history: [], language, layout,
       needsAllow: [], noButton: {}, pinnedSets: { A: null, B: null, C: null },
       priorityMode, priorityOrder: [], queue: [], scheduled: [], sleepInactive,
-      autoDownloadUpdates, soundOn, starred: [], templates: [], theme, update: updateState, usageReport: null, version: app.getVersion(), viewLoad: {}, diagnostics: { logPath: '', recentLog: [] },
+      autoDownloadUpdates, autoInstallUpdates, soundOn, starred: [], templates: [], theme, update: updateState, usageReport: null, version: app.getVersion(), viewLoad: {}, diagnostics: { logPath: '', recentLog: [] },
     };
   }
   return {
@@ -708,7 +721,7 @@ function statePayload() {
     needsAllow: ACCOUNTS.filter(a => a.needsAllow).map(a => a.id),
     noButton,
     pinnedSets, priorityMode, priorityOrder, queue: queue.map(q => ({ at: q.at, id: q.id, snoozedUntil: q.snoozedUntil })),
-    autoDownloadUpdates, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
+    autoDownloadUpdates, autoInstallUpdates, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
     update: updateState,
     usageReport: usageReportPayload(),
     version: app.getVersion(),
@@ -741,7 +754,14 @@ function layoutViews() {
     const st = viewLoadState(acc.id).status;
     if (idx === -1 || settingsOpen || !loggedIn || st === 'failed' || st === 'sleeping') {
       v.setBounds({ x: 0, y: 0, width: 0, height: 0 });
-      try { v.webContents.setBackgroundThrottling(true); } catch {}
+      // v1.0.14 background requirement: a SHOWN tile keeps detecting and
+      // auto-allowing while the app window is minimized, fully covered
+      // by another app, or unfocused — and while Settings is open (the
+      // view is only bounds-hidden so it does not cover the modal).
+      // Throttling stays ON only for tiles that are not shown, failed,
+      // or sleeping (documented: background accounts do not auto-allow).
+      const keepDetecting = settingsOpen && idx !== -1 && loggedIn && st !== 'failed' && st !== 'sleeping';
+      try { v.webContents.setBackgroundThrottling(!keepDetecting); } catch {}
       continue;
     }
     const col = idx % cols;
@@ -766,7 +786,13 @@ function ensureView(acc) {
   const ses = session.fromPartition(acc.partition);
   ses.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36');
   const view = new WebContentsView({
-    webPreferences: { contextIsolation: true, partition: acc.partition, preload: path.join(__dirname, 'preload-allow.js') },
+    // backgroundThrottling:false (v1.0.14) — detection + auto-allow must
+    // keep running while the window is minimized to the taskbar, fully
+    // covered by Chrome/another app, or unfocused. Without it Chromium
+    // throttles/freezes the page and approval cards are detected minutes
+    // late (user log 2026-12-14: ~4m45s). layoutViews() re-asserts this
+    // for shown tiles and re-enables throttling only for hidden ones.
+    webPreferences: { backgroundThrottling: false, contextIsolation: true, partition: acc.partition, preload: path.join(__dirname, 'preload-allow.js') },
   });
   try { view.setBackgroundColor('#0f1115'); } catch {} // dark until first paint, no white flash
   // Simple load tracking (v1.0.2 model): the view is already on screen;
@@ -879,7 +905,7 @@ function createWindow() {
   if (!ACCOUNTS.some(a => a.id === focusedId)) focusedId = priorityOrder[0];
   win = new BrowserWindow({
     height: 900, width: 1600,
-    webPreferences: { contextIsolation: true, nodeIntegration: false, preload: path.join(__dirname, 'preload-ui.js') },
+    webPreferences: { backgroundThrottling: false, contextIsolation: true, nodeIntegration: false, preload: path.join(__dirname, 'preload-ui.js') },
   });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   win.on('resize', layoutViews);
@@ -1206,7 +1232,14 @@ async function clickControl(id, kind) {
         ? 'button, [role="button"], a, input[type="button"], input[type="submit"]'
         : 'button, [role="button"], input[type="button"], input[type="submit"]';
       function textsOf(el) {
-        return [el.innerText, el.getAttribute('aria-label'), el.getAttribute('title'), el.value];
+        return [el.innerText, el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.value];
+      }
+      function isRendered(el) {
+        try {
+          if (!el.getClientRects || el.getClientRects().length === 0) return false;
+          const cs = getComputedStyle(el);
+          return cs.display !== 'none' && cs.visibility !== 'hidden';
+        } catch { return true; }
       }
       // v1.0.13: short approval labels only (keep in sync with
       // preload-allow.js). A long chat label containing "approve"
@@ -1221,7 +1254,7 @@ async function clickControl(id, kind) {
         return /^(always )?(allow|approve)( |$)/.test(bare);
       }
       function matchLabel(el) {
-        if (!el || el.offsetParent === null) return '';
+        if (!el || !isRendered(el)) return '';
         for (const v of textsOf(el)) {
           const s = (v || '').trim().replace(/\\s+/g, ' ').toLowerCase();
           if (KIND === 'review') { if (s === 'review') return s; }
@@ -1294,7 +1327,7 @@ async function clickApproval(id) {
         return true;
       }
       function labelsOf(el) {
-        const out = [el.innerText, el.getAttribute('aria-label'), el.getAttribute('title'), el.value];
+        const out = [el.innerText, el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.value];
         const labelledBy = el.getAttribute('aria-labelledby');
         if (labelledBy) {
           for (const ref of labelledBy.split(/\\s+/)) {
@@ -1493,7 +1526,7 @@ async function listVisibleButtons(id) {
       function walk(root) {
         if (!root || !root.querySelectorAll) return;
         for (const el of root.querySelectorAll(SEL)) {
-          if (el.offsetParent === null) continue;
+          if (!el.getClientRects || el.getClientRects().length === 0) continue;
           const label = labelOf(el);
           if (label && !out.includes(label)) out.push(label);
           if (out.length >= 20) return;
@@ -1548,7 +1581,7 @@ async function pageState(id) {
       const visible = (el) => {
         if (!el) return false;
         const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0 && el.offsetParent !== null;
+        return r.width > 0 && r.height > 0; // no offsetParent: fixed panels have none
       };
       const text = ((document.body && document.body.innerText) || '').replace(/\\s+/g, ' ').trim();
       const composers = [...document.querySelectorAll('textarea, [contenteditable="true"]')].filter(visible);
@@ -1642,7 +1675,7 @@ async function clickReturnControl(id) {
       const WANT = ['back', 'go back', 'back to chat', 'return to chat', 'close', 'done', '×'];
       const visible = (el) => {
         const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0 && el.offsetParent !== null;
+        return r.width > 0 && r.height > 0; // no offsetParent: fixed panels have none
       };
       for (const el of document.querySelectorAll('button, [role="button"], a, input[type="button"], input[type="submit"]')) {
         if (!visible(el)) continue;
@@ -1815,7 +1848,9 @@ async function waitForReturnToFinish(id) {
 // clicked=false keeps it waiting with an honest verdict so the user can
 // approve inside the Muse page itself.
 async function manualApprove(id) {
-  const res = await tryAutoAllow(id);
+  allowClickInProgress.add(id);
+  let res;
+  try { res = await tryAutoAllow(id); } finally { allowClickInProgress.delete(id); }
   const clicked = res.clicked;
   const acc = ACCOUNTS.find(a => a.id === id);
   autoAllowLog.push({ allowPath: res.allowPath || null, at: new Date().toISOString(), clicked, delay: 0, id, label: res.label || null, manual: true, stage: res.stage });
@@ -1883,8 +1918,10 @@ function startCountdown(id, delaySec) {
     if (win) win.webContents.send('auto-allow-tick', { delay: delaySec, id, left: Math.max(left, 0) });
     if (left <= 0) {
       clearInterval(timer);
-      pendingCountdowns.delete(id);
-      finishAutoAllow(id, delaySec);
+      // Entry stays until finishAutoAllow completes: the click itself is
+      // still in progress and an automatic update restart must defer
+      // for it (v1.0.14 test caught restart firing mid-click).
+      finishAutoAllow(id, delaySec).finally(() => pendingCountdowns.delete(id));
     }
   }, 250);
   pendingCountdowns.set(id, { delay: delaySec, endsAt, timer });
@@ -1899,6 +1936,8 @@ function cancelCountdown(id, silent) {
   return true;
 }
 async function finishAutoAllow(id, delaySec) {
+  allowClickInProgress.add(id);
+  try {
   const res = await tryAutoAllow(id);
   const clicked = res.clicked;
   autoAllowLog.push({ allowPath: res.allowPath || null, at: new Date().toISOString(), clicked, delay: delaySec, id, label: res.label || null, stage: res.stage });
@@ -1947,6 +1986,7 @@ async function finishAutoAllow(id, delaySec) {
   notify(res.stage === 'review-opened' ? 'Review opened, no Approve yet' : 'No Allow button found', message || `${acc ? acc.name : 'Muse ' + id}: no Allow button on this page — this looks like a question waiting for your typed answer.`);
   saveState();
   layoutViews();
+  } finally { allowClickInProgress.delete(id); }
 }
 
 async function handleAllow(id, simulated, fingerprint) {
@@ -2032,7 +2072,7 @@ async function fillComposer(id, text) {
   try {
     return await view.webContents.executeJavaScript(`(() => {
       const els = [...document.querySelectorAll('textarea, [contenteditable="true"]')];
-      const el = els.find(e => e.offsetParent !== null);
+      const el = els.find(e => e.getClientRects && e.getClientRects().length > 0);
       if (!el) return false;
       const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
       if (setter && el.tagName === 'TEXTAREA') { setter.call(el, ${JSON.stringify(text)}); el.dispatchEvent(new Event('input', { bubbles: true })); }
@@ -2093,8 +2133,83 @@ function startScheduler() {
 // preserved.
 let lastAvailableVersion = null;
 function setUpdateState(patch) {
-  updateState = { ...updateState, ...patch, autoDownload: autoDownloadUpdates };
+  updateState = { ...updateState, ...patch, autoDownload: autoDownloadUpdates, autoInstall: autoInstallUpdates };
   pushState();
+}
+// v1.0.14 force-update (user decision 2026-12-14: "everything automatic,
+// restart too, no clicks at all" — supersedes restart-on-click). When an
+// update is downloaded + staged it installs and restarts BY ITSELF after
+// a 10s grace countdown shown on the update control + banner, with a
+// Cancel that postpones to the next check cycle / next launch. Works
+// pre-login, inside, minimized/covered/unfocused. Restart defers while
+// an auto-allow countdown/click is in progress (max ~60s, then proceeds).
+// One automatic attempt per staged version per launch: a failed apply
+// shows install-failed/retry and is never auto-retried in a tight loop.
+function clearAutoInstallTimer() {
+  if (autoInstallTimer) { clearInterval(autoInstallTimer); autoInstallTimer = null; }
+  autoInstallCountdownEndsAt = 0;
+  autoInstallDeferredSince = 0;
+}
+function maybeScheduleAutoInstall() {
+  if (!autoInstallUpdates || !stagedUpdate) return;
+  const version = stagedUpdate.version;
+  if (updateState.status !== 'ready' || updateState.version !== version) return;
+  if (autoInstallTimer) return; // countdown already running
+  if (autoInstallAttempted.has(version)) return; // one auto attempt per launch
+  if (autoInstallPostponedVersion === version) return; // Cancel pressed
+  if (updateInstallFailure && updateInstallFailure.version === version) return;
+  if (!app.isPackaged && !process.env.MUSE_MULTI_INSTALL_DIR) return;
+  autoInstallCountdownEndsAt = Date.now() + AUTO_INSTALL_DELAY_MS;
+  const tick = () => {
+    if (!stagedUpdate || stagedUpdate.version !== version || !autoInstallUpdates) {
+      clearAutoInstallTimer();
+      return;
+    }
+    const remainMs = autoInstallCountdownEndsAt - Date.now();
+    if (remainMs > 0) {
+      setUpdateState({
+        countdownSec: Math.ceil(remainMs / 1000),
+        message: `Updating to v${version} in ${Math.ceil(remainMs / 1000)}s — the app will close and reopen by itself. Cancel postpones it.`,
+        progress: null, status: 'countdown', version,
+      });
+      return;
+    }
+    // Grace elapsed. Defer while an auto-allow is mid-countdown/click or
+    // a tile is returning to chat — never restart through an approval.
+    const busy = pendingCountdowns.size > 0 || allowClickInProgress.size > 0 || returnInProgress.size > 0;
+    if (busy) {
+      if (!autoInstallDeferredSince) autoInstallDeferredSince = Date.now();
+      if (Date.now() - autoInstallDeferredSince < 60000) {
+        setUpdateState({
+          countdownSec: 0,
+          message: `Updating to v${version} as soon as the current Allow finishes…`,
+          progress: null, status: 'countdown', version,
+        });
+        return;
+      }
+      logEvent('update-auto-install', null, `v${version}: allow still busy after 60s defer — proceeding with automatic install`);
+    }
+    clearAutoInstallTimer();
+    autoInstallAttempted.add(version);
+    logEvent('update-auto-install', null, `v${version}: grace countdown finished — installing automatically (no click)`);
+    installUpdate();
+  };
+  autoInstallTimer = setInterval(tick, 250);
+  logEvent('update-auto-install', null, `v${version} staged — automatic install in ${Math.round(AUTO_INSTALL_DELAY_MS / 1000)}s (Cancel postpones)`);
+  notify('Updating Muse Multi', `Version ${version} will install by itself in ${Math.round(AUTO_INSTALL_DELAY_MS / 1000)} seconds.`);
+  tick();
+}
+function cancelAutoInstall() {
+  if (!stagedUpdate) return;
+  const version = stagedUpdate.version;
+  clearAutoInstallTimer();
+  autoInstallPostponedVersion = version;
+  setUpdateState({
+    countdownSec: null,
+    message: `Update ready: v${version}. Automatic install postponed — it will install on the next check, or click Restart to update now.`,
+    progress: null, status: 'ready', version,
+  });
+  logEvent('update-auto-install', null, `v${version}: automatic install cancelled by user — postponed to next check cycle / next launch`);
 }
 function updateStagingBase() {
   return path.join(app.getPath('userData'), 'update-staging');
@@ -2143,10 +2258,11 @@ function restoreStagedUpdate() {
     return;
   }
   setUpdateState({
-    message: `Update ready: v${ready.version}. Click Restart to update when you are ready — nothing restarts by itself.`,
+    message: `Update ready: v${ready.version}.`,
     progress: null, status: 'ready', version: ready.version, asset: ready.asset || null,
   });
-  logEvent('update-ready', null, `v${ready.version} already downloaded and staged — waiting for Restart click`);
+  logEvent('update-ready', null, `v${ready.version} already downloaded and staged`);
+  maybeScheduleAutoInstall();
 }
 async function downloadUpdateInBackground(res) {
   const { version, asset } = res;
@@ -2159,9 +2275,10 @@ async function downloadUpdateInBackground(res) {
       });
     } else {
       setUpdateState({
-        message: `Update ready: v${version}. Click Restart to update when you are ready — nothing restarts by itself.`,
+        message: `Update ready: v${version}.`,
         progress: null, status: 'ready', version, asset,
       });
+      maybeScheduleAutoInstall();
     }
     return true;
   }
@@ -2205,12 +2322,13 @@ async function downloadUpdateInBackground(res) {
     } else {
       setUpdateState({
         asset,
-        message: `Update ready: v${version}. Click Restart to update when you are ready — nothing restarts by itself.`,
+        message: `Update ready: v${version}.`,
         progress: null, status: 'ready', version,
       });
     }
-    logEvent('update-ready', null, `v${version} downloaded automatically and staged — waiting for Restart click`);
-    notify('Update ready', `Muse Multi v${version} is downloaded. Click Restart to update when you are ready.`);
+    logEvent('update-ready', null, `v${version} downloaded automatically and staged`);
+    if (autoInstallUpdates) maybeScheduleAutoInstall();
+    else notify('Update ready', `Muse Multi v${version} is downloaded. Click Restart to update when you are ready.`);
     return true;
   } catch (e) {
     // Fall back to click-to-download; retry on the next check cycle.
@@ -2229,7 +2347,10 @@ async function downloadUpdateInBackground(res) {
   }
 }
 async function checkUpdates(manual) {
-  if (updateState.status === 'downloading' || updateState.status === 'applying') return;
+  if (['downloading', 'applying', 'countdown'].includes(updateState.status)) return;
+  // A Cancel postpones automatic install to the NEXT check cycle: this
+  // check is that cycle, so the postponement expires here.
+  if (autoInstallPostponedVersion) autoInstallPostponedVersion = null;
   recordEvent('update_check');
   const hadReady = (updateState.status === 'ready' || updateState.status === 'install-failed') && stagedUpdate;
   if (!hadReady) setUpdateState({ status: 'checking' });
@@ -2258,16 +2379,17 @@ async function checkUpdates(manual) {
       } else {
         setUpdateState({
           asset: res.asset, lastCheckedAt: at,
-          message: `Update ready: v${res.version}. Click Restart to update when you are ready — nothing restarts by itself.`,
+          message: `Update ready: v${res.version}.`,
           progress: null, status: 'ready', version: res.version,
         });
+        maybeScheduleAutoInstall();
       }
       return;
     }
     if (stagedUpdate && stagedUpdate.version !== res.version) cleanupStagedUpdate(stagedUpdate.version);
     if (autoDownloadUpdates) {
       setUpdateState({ asset: res.asset, lastCheckedAt: at, version: res.version });
-      downloadUpdateInBackground(res); // background; restart stays his click
+      downloadUpdateInBackground(res); // background download, then automatic install (v1.0.14)
     } else {
       setUpdateState({ asset: res.asset, lastCheckedAt: at, message: `Version ${res.version} is available. Click Update to update inside the app.`, progress: null, status: 'available', version: res.version });
       if (updateNotifiedVersion !== res.version) {
@@ -2291,12 +2413,17 @@ async function checkUpdates(manual) {
     logEvent('update-check-failed', null, res.detail || res.message || 'unknown error');
   }
   if (manual) logEvent('update-check', null, 'manual check');
+  // Cancel postponement expired at this check cycle (above): if a staged
+  // update is still ready, automatic install reschedules now — even when
+  // this check itself found nothing newer than the staged version.
+  if (updateState.status === 'ready' && stagedUpdate) maybeScheduleAutoInstall();
 }
 let updateCheckerStarted = false;
 function startUpdateChecker() {
   // v1.0.9: started at app startup, BEFORE login, so an available
   // update shows on the first (login) screen. v1.0.10: the download
-  // also runs in the background pre-login; restart is only on click.
+  // also runs in the background pre-login. v1.0.14: install + restart
+  // are automatic too (10s grace countdown, Cancel postpones).
   if (updateCheckerStarted) return;
   updateCheckerStarted = true;
   setTimeout(() => checkUpdates(false), 1000);
@@ -2328,7 +2455,8 @@ function applyStagedUpdate(version, stagingRoot, installDir) {
 async function installUpdate() {
   // 'install-failed' is the retry click after a rolled-back apply:
   // with staging present it re-applies; without, it re-downloads.
-  const ready = (updateState.status === 'ready' || updateState.status === 'install-failed') && stagedUpdate;
+  const ready = (['ready', 'countdown', 'install-failed'].includes(updateState.status)) && stagedUpdate;
+  if (ready) clearAutoInstallTimer(); // manual click / auto fire: countdown over
   if (!ready && !((updateState.status === 'available' || updateState.status === 'install-failed') && updateState.asset)) return;
   const version = ready ? stagedUpdate.version : updateState.version;
   const asset = ready ? stagedUpdate.asset : updateState.asset;
@@ -2425,6 +2553,7 @@ ipcMain.on('login', (_e, d) => { handleLogin(d); });
 ipcMain.on('save-cloud-config', (_e, text) => { handleSaveCloudConfig(text); });
 ipcMain.on('check-for-updates', () => checkUpdates(true));
 ipcMain.on('install-update', () => installUpdate());
+ipcMain.on('cancel-auto-install', () => cancelAutoInstall()); // open pre-login, like install-update
 ipcMain.on('download-update', () => installUpdate()); // legacy channel name
 ipcMain.on('quit-and-install', () => installUpdate()); // legacy channel name
 onApp('set-layout', (_e, n) => {
@@ -2438,6 +2567,22 @@ onApp('toggle-event-recording', (_e, value) => {
   logEvent('event-recording', null, `event recording ${eventStore.enabled ? 'on' : 'off'}`);
   pushState();
   if (eventStore.enabled) uploadEventSummaries('recording turned on');
+});
+onApp('toggle-auto-install-updates', (_e, value) => {
+  autoInstallUpdates = !!value;
+  updateState = { ...updateState, autoInstall: autoInstallUpdates };
+  saveState();
+  logEvent('update-auto-install', null, `automatic update install + restart ${autoInstallUpdates ? 'on' : 'off'}`);
+  if (!autoInstallUpdates && updateState.status === 'countdown') {
+    clearAutoInstallTimer();
+    setUpdateState({
+      countdownSec: null,
+      message: `Update ready: v${updateState.version}. Click Restart to update when you are ready.`,
+      progress: null, status: 'ready',
+    });
+  }
+  pushState();
+  if (autoInstallUpdates) maybeScheduleAutoInstall();
 });
 onApp('toggle-auto-download-updates', (_e, value) => {
   autoDownloadUpdates = !!value;
@@ -2545,7 +2690,7 @@ onApp('popout-account', (_e, id) => {
   if (popout && !popout.isDestroyed()) popout.close();
   popout = new BrowserWindow({
     height: 800, width: 1000, title: `${acc.name} — second monitor`,
-    webPreferences: { contextIsolation: true, partition: acc.partition, preload: path.join(__dirname, 'preload-allow.js') },
+    webPreferences: { backgroundThrottling: false, contextIsolation: true, partition: acc.partition, preload: path.join(__dirname, 'preload-allow.js') },
   });
   popout.loadURL(MUSE_URL);
   popout.on('closed', () => { popout = null; });
@@ -2565,7 +2710,12 @@ onApp('allow-detected', (e, d) => {
       const kind = d && d.kind === 'review' ? 'review' : 'approve';
       if (text) {
         allowDebug[id] = { ...(allowDebug[id] || { buttons: [], source: 'detected' }), at: new Date().toISOString(), detected: text, detectedKind: kind, source: 'detected' };
-        logEvent('allow-detected', id, `Detected ${kind === 'review' ? 'Review' : 'Allow'} button: "${text}"`);
+        const winState = !win ? 'no-window'
+          : win.isMinimized() ? 'minimized'
+          : !win.isVisible() ? 'hidden'
+          : win.isFocused() ? 'focused' : 'unfocused/covered';
+        const pageVis = d && d.vis ? String(d.vis).slice(0, 20) : 'unknown';
+        logEvent('allow-detected', id, `Detected ${kind === 'review' ? 'Review' : 'Allow'} button: "${text}" [window: ${winState}; page: ${pageVis}]`);
       }
       handleAllow(id, false, d && d.fingerprint ? String(d.fingerprint).slice(0, 80) : null);
       break;

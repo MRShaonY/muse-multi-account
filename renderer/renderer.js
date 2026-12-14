@@ -1,4 +1,4 @@
-// Muse Multi v1.0.13 renderer — login gate, simple main screen, Settings panel.
+// Muse Multi v1.0.14 renderer — login gate, simple main screen, Settings panel.
 // English-first, EN / বাংলা / Mixed switcher. All state comes from
 // main.js via the 'state' event; this file only renders.
 'use strict';
@@ -10,7 +10,8 @@ const I18N = {
     bringFront: 'Bring to front', snooze: 'Snooze 10 min', next: 'Next account →',
     usageReport: 'Usage report', recordEvents: 'Record usage events (counts + account labels only)',
     usageHint: 'Counts only — no chat text, Muse account emails, passwords, cookies, or URLs. When you are logged in with Firebase, one small daily summary uploads to your own Firebase (free Spark plan: a handful of writes a day).',
-    copyReport: 'Copy report', autoDownloadUpdates: 'Download updates automatically (restart only when I click)',
+    copyReport: 'Copy report', autoDownloadUpdates: 'Download updates automatically (in background)',
+    autoInstallUpdates: 'Install updates automatically (restart by itself)', updCountdown: '⬆ Updating to v{version} in {sec}s — Cancel', updBanner: 'Updating to v{version} in {sec}s — the app will close and reopen by itself.', updCancel: 'Cancel',
     updCheck: 'Check for updates', updChecking: 'Checking for updates…', updUpToDate: '✓ Up to date',
     updDownloading: '⬆ Downloading update…', updReady: '⬆ Update ready — Restart to update',
     updAvailable: '⬆ Update available — click to update', updFailed: 'Update check failed — retry',
@@ -24,7 +25,8 @@ const I18N = {
     bringFront: 'সামনে আনুন', snooze: '১০ মিনিট পরে মনে করান', next: 'পরের অ্যাকাউন্ট →',
     usageReport: 'ব্যবহারের রিপোর্ট', recordEvents: 'ব্যবহারের event গুনুন (শুধু সংখ্যা + account label)',
     usageHint: 'শুধু সংখ্যা — chat-এর লেখা, Muse account-এর email, password, cookie বা URL নয়। Firebase দিয়ে login থাকলে প্রতিদিন একটা ছোট summary আপনার নিজের Firebase-এ যাবে (free Spark plan: দিনে মাত্র কয়েকটা write)।',
-    copyReport: 'রিপোর্ট copy করুন', autoDownloadUpdates: 'Update নিজে নিজে download হোক (restart শুধু আমার click-এ)',
+    copyReport: 'রিপোর্ট copy করুন', autoDownloadUpdates: 'Update নিজে নিজে download হোক (background-এ)',
+    autoInstallUpdates: 'Update নিজে নিজে install হোক (restart-ও নিজে নিজে)', updCountdown: '⬆ v{version}-এ update হচ্ছে {sec}s-এ — Cancel', updBanner: 'v{version}-এ update হচ্ছে {sec}s-এ — অ্যাপ নিজে বন্ধ হয়ে আবার খুলবে।', updCancel: 'Cancel',
     updCheck: 'Update check করুন', updChecking: 'Update check হচ্ছে…', updUpToDate: '✓ Up to date',
     updDownloading: '⬆ Update download হচ্ছে…', updReady: '⬆ Update ready — Restart করে update করুন',
     updAvailable: '⬆ Update আছে — click করে update করুন', updFailed: 'Update check fail — আবার চেষ্টা করুন',
@@ -38,7 +40,8 @@ const I18N = {
     bringFront: 'সামনে আনুন', snooze: 'Snooze 10 min', next: 'Next account →',
     usageReport: 'Usage report', recordEvents: 'Usage event গুনুন (শুধু counts + account label)',
     usageHint: 'শুধু counts — chat text, Muse account email, password, cookie বা URL নয়। Firebase login থাকলে প্রতিদিন একটা ছোট summary আপনার নিজের Firebase-এ যাবে (free Spark plan: দিনে মাত্র কয়েকটা write)।',
-    copyReport: 'Copy report', autoDownloadUpdates: 'Update automatic download হোক (restart শুধু আমার click-এ)',
+    copyReport: 'Copy report', autoDownloadUpdates: 'Update automatic download হোক (background-এ)',
+    autoInstallUpdates: 'Update automatic install হোক (restart-ও নিজে নিজে)', updCountdown: '⬆ v{version}-এ update হচ্ছে {sec}s-এ — Cancel', updBanner: 'v{version}-এ update হচ্ছে {sec}s-এ — অ্যাপ নিজে বন্ধ হয়ে আবার খুলবে।', updCancel: 'Cancel',
     updCheck: 'Update check করুন', updChecking: 'Update check হচ্ছে…', updUpToDate: '✓ Up to date',
     updDownloading: '⬆ Update download হচ্ছে…', updReady: '⬆ Update ready — Restart করে update করুন',
     updAvailable: '⬆ Update available — click করে update করুন', updFailed: 'Update check failed — retry করুন',
@@ -58,7 +61,7 @@ let state = {
   focusedId: 1, history: [], language: 'en', layout: 4, needsAllow: [],
   pinnedSets: { A: null, B: null, C: null }, priorityMode: 'hybrid', priorityOrder: [],
   queue: [], scheduled: [], sleepInactive: false, soundOn: true, starred: [], templates: [], theme: 'dark',
-  viewLoad: {}, autoDownloadUpdates: true, usageReport: null, update: { status: 'idle', version: null, progress: null, message: '', lastCheckedAt: null },
+  viewLoad: {}, autoDownloadUpdates: true, autoInstallUpdates: true, usageReport: null, update: { status: 'idle', version: null, progress: null, message: '', lastCheckedAt: null },
   diagnostics: { logPath: '', recentLog: [] },
 };
 // Login gate UI state: 'create' (first run) or 'login'. Null = follow the
@@ -223,6 +226,7 @@ function updateLabel(u) {
     case 'up-to-date': return t('updUpToDate');
     case 'downloading': return `${t('updDownloading')}${u.progress != null ? ' ' + u.progress + '%' : ''}`;
     case 'ready': return `${t('updReady')}${u.version ? ' (v' + u.version + ')' : ''}`;
+    case 'countdown': return t('updCountdown').replace('{version}', u.version || '').replace('{sec}', u.countdownSec != null ? u.countdownSec : '');
     case 'available': return `${t('updAvailable')}${u.version ? ' (v' + u.version + ')' : ''}`;
     case 'applying': return t('updApplying');
     case 'install-failed': return `${t('updInstallFailed')}${u.version ? ' (v' + u.version + ')' : ''}`;
@@ -234,7 +238,7 @@ function renderUpdate() {
   const u = state.update || {};
   const btn = $('updateBtn');
   btn.classList.remove('hidden');
-  btn.className = u.status === 'ready' ? 'upd-ready'
+  btn.className = (u.status === 'ready' || u.status === 'countdown') ? 'upd-ready'
     : u.status === 'available' ? 'upd-available'
     : (u.status === 'error' || u.status === 'install-failed') ? 'upd-error' : '';
   btn.disabled = ['checking', 'downloading', 'applying'].includes(u.status);
@@ -243,6 +247,19 @@ function renderUpdate() {
   btn.title = `${u.message || t('updCheck')}${checked}`;
   const st = $('updateStatus');
   if (st) st.textContent = u.status === 'checking' ? 'Checking…' : `${u.message || ''}${checked}`;
+  // v1.0.14 grace-countdown banner: automatic install in Ns, Cancel
+  // postpones to the next check cycle / next launch.
+  const ub2 = $('updateBanner');
+  if (ub2) {
+    const show = u.status === 'countdown';
+    ub2.classList.toggle('hidden', !show);
+    if (show) {
+      $('updateBannerText').textContent = t('updBanner')
+        .replace('{version}', u.version || '')
+        .replace('{sec}', u.countdownSec != null ? u.countdownSec : '');
+      $('updateBannerCancel').textContent = t('updCancel');
+    }
+  }
 }
 function renderTop() {
   const btn = $('aaAllBtn');
@@ -260,6 +277,7 @@ function renderTop() {
   $('soundOn').checked = state.soundOn;
   $('sleepOn').checked = state.sleepInactive;
   $('autoDownloadUpdatesOn').checked = state.autoDownloadUpdates !== false;
+  $('autoInstallUpdatesOn').checked = state.autoInstallUpdates !== false;
   renderUpdate();
   $('loggedInAs').textContent = state.auth && state.auth.loginId
     ? `Logged in as ${state.auth.loginId}${state.auth.firebase ? ' (Firebase)' : ''}`
@@ -324,12 +342,14 @@ function renderAuth() {
   // check plainly; the Check link re-checks manually.
   const u = state.update || {};
   const ub = $('authUpdateBtn');
-  const showBtn = ['available', 'downloading', 'ready', 'applying', 'install-failed'].includes(u.status);
+  const showBtn = ['available', 'downloading', 'ready', 'countdown', 'applying', 'install-failed'].includes(u.status);
   ub.classList.toggle('hidden', !showBtn);
   if (showBtn) {
-    ub.disabled = !['available', 'ready', 'install-failed'].includes(u.status);
+    ub.disabled = !['available', 'ready', 'countdown', 'install-failed'].includes(u.status);
     ub.textContent = u.status === 'install-failed'
       ? `⬆ Update failed to install: v${u.version} — click to retry`
+      : u.status === 'countdown'
+      ? `⬆ Updating to v${u.version} in ${u.countdownSec != null ? u.countdownSec : ''}s — Cancel`
       : u.status === 'ready'
       ? `⬆ Update ready: v${u.version} — Restart to update`
       : u.status === 'available'
@@ -535,6 +555,8 @@ $('soundOn').onchange = (e) => window.museMulti.toggleSound(e.target.checked);
 $('sleepOn').onchange = (e) => window.museMulti.toggleSleep(e.target.checked);
 $('eventRecordingOn').onchange = (e) => window.museMulti.toggleEventRecording(e.target.checked);
 $('autoDownloadUpdatesOn').onchange = (e) => window.museMulti.toggleAutoDownloadUpdates(e.target.checked);
+$('autoInstallUpdatesOn').onchange = (e) => window.museMulti.toggleAutoInstallUpdates(e.target.checked);
+$('updateBannerCancel').onclick = () => window.museMulti.cancelAutoInstall();
 $('copyReportBtn').onclick = async () => {
   const text = (state.usageReport && state.usageReport.reportText) || 'No usage recorded yet.';
   let done = false;
@@ -629,7 +651,10 @@ $('authCloudSave').onclick = () => {
   setAuthError('');
   window.museMulti.saveCloudConfig($('authCloudText').value);
 };
-$('authUpdateBtn').onclick = () => window.museMulti.installUpdate();
+$('authUpdateBtn').onclick = () => {
+  if ((state.update || {}).status === 'countdown') window.museMulti.cancelAutoInstall();
+  else window.museMulti.installUpdate();
+};
 $('authUpdateCheck').onclick = () => window.museMulti.checkForUpdates();
 window.museMulti.onCloudConfigResult((d) => {
   if (d && d.ok) {
@@ -647,7 +672,8 @@ $('popoutBtn').onclick = () => window.museMulti.popoutAccount(state.focusedId);
 $('checkUpdateBtn').onclick = () => { $('updateStatus').textContent = 'Checking…'; window.museMulti.checkForUpdates(); };
 $('updateBtn').onclick = () => {
   const st = (state.update || {}).status;
-  if (st === 'ready' || st === 'available' || st === 'install-failed') window.museMulti.installUpdate();
+  if (st === 'countdown') window.museMulti.cancelAutoInstall();
+  else if (st === 'ready' || st === 'available' || st === 'install-failed') window.museMulti.installUpdate();
   else if (!['checking', 'downloading', 'applying'].includes(st)) window.museMulti.checkForUpdates();
 };
 document.addEventListener('keydown', (e) => {

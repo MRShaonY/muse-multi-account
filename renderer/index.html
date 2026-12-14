@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Muse Multi — v1.0.13</title>
+<title>Muse Multi — v1.0.14</title>
 <link rel="stylesheet" href="styles.css" />
 </head>
 <body data-theme="dark">
@@ -12,7 +12,7 @@
      companion/scheduler until login succeeds. -->
 <div id="authOverlay">
   <div class="auth-box">
-    <div class="brand auth-brand">Muse <span>Multi</span><small>v1.0.13 · Windows</small></div>
+    <div class="brand auth-brand">Muse <span>Multi</span><small>v1.0.14 · Windows</small></div>
     <h2 id="authTitle">Log in</h2>
     <p id="authSub">Enter your login to open Muse Multi.</p>
     <label id="authIdLabel" for="authId">Login ID</label>
@@ -44,7 +44,7 @@
 </div>
 
 <aside id="sidebar">
-  <div class="brand">Muse <span>Multi</span><small>v1.0.13 · Windows</small></div>
+  <div class="brand">Muse <span>Multi</span><small>v1.0.14 · Windows</small></div>
   <div class="search-row"><input id="searchBox" type="search" placeholder="Search accounts…" /></div>
   <div class="side-label"><span data-i18n="accounts">Accounts</span> · <span id="accCount">10</span></div>
   <div id="accountList"></div>
@@ -76,6 +76,7 @@
     <button id="goToAllow">Bring to front</button>
     <button id="snoozeBtn">Snooze 10 min</button>
   </div>
+  <div id="updateBanner" class="hidden"><span id="updateBannerText"></span><button id="updateBannerCancel">Cancel</button></div>
   <div id="queueStrip" class="hidden"><span class="queue-label">Waiting for Allow</span><div id="allowQueue"></div></div>
   <section id="grid"></section>
 </main>
@@ -151,7 +152,8 @@
       <section>
         <h3>App</h3>
         <div class="row"><span id="loggedInAs"></span></div>
-        <label class="check"><input type="checkbox" id="autoDownloadUpdatesOn" checked /> <span data-i18n="autoDownloadUpdates">Download updates automatically (restart only when I click)</span></label>
+        <label class="check"><input type="checkbox" id="autoDownloadUpdatesOn" checked /> <span data-i18n="autoDownloadUpdates">Download updates automatically (in background)</span></label>
+        <label class="check"><input type="checkbox" id="autoInstallUpdatesOn" checked /> <span data-i18n="autoInstallUpdates">Install updates automatically (restart by itself)</span></label>
         <div class="row"><button id="checkUpdateBtn">Check for updates</button><span id="updateStatus"></span></div>
         <div class="row"><button id="popoutBtn">Pop out current account (2nd monitor)</button></div>
         <div class="row"><button id="nextBtn">Next account →</button><span class="hint">Shortcuts: Ctrl+1…9 switch · Esc back to grid</span></div>

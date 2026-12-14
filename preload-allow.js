@@ -54,10 +54,27 @@ const APPROVE_SELECTOR = 'button, [role="button"], input[type="button"], input[t
 const REVIEW_SELECTOR = 'button, [role="button"], a, input[type="button"], input[type="submit"]';
 
 // The control's own label: visible text, aria-label, title, or the value
-// of an <input> button (inputs have no innerText). Never textContent —
-// a wrapping element's textContent would include message text.
+// of an <input> button (inputs have no innerText). textContent is only a
+// fallback for the control's OWN text (v1.0.14): innerText needs rendered
+// layout, which Chromium may defer while the window is occluded or
+// minimized — exactly when detection used to lag minutes behind. The
+// short-label matcher below still rejects anything that is not a short
+// approval label, so a wrapping element's message text cannot match.
 function textsOf(el) {
-  return [el.innerText, el.getAttribute('aria-label'), el.getAttribute('title'), el.value];
+  return [el.innerText, el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.value];
+}
+
+// Is the control actually rendered? offsetParent is null for
+// position:fixed elements (approval cards are often fixed overlays) and
+// can be stale while occluded, so use client rects + computed style.
+function isRendered(el) {
+  try {
+    if (!el.getClientRects || el.getClientRects().length === 0) return false;
+    const cs = el.ownerDocument && el.ownerDocument.defaultView
+      ? el.ownerDocument.defaultView.getComputedStyle(el) : null;
+    if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return false;
+    return true;
+  } catch { return true; }
 }
 
 // v1.0.13 false positive (user log 2026-12-14): Muse 3 kept detecting
@@ -81,7 +98,7 @@ function isApprovalLabel(s) {
 // Strict: returns the matched label, or '' when this is not a clickable
 // approval control of the given kind.
 function matchesKind(el, kind) {
-  if (!el || el.offsetParent === null) return ''; // hidden
+  if (!el || !isRendered(el)) return ''; // not rendered
   for (const v of textsOf(el)) {
     const t = (v || '').trim().replace(/\s+/g, ' ').toLowerCase();
     if (kind === 'review') {
@@ -154,9 +171,30 @@ function scanKind(kind) {
   return hit;
 }
 
+let scanTimer = null;
+let lastScanAt = 0;
+// Coalesce mutation bursts into at most one scan per 400ms (trailing).
+// A streaming chat mutates constantly; scanning the whole DOM on every
+// mutation batch wastes renderer CPU and can starve the very detection
+// it feeds. 400ms keeps card detection effectively instant.
+function scheduleScan() {
+  if (scanTimer) return;
+  const wait = Math.max(0, 400 - (Date.now() - lastScanAt));
+  scanTimer = setTimeout(() => { scanTimer = null; scan(); }, wait);
+}
+
 function scan() {
   const now = Date.now();
-  if (now - lastSent < 5000) return; // throttle: max 1 alert per 5s per view
+  lastScanAt = now;
+  if (now - lastSent < 5000) {
+    // Alert throttle: max 1 alert per 5s per view — but retry right when
+    // the window opens instead of waiting for the next mutation/interval,
+    // so a card that appears inside the window is not delayed further.
+    if (!scanTimer) {
+      scanTimer = setTimeout(() => { scanTimer = null; scan(); }, 5000 - (now - lastSent) + 50);
+    }
+    return;
+  }
   // Approve first: if an Approve button is already visible, go straight
   // to it instead of opening the Review detail.
   let hit = scanKind('approve');
@@ -167,7 +205,10 @@ function scan() {
   }
   if (hit) {
     lastSent = now;
-    ipcRenderer.send('allow-detected', { kind, text: hit.label, fingerprint: hit.fingerprint });
+    ipcRenderer.send('allow-detected', {
+      kind, text: hit.label, fingerprint: hit.fingerprint,
+      vis: document.visibilityState || 'unknown',
+    });
     return;
   }
   // ROUND 5 — defensive cleanup: after an approval is granted, the
@@ -196,10 +237,31 @@ function scan() {
 // Account id is injected by main via URL query? Fallback: main sets it
 // through webContents.executeJavaScript after load. If it is 0, main.js
 // maps the sender webContents to its account - see note in README.
-const obs = new MutationObserver(() => scan());
+// v1.0.14 delayed-detection fix (user log 2026-12-14: 3rd approval card
+// detected ~4m45s late while the app was background/occluded, then
+// auto-allowed in 3s). Detection must not depend on the window being
+// visible or focused:
+//   - main.js creates tile views with backgroundThrottling:false, so
+//     Chromium does not throttle this page's timers or freeze it while
+//     occluded/minimized;
+//   - the MutationObserver is the primary trigger (event-driven, not a
+//     timer) and observes documentElement, so it survives a body swap
+//     and covers portal containers appended anywhere in the tree;
+//   - a 3s interval remains as backstop;
+//   - visibility/focus/pageshow trigger an immediate scan, so anything
+//     that appeared while hidden is caught the moment the page wakes.
+const obs = new MutationObserver(() => scheduleScan());
+let started = false;
 function start() {
-  obs.observe(document.body, { childList: true, subtree: true, attributes: false });
+  if (started) return;
+  started = true;
+  const root = document.documentElement || document.body;
+  if (root) obs.observe(root, { childList: true, subtree: true, attributes: false });
   setInterval(scan, 3000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) scan(); });
+  window.addEventListener('focus', scan);
+  window.addEventListener('pageshow', scan);
+  scan();
 }
-if (document.body) start();
+if (document.documentElement) start();
 else document.addEventListener('DOMContentLoaded', start);

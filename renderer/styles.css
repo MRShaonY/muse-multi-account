@@ -78,6 +78,9 @@ body[data-theme="light"] #updateBtn.upd-error { background: var(--amber); color:
 /* ---------- Allow banner + queue strip ---------- */
 #alertBanner { background: var(--amber); color: #111; padding: 9px 14px; font-weight: 700; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; flex-shrink: 0; }
 #alertBanner.hidden { display: none; }
+#updateBanner { background: var(--accent, #7c5cff); color: #fff; padding: 9px 14px; font-weight: 700; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; flex-shrink: 0; }
+#updateBanner.hidden { display: none; }
+#updateBanner button { background: #fff; color: #111; border: 0; padding: 6px 12px; border-radius: 7px; cursor: pointer; font-weight: 600; }
 #alertBanner button { background: #111; color: #fff; border: 0; padding: 6px 12px; border-radius: 7px; cursor: pointer; font-weight: 600; }
 #queueStrip { display: flex; align-items: center; gap: 10px; padding: 8px 14px; background: #171a21; border-bottom: 1px solid #20242e; font-size: 13px; flex-shrink: 0; overflow-x: auto; }
 body[data-theme="light"] #queueStrip { background: #fff; border-color: #e2e5ea; }

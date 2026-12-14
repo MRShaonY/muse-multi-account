@@ -12,6 +12,8 @@ contextBridge.exposeInMainWorld('museMulti', {
   toggleSleep: (v) => ipcRenderer.send('toggle-sleep', v),
   toggleEventRecording: (v) => ipcRenderer.send('toggle-event-recording', v),
   toggleAutoDownloadUpdates: (v) => ipcRenderer.send('toggle-auto-download-updates', v),
+  toggleAutoInstallUpdates: (v) => ipcRenderer.send('toggle-auto-install-updates', v),
+  cancelAutoInstall: () => ipcRenderer.send('cancel-auto-install'),
   simulateAllow: (id) => ipcRenderer.send('simulate-allow', id),
   reloadAccount: (id) => ipcRenderer.send('reload-account', id),
   manualApprove: (id) => ipcRenderer.send('manual-approve', id),

@@ -1,6 +1,6 @@
-# Muse Multi — Handover for any Muse agent (v1.0.13, Windows)
+# Muse Multi — Handover for any Muse agent (v1.0.14, Windows)
 
-Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.13. 10+ Muse accounts in one window behind one mandatory login, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
+Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.14. 10+ Muse accounts in one window behind one mandatory login, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
 
 ## Single source of truth
 - GitHub private repo (user chose GitHub, 2026-12-09). Proposed name: **`muse-multi-account`**. Repo does NOT exist yet — see README "GitHub setup" for the exact steps. This folder is the repo root.
@@ -367,3 +367,25 @@ User log (2026-12-14, three failed applies v1.0.11 -> v1.0.12): apply starts, ba
 - node --check all JS; fresh asar verified in /tmp (1.0.13, PowerShell generator + matcher present, placeholder config, source package.json intact). Sign step fails on VM after pack as before; portable zip is the deliverable. No pwsh on VM, so the PowerShell script is content-asserted + reviewed, not syntax-checked by PowerShell itself.
 - Deliverables: Muse-Multi-Setup-1.0.13-firebase.zip (real config beside exe verified inside, never in GitHub — user extracts over his folder once, app closed, because installed 1.0.11/1.0.12 apply is broken), Muse-Multi-Setup-1.0.13.zip (PLAIN release asset, placeholder config verified — parent publishes release v1.0.13), source zip.
 - Next release after 1.0.13 is the end-to-end proof of the PowerShell apply on his PC.
+
+## Version 1.0.14 (2026-12-14) — background auto-allow fix + force update (zero clicks)
+
+Evidence (user log 2026-12-14, v1.0.13): three consecutive real approvals on Muse 1 all auto-allowed (Review->Approve, 3s delay) and returned to chat each time, but detection of the 3rd card lagged ~4m45s (card ~08:55Z, detected 08:59:33Z, auto-allowed in 3s) while he messaged from web — app background/occluded. REQUIREMENT (user, restated 2026-12-14 15:02): even while he works in Chrome or another app, Muse Multi running in the background must keep working and auto-allow by itself — window minimized to taskbar, fully covered, and unfocused; detection + auto-allow + return-to-chat must not depend on focus/visibility.
+
+### Background fix
+- Tile WebContentsViews, pop-out window and main window created with `webPreferences.backgroundThrottling: false`; layoutViews() re-asserts false for shown tiles and no longer throttles shown tiles while Settings is open (bounds-hidden only). Throttling remains for not-shown/failed/sleeping tiles (documented: background accounts do not auto-allow).
+- Preload: MutationObserver on documentElement (survives body swap, covers portals), scans coalesced to max 1 per 400ms, 3s interval backstop, immediate scan on visibilitychange/focus/pageshow, alert throttle 5s with scheduled retry at window open. Rendered check = getClientRects + computed display/visibility (offsetParent is null for fixed cards); label fallback to control's own textContent when innerText layout is deferred while occluded. Main-process injected matchers synced (clickControl/clickApproval/pageState/clickReturnControl/listVisibleButtons/fillComposer).
+- allow-detected log line now carries `[window: focused|unfocused/covered|minimized|hidden; page: visible|hidden]`.
+- Scan cost: <=1 DOM scan/400ms/tile + 3s backstop; alerts <=1/5s/tile.
+
+### Force update (user decision 2026-12-14 15:03, supersedes restart-on-click)
+- Staged update installs + restarts AUTOMATICALLY after 10s grace countdown (env MUSE_MULTI_AUTO_INSTALL_DELAY_MS test hook) shown on update control + main-screen banner + auth button: "Updating to vX.Y.Z in Ns — Cancel". Cancel postpones to next check cycle / next launch; ready button remains for manual restart. Works pre-login and inside, background/minimized.
+- Restart defers while auto-allow countdown/click/return-to-chat in progress (pendingCountdowns + new allowClickInProgress + returnInProgress), max ~60s then proceeds. VM test caught restart firing mid-click (countdown entry deleted before click finished) — fixed: entry stays until finishAutoAllow completes; manualApprove tracked too.
+- Settings toggle "Install updates automatically (restart by itself)" default ON, persisted (autoInstallUpdates); OFF = previous ready-button behavior. Auto-download toggle unchanged.
+- Failure honesty unchanged; one automatic attempt per staged version per launch (autoInstallAttempted set + install-failed guard); no tight retry loop.
+- Updating TO 1.0.14 from 1.0.13 still needs his Restart click (force behavior arrives in 1.0.14); 1.0.14 is the PowerShell-apply end-to-end proof. From 1.0.14 onward zero clicks.
+
+### Testing (VM Xvfb+CDP, fake-Muse; real Windows occlusion/apply + muse.ai unproven — user PC is the proof)
+- Harness /tmp/mm114-test/harness.js: 24/24 PASS. Login gate (no tile loads pre-login), tiles together, update control visible, long Bangla label never detected, hidden-page timer probe (500ms interval ticked 6x/3.2s), card detected+auto-allowed+returned without refocus, Approve clicked, second consecutive cycle. Force-update: countdown pre-login, staged 9.9.9 auto-installed+relaunched no click, install replaced, firebase-config preserved; Cancel postpones past grace, ready button remains; toggle OFF ready-only; pending allow finished before restart; bad-marker apply rolled back, next launch install-failed honest, no retry loop.
+- Caveat: Electron CDP has no Browser.getWindowForTarget / Emulation.setPageVisibilityOverride on this build, so true minimize could not be driven in VM; hidden behavior proven via timer probe + detection path + backgroundThrottling:false in source (3 creation sites). Real minimized/covered behavior proven on user PC.
+- node --check all JS. Deliverables below; parent publishes release v1.0.14 (do not publish from build agent).
