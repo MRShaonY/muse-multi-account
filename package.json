@@ -21,7 +21,8 @@
       "firebase-config.json",
       "updater.js",
       "updater-apply.js",
-      "diagnostics.js"
+      "diagnostics.js",
+      "ui-update.js"
     ],
     "mac": {
       "category": "public.app-category.productivity",
@@ -66,7 +67,7 @@
   "dependencies": {
     "electron-updater": "^6.3.0"
   },
-  "description": "Muse Multi v1.0.20 \u2014 many Muse accounts in one Windows window, split-screen grid 1 / 4 / 6 / 9, priority + Allow brings to front, per-account Always Allow with 3/4/5s delay, cloud profile sync (Firebase, optional), Chrome + Mobile Live Companions, auto-update",
+  "description": "Muse Multi v1.0.22 \u2014 many Muse accounts in one Windows window, split-screen grid 1 / 4 / 6 / 9, priority + Allow brings to front, per-account Always Allow with 3/4/5s delay, cloud profile sync (Firebase, optional), Chrome + Mobile Live Companions, auto-update",
   "devDependencies": {
     "electron": "^32.0.0",
     "electron-builder": "^25.0.0"
@@ -78,7 +79,8 @@
     "build:mac": "electron-builder --mac --arm64 --x64",
     "build:win": "electron-builder --win --x64",
     "pack": "electron-builder --dir --win --x64",
-    "start": "electron ."
+    "start": "electron .",
+    "make-ui-bundle": "node scripts/make-ui-bundle.js"
   },
-  "version": "1.0.21"
+  "version": "1.0.22"
 }

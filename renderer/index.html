@@ -83,6 +83,7 @@
     <button id="snoozeBtn">Snooze 10 min</button>
   </div>
   <div id="updateBanner" class="hidden"><span id="updateBannerText"></span><button id="updateBannerCancel">Cancel</button></div>
+  <div id="uiToast" class="hidden" role="status"></div>
   <div id="queueStrip" class="hidden"><span class="queue-label">Waiting for Allow</span><div id="allowQueue"></div></div>
   <section id="grid"></section>
 </main>
@@ -177,6 +178,9 @@
         <div class="row"><span id="loggedInAs"></span></div>
         <label class="check"><input type="checkbox" id="autoDownloadUpdatesOn" checked /> <span data-i18n="autoDownloadUpdates">Download updates automatically (in background)</span></label>
         <label class="check"><input type="checkbox" id="autoInstallUpdatesOn" checked /> <span data-i18n="autoInstallUpdates">Install updates automatically (restart by itself)</span></label>
+        <label class="check"><input type="checkbox" id="instantUiUpdatesOn" checked /> <span data-i18n="instantUiUpdates">Instant UI updates (no restart)</span></label>
+        <p class="hint" data-i18n="instantUiHint">Small UI changes (layout, buttons, text) arrive inside the app without restarting. Bigger engine updates still install and restart by themselves, with no login.</p>
+        <div class="row"><span class="hint" id="uiVersionInfo"></span></div>
         <div class="row"><button id="checkUpdateBtn">Check for updates</button><span id="updateStatus"></span></div>
         <div class="row"><button id="popoutBtn">Pop out current account (2nd monitor)</button></div>
         <div class="row"><button id="nextBtn">Next account →</button><span class="hint">Shortcuts: Ctrl+1…9 switch · Esc back to grid</span></div>

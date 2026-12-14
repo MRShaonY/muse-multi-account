@@ -651,3 +651,69 @@ Fix: single source of truth = `app.getVersion()` (package.json).
   debounce after a failed check; in-flight guard prevents duplicates.
   Force flow/guards unchanged (download, 10s cancel, silent NSIS,
   heartbeat, stay open with plain reason on failure, resume no-login).
+
+
+## Version 1.0.22 (2026-12-14) — restart-free UI updates (remote UI bundle)
+
+User requirement: minor updates (UI/layout/buttons/text/small features)
+must appear inside the app WITHOUT restart or reinstall, like
+server-driven apps. Engine/main-process changes still force-update
+(silent NSIS, restart, no login). First install of 1.0.22 itself still
+needs the normal auto update once; restart-free applies after that.
+
+### Design
+- New `ui-update.js` (in build files): manifest parse/validate
+  {uiVersion, minAppVersion, sha256, size, notes}, semver compare,
+  fixed-pattern own-repo asset URLs (constructed app-side from latest
+  tag via github.com redirect route, same as updater; manifest can
+  never redirect elsewhere), size+SHA-256 exact verify, own ZIP reader
+  (stored+deflate) with whitelist html/js/css/png/svg/woff2, traversal
+  guard, caps (50 entries, 2MB/entry, 5MB total), required
+  index.html/renderer.js/styles.css. Storage userData/ui-bundle/
+  <uiVersion>/ + active.json pointer (previous kept for rollback),
+  staging userData/ui-bundle-staging/. Test hook
+  MUSE_MULTI_UI_MANIFEST_URL (mock server only).
+- UI-only publishing: upload new ui-bundle-<uiVersion>.zip +
+  ui-manifest.json as assets on the CURRENT latest release (assets are
+  mutable, no new tag) so the engine updater still sees its own
+  version as latest and never force-restarts for a UI change. Normal
+  engine releases carry a fresh bundle matching their renderer
+  (initial bundle uiVersion 1.0.22 = first check no-op).
+- main.js: instantUiUpdates setting (default ON, state + Firebase
+  profile sync), resolveActiveUi at startup (cached bundle wins only
+  if valid/compatible and not older than app; else bundled fallback),
+  shell loads from bundle or bundled renderer, checkUiUpdate rides
+  every engine-check trigger (start/login/online/focus/30min/manual),
+  hot-swap reloads ONLY shell (tiles are separate WebContentsViews,
+  login/layout/selection preserved via state re-push), defer while
+  shell typing (renderer reports via shell-typing IPC) or countdown/
+  click in progress (max 30s, logged), shell-ready ack with 10s
+  timeout -> rollback to previous/bundled, did-fail-load rollback,
+  toast via ui-updated IPC + lastUiUpdate in state, toggle OFF =
+  bundled UI only + no checks. Logs [ui-update]; counters
+  ui_update_check/downloaded/applied/failed/rollback (events.js,
+  Usage report Update group); diagnostics doc + Settings show app
+  version + UI version/source.
+- Renderer: Settings App toggle + hint + version line (EN/বাংলা/Mixed),
+  #uiToast, shellReady ack, typing report. Preload: toggleInstantUi
+  Updates/shellReady/shellTyping/onUiUpdated. Future bundles MUST keep
+  calling shellReady or they roll back by design.
+- Tooling: scripts/make-ui-bundle.js + `npm run make-ui-bundle`
+  (deterministic zip: fixed timestamps, deflate, CRC32 in ui-update.js).
+
+### Testing (VM)
+- Unit 15/15: semver, manifest parse/reject, URL pattern, zip
+  roundtrip, traversal/whitelist/missing guards, mock-server
+  checkAndStage good/up-to-date/minApp gate/hash-tamper/corrupt,
+  active pointer, counters, diagnostics uiVersion, sync field,
+  main markers/partitions.
+- Electron Xvfb harness PASS: fake Muse + fake manifest server,
+  login, publish UI 1.0.23 -> shell hot-swap, toast shown, login
+  preserved, tile marker + server hit count unchanged (tile NOT
+  reloaded); typing defer (1.0.24 waited, applied after typing
+  stopped); tampered hash rejected keeping 1.0.24; toggle OFF back to
+  bundled + blocks 1.0.26. Rollback harness PASS: no-ack bundle
+  rolled back to bundled UI, login preserved.
+- Caveat: real GitHub asset download + real Windows remain user-PC
+  proofs. Parent publishes ONLY with user permission; release assets
+  must include EXE + zip + ui-bundle-1.0.22.zip + ui-manifest.json.

@@ -14,6 +14,7 @@ const { buildProfile, sanitizeProfile, validUsername } = require('./sync'); // p
 const updater = require('./updater'); // in-app update via GitHub Releases (v1.0.6+)
 const eventCounts = require('./events'); // v1.0.10 daily usage counters + analysis report
 const diagLog = require('./diagnostics'); // v1.0.16 sanitized log auto-upload
+const uiUpdate = require('./ui-update'); // v1.0.22 restart-free UI bundle
 
 // Test hook (VM fake-Muse server); unset in normal use.
 const MUSE_URL = process.env.MUSE_MULTI_URL || 'https://muse.ai';
@@ -94,6 +95,18 @@ let autoInstallUpdates = true; // v1.0.14: install + restart by itself too (user
 let uploadDiagnostics = true; // v1.0.16: sanitized log tail auto-uploads to Firebase diagnostics/{uid}
 let approvalSweep = true; // v1.0.20: periodic Approval/Activity sweep backup (user request)
 let approvalSweepMinutes = 2; // 1 | 2 | 5
+let instantUiUpdates = true; // v1.0.22: restart-free UI bundle updates (kill switch in Settings)
+// v1.0.22 UI bundle state: bundled renderer counts as UI = app version;
+// a cached bundle in userData/ui-bundle/<uiVersion> wins when valid.
+let activeUiVersion = null; // null until resolved at window creation
+let activeUiSource = 'bundled'; // 'bundled' | 'bundle'
+let lastUiUpdate = null; // { version, at } for the toast after hot-swap
+let uiCheckInFlight = false;
+let shellTyping = false; // renderer reports focused input with text
+let shellSwapPending = null; // { version, since, timer }
+let shellAckTimer = null;
+const UI_SWAP_DEFER_MAX_MS = Number(process.env.MUSE_MULTI_UI_DEFER_MAX_MS) || 30000; // test hook
+const UI_ACK_TIMEOUT_MS = Number(process.env.MUSE_MULTI_UI_ACK_MS) || 10000; // test hook
 let tileScanLatest = {}; // v1.0.16 id -> { at, line, indicator, ... } latest tile-scan evidence
 let diagUploadStatus = '';
 let diagLastUploadAt = 0;
@@ -395,7 +408,7 @@ function consumeResumeToken() {
 function currentProfile() {
   return buildProfile({
     accounts: ACCOUNTS, alwaysAllow: [...alwaysAllow], autoFront, delays,
-    approvalSweep, approvalSweepMinutes,
+    approvalSweep, approvalSweepMinutes, instantUiUpdates,
     language, layout, pinnedSets, priorityMode, priorityOrder,
     sleepInactive, soundOn, starred: [...starred], templates, theme,
     userId: firebaseSession ? firebaseSession.uid : loginId,
@@ -424,6 +437,7 @@ function applyDownloadedProfile(profile) {
   autoFront = clean.autoFront !== false;
   if (typeof clean.approvalSweep === 'boolean') approvalSweep = clean.approvalSweep;
   if ([1, 2, 5].includes(clean.approvalSweepMinutes)) approvalSweepMinutes = clean.approvalSweepMinutes;
+  if (typeof clean.instantUiUpdates === 'boolean') instantUiUpdates = clean.instantUiUpdates;
   soundOn = clean.soundOn !== false;
   sleepInactive = !!clean.sleepInactive;
   if (clean.language) language = clean.language;
@@ -861,6 +875,7 @@ function applyStateObject(s) {
   if (typeof s.uploadDiagnostics === 'boolean') uploadDiagnostics = s.uploadDiagnostics;
   if (typeof s.approvalSweep === 'boolean') approvalSweep = s.approvalSweep;
   if ([1, 2, 5].includes(s.approvalSweepMinutes)) approvalSweepMinutes = s.approvalSweepMinutes;
+  if (typeof s.instantUiUpdates === 'boolean') instantUiUpdates = s.instantUiUpdates;
   // v1.0.5: the old optional PIN is gone (superseded by the mandatory
   // login gate). A pinHash left in an older state file is simply ignored
   // here and dropped on the next save; accounts/settings are untouched.
@@ -895,7 +910,7 @@ function saveState() {
     const data = JSON.stringify({
       activity, alwaysAllow: [...alwaysAllow], autoFront, delays, history,
       language, layout, pinnedSets, priorityMode, priorityOrder,
-      autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
+      autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, instantUiUpdates, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
     }, null, 2);
     const tmp = statePath() + '.tmp';
     fs.writeFileSync(tmp, data);
@@ -947,7 +962,7 @@ function statePayload() {
       auth: authPayload(), delays: {}, focusedId, history: [], language, layout,
       needsAllow: [], noButton: {}, pinnedSets: { A: null, B: null, C: null },
       priorityMode, priorityOrder: [], queue: [], scheduled: [], sleepInactive,
-      autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, soundOn, starred: [], templates: [], theme, update: updateState, usageReport: null, version: app.getVersion(), viewLoad: {}, diagnostics: { logPath: '', recentLog: [], tileScan: {}, uploadStatus: '' },
+      autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, instantUiUpdates, soundOn, starred: [], templates: [], theme, update: updateState, usageReport: null, version: app.getVersion(), uiVersion: currentUiVersion(), uiSource: activeUiSource, lastUiUpdate, viewLoad: {}, diagnostics: { logPath: '', recentLog: [], tileScan: {}, uploadStatus: '', ui: uiDiagnostics() },
     };
   }
   return {
@@ -958,11 +973,12 @@ function statePayload() {
     needsAllow: ACCOUNTS.filter(a => a.needsAllow).map(a => a.id),
     noButton,
     pinnedSets, priorityMode, priorityOrder, queue: queue.map(q => ({ at: q.at, id: q.id, snoozedUntil: q.snoozedUntil })),
-    autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
+    autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, instantUiUpdates, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
     update: updateState,
     usageReport: usageReportPayload(),
     version: app.getVersion(),
-    diagnostics: { install: installInfo(), logPath: logFilePath(), recentLog: recentLogLines.slice(-30), tileScan: tileScanLatest, uploadStatus: diagUploadStatus },
+    uiVersion: currentUiVersion(), uiSource: activeUiSource, lastUiUpdate,
+    diagnostics: { install: installInfo(), logPath: logFilePath(), recentLog: recentLogLines.slice(-30), tileScan: tileScanLatest, uploadStatus: diagUploadStatus, ui: uiDiagnostics() },
     viewLoad: Object.fromEntries([...viewLoad.entries()].map(([id, v]) => [id, { certInfo: v.certInfo, error: v.error, lastError: v.lastError, status: v.status, url: v.url }])),
   };
 }
@@ -1100,6 +1116,161 @@ let appEntered = false;
 // Muse session is touched, the companion serves nothing. (The update
 // checker is the one exception since v1.0.9: it starts at app startup
 // so an available update shows on the login screen itself.)
+
+// ------------------------------------------------- instant UI updates
+// v1.0.22 (user requirement 2026-12-14): minor UI updates appear inside
+// the app with NO restart/reinstall. The renderer ships as a verified
+// bundle (ui-update.js); hot-swap reloads ONLY this shell window —
+// Muse tiles are separate WebContentsViews and keep login/state.
+// Engine/main-process changes still use the force update below.
+function currentUiVersion() { return activeUiVersion || app.getVersion(); }
+function uiDiagnostics() {
+  return { appVersion: app.getVersion(), uiVersion: currentUiVersion(), source: activeUiSource, instantUiUpdates };
+}
+function bundledShellPath() { return path.join(__dirname, 'renderer', 'index.html'); }
+function shellIndexPath() {
+  if (activeUiSource === 'bundle' && activeUiVersion) {
+    return path.join(uiUpdate.bundleDir(app.getPath('userData'), activeUiVersion), 'index.html');
+  }
+  return bundledShellPath();
+}
+// Decide bundled vs cached bundle at startup. A bundle older than the
+// app (engine updated past it) or invalid/incompatible is ignored —
+// the bundled renderer is always the safe fallback.
+function resolveActiveUi() {
+  activeUiVersion = app.getVersion();
+  activeUiSource = 'bundled';
+  if (!instantUiUpdates) return;
+  const pointer = uiUpdate.readActive(app.getPath('userData'));
+  if (!pointer) return;
+  if (!uiUpdate.isNewer(pointer.uiVersion, app.getVersion())
+      && pointer.uiVersion !== app.getVersion()) {
+    logEvent('ui-update', null, `cached UI ${pointer.uiVersion} is older than app ${app.getVersion()} — using bundled UI`);
+    return;
+  }
+  const dir = uiUpdate.bundleDir(app.getPath('userData'), pointer.uiVersion);
+  if (!uiUpdate.validateBundleDir(dir, pointer.uiVersion, app.getVersion())) {
+    logEvent('ui-update', null, `cached UI bundle ${pointer.uiVersion} invalid/incompatible — using bundled UI (rollback)`);
+    recordEvent('ui_update_rollback');
+    return;
+  }
+  activeUiVersion = pointer.uiVersion;
+  activeUiSource = 'bundle';
+  logEvent('ui-update', null, `using cached UI bundle ${pointer.uiVersion} (app ${app.getVersion()})`);
+}
+function loadShell() {
+  if (!win) return;
+  settingsOpen = false; // fresh shell starts with Settings closed
+  win.loadFile(shellIndexPath());
+}
+function shellBusyReason() {
+  if (shellTyping) return 'typing in the shell';
+  if (pendingCountdowns.size) return 'auto-allow countdown running';
+  if (allowClickInProgress.size) return 'allow click in progress';
+  return null;
+}
+function scheduleShellSwap(version) {
+  if (shellSwapPending && shellSwapPending.version === version) return;
+  if (shellSwapPending) clearTimeout(shellSwapPending.timer);
+  shellSwapPending = { version, since: Date.now(), timer: null, deferLogged: false };
+  const tick = () => {
+    if (!shellSwapPending || shellSwapPending.version !== version) return;
+    const busy = shellBusyReason();
+    const waited = Date.now() - shellSwapPending.since;
+    if (busy && waited < UI_SWAP_DEFER_MAX_MS) {
+      if (!shellSwapPending.deferLogged) {
+        shellSwapPending.deferLogged = true;
+        logEvent('ui-update', null, `UI ${version} ready — swap deferred (${busy})`);
+      }
+      shellSwapPending.timer = setTimeout(tick, 2000);
+      return;
+    }
+    shellSwapPending = null;
+    doShellSwap(version);
+  };
+  tick();
+}
+let shellAckWait = null; // { version, previousVersion, previousSource }
+function doShellSwap(version) {
+  const previousVersion = currentUiVersion();
+  const previousSource = activeUiSource;
+  uiUpdate.writeActive(app.getPath('userData'), {
+    uiVersion: version, previousUiVersion: previousVersion, appliedAt: new Date().toISOString(),
+  });
+  activeUiVersion = version;
+  activeUiSource = 'bundle';
+  shellAckWait = { version, previousVersion, previousSource };
+  logEvent('ui-update', null, `hot-swapping shell to UI ${version} (tiles untouched, no restart)`);
+  loadShell();
+  clearTimeout(shellAckTimer);
+  shellAckTimer = setTimeout(() => {
+    if (shellAckWait && shellAckWait.version === version) {
+      rollbackShell(`UI ${version} shell did not acknowledge within ${Math.round(UI_ACK_TIMEOUT_MS / 1000)}s`);
+    }
+  }, UI_ACK_TIMEOUT_MS);
+}
+function rollbackShell(reason) {
+  const wait = shellAckWait;
+  shellAckWait = null;
+  clearTimeout(shellAckTimer);
+  recordEvent('ui_update_rollback');
+  recordEvent('ui_update_failed');
+  logEvent('ui-update', null, `${reason} — rolling back to previous UI`);
+  const prev = wait && wait.previousSource === 'bundle' ? wait.previousVersion : null;
+  const dir = prev ? uiUpdate.bundleDir(app.getPath('userData'), prev) : null;
+  if (prev && uiUpdate.validateBundleDir(dir, prev, app.getVersion())) {
+    activeUiVersion = prev;
+    activeUiSource = 'bundle';
+    uiUpdate.writeActive(app.getPath('userData'), {
+      uiVersion: prev, previousUiVersion: wait.version, appliedAt: new Date().toISOString(), rollback: true,
+    });
+  } else {
+    activeUiVersion = app.getVersion();
+    activeUiSource = 'bundled';
+  }
+  loadShell();
+  pushState();
+}
+function onShellReady() {
+  if (!shellAckWait) return;
+  const { version } = shellAckWait;
+  shellAckWait = null;
+  clearTimeout(shellAckTimer);
+  lastUiUpdate = { version, at: new Date().toISOString() };
+  recordEvent('ui_update_applied');
+  logEvent('ui-update', null, `UI updated to ${version} — no restart needed (app ${app.getVersion()})`);
+  if (win) win.webContents.send('ui-updated', lastUiUpdate);
+  pushState();
+  layoutViews();
+}
+async function checkUiUpdate(reason) {
+  if (!instantUiUpdates || uiCheckInFlight) return;
+  uiCheckInFlight = true;
+  try {
+    recordEvent('ui_update_check');
+    const res = await uiUpdate.checkAndStage({
+      userData: app.getPath('userData'),
+      appVersion: app.getVersion(),
+      currentUiVersion: currentUiVersion(),
+      latestUrl: process.env.MUSE_MULTI_UPDATE_LATEST || undefined,
+    });
+    if (res.status === 'up-to-date') {
+      logEvent('ui-update', null, `UI up to date (${currentUiVersion()}) [${reason || 'check'}]`);
+    } else if (res.status === 'incompatible') {
+      logEvent('ui-update', null, `UI ${res.manifest.uiVersion} needs app ${res.manifest.minAppVersion} (running ${app.getVersion()}) — waiting for engine update`);
+    } else if (res.status === 'staged') {
+      recordEvent('ui_update_downloaded');
+      logEvent('ui-update', null, `UI bundle ${res.manifest.uiVersion} downloaded + SHA-256 verified — applying without restart`);
+      scheduleShellSwap(res.manifest.uiVersion);
+    }
+  } catch (e) {
+    recordEvent('ui_update_failed');
+    logEvent('ui-update', null, `UI update check failed (${reason || 'check'}): ${(e && e.message) || e} — keeping current UI ${currentUiVersion()}`);
+  } finally {
+    uiCheckInFlight = false;
+  }
+}
+
 function enterApp() {
   if (appEntered) return;
   appEntered = true;
@@ -1128,6 +1299,7 @@ function enterApp() {
 }
 function createWindow() {
   loadState();
+  resolveActiveUi(); // v1.0.22 cached UI bundle vs bundled renderer
   loadEventStore();
   recordEvent('app_open');
   loadLoginRecord();
@@ -1153,7 +1325,7 @@ function createWindow() {
     height: 900, width: 1600,
     webPreferences: { backgroundThrottling: false, contextIsolation: true, nodeIntegration: false, preload: path.join(__dirname, 'preload-ui.js') },
   });
-  win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  win.loadFile(shellIndexPath()); // v1.0.22 bundled or cached UI bundle
   win.on('resize', layoutViews);
   win.on('focus', () => { maybeCheckUpdatesOnFocus(); }); // v1.0.17
   win.webContents.on('render-process-gone', () => recordEvent('crash_or_hang'));
@@ -1181,6 +1353,18 @@ function createWindow() {
   // First state push once the renderer is up, so the login gate renders
   // with the right mode (create vs log in, Firebase vs local) and theme.
   win.webContents.on('did-finish-load', () => { pushState(); layoutViews(); });
+  win.webContents.on('did-fail-load', (_e, code, desc, _url, isMainFrame) => {
+    if (!isMainFrame) return;
+    if (shellAckWait) { rollbackShell(`UI ${shellAckWait.version} shell failed to load (${desc || code})`); return; }
+    if (activeUiSource === 'bundle') {
+      // Cached bundle broke at startup: fall back to bundled UI once.
+      logEvent('ui-update', null, `cached UI ${activeUiVersion} failed to load (${desc || code}) — using bundled UI (rollback)`);
+      recordEvent('ui_update_rollback');
+      activeUiVersion = app.getVersion();
+      activeUiSource = 'bundled';
+      loadShell();
+    }
+  });
   win.on('close', () => { saveState(); });
 }
 
@@ -2723,6 +2907,7 @@ function buildCurrentDiagnosticsDoc() {
   } catch {}
   return diagLog.buildDiagnosticsDoc({
     version: app.getVersion(),
+    uiVersion: currentUiVersion(),
     platform: process.platform,
     lines: readLogTailLines(),
     eventSummaryToday,
@@ -3736,6 +3921,7 @@ async function checkUpdates(manual, reason) {
 }
 async function checkUpdatesInner(manual, reason) {
   lastUpdateCheckStartedAt = Date.now(); // v1.0.17 focus debounce
+  checkUiUpdate(reason || (manual ? 'manual click' : 'timer')); // v1.0.22, fire-and-forget
   logEvent('update-check-trigger', null, `check triggered by ${reason || (manual ? 'manual click' : 'timer')}`);
   // A Cancel postpones automatic install to the NEXT check cycle: this
   // check is that cycle, so the postponement expires here.
@@ -4164,6 +4350,25 @@ onApp('toggle-upload-diagnostics', (_e, value) => {
   pushState();
   if (uploadDiagnostics) uploadDiagnosticsLog('turned on');
 });
+onApp('toggle-instant-ui-updates', (_e, value) => {
+  instantUiUpdates = !!value;
+  saveState();
+  logEvent('ui-update', null, `instant UI updates ${instantUiUpdates ? 'on' : 'off'}`);
+  if (!instantUiUpdates) {
+    // Kill switch: bundled UI only, hot-swap back without restart.
+    if (shellSwapPending) { clearTimeout(shellSwapPending.timer); shellSwapPending = null; }
+    if (activeUiSource === 'bundle') {
+      activeUiVersion = app.getVersion();
+      activeUiSource = 'bundled';
+      loadShell();
+    }
+  } else {
+    resolveActiveUi();
+    if (activeUiSource === 'bundle') loadShell();
+    checkUiUpdate('toggle on');
+  }
+  pushState();
+});
 onApp('toggle-approval-sweep', (_e, value) => {
   approvalSweep = !!value;
   saveState();
@@ -4338,6 +4543,8 @@ onApp('popout-account', (_e, id) => {
 // (check-for-updates / install-update are registered above, open
 // before login since v1.0.9 — see the IPC gate comment.)
 ipcMain.handle('get-app-version', () => app.getVersion());
+ipcMain.on('ui-shell-ready', (e) => { if (win && e.sender === win.webContents) onShellReady(); });
+ipcMain.on('shell-typing', (e, value) => { if (win && e.sender === win.webContents) shellTyping = !!value; });
 ipcMain.on('network-online', () => { logEvent('network-online', null, 'renderer reported network back online'); maybeCheckUpdatesOnOnline('network back online (renderer online event)'); });
 onApp('get-companion-info', () => {
   if (win) win.webContents.send('companion-info', { port: COMPANION_PORT, token: companionToken, url: `http://localhost:${COMPANION_PORT}` });

@@ -29,6 +29,9 @@ const I18N = {
     approvalSweep: 'Periodic approval check', approvalSweepEvery: 'Check Activity/Approvals every',
     approvalSweepHint: 'Backup: every interval, each Always Allow tile briefly opens Activity/Approvals, approves anything pending, and returns to the chat it was on. Skips while you are typing in that tile.',
     recentEvents: 'Recent events (date-time | account | event)',
+    instantUiUpdates: 'Instant UI updates (no restart)',
+    instantUiHint: 'Small UI changes (layout, buttons, text) arrive inside the app without restarting. Bigger engine updates still install and restart by themselves, with no login.',
+    uiUpdatedToast: 'UI updated to {version} — no restart needed',
   },
   bn: {
     accounts: 'অ্যাকাউন্ট', priorityMode: 'Priority মোড', sets: 'সেট', autoFront: 'Allow এলে অটো সামনে আনবে',
@@ -56,6 +59,9 @@ const I18N = {
     approvalSweep: 'নির্দিষ্ট সময় পরপর approval check', approvalSweepEvery: 'Activity/Approvals check করুন প্রতি',
     approvalSweepHint: 'Backup ব্যবস্থা: নির্দিষ্ট সময় পরপর Always Allow tile নিজে Activity/Approvals খুলে pending approval থাকলে allow দিয়ে আগের chat-এ ফিরে আসবে। ওই tile-এ লিখতে থাকলে তখন যাবে না।',
     recentEvents: 'সাম্প্রতিক event (তারিখ-সময় | account | event)',
+    instantUiUpdates: 'Instant UI update (restart ছাড়া)',
+    instantUiHint: 'ছোট UI বদল (layout, button, লেখা) restart ছাড়াই অ্যাপের ভেতরে চলে আসবে। বড় engine update আগের মতোই নিজে install হয়ে restart হবে, login ছাড়া।',
+    uiUpdatedToast: 'UI update হয়ে {version} হয়েছে — restart লাগেনি',
   },
   mixed: {
     accounts: 'Accounts', priorityMode: 'Priority মোড', sets: 'Sets', autoFront: 'Allow এলে auto সামনে আনবে',
@@ -83,6 +89,9 @@ const I18N = {
     approvalSweep: 'Periodic approval check', approvalSweepEvery: 'Activity/Approvals check প্রতি',
     approvalSweepHint: 'Backup: interval পরপর Always Allow tile নিজে Activity/Approvals খুলে pending থাকলে approve দিয়ে আগের chat-এ ফিরে আসবে। Tile-এ typing করলে skip করবে।',
     recentEvents: 'Recent events (date-time | account | event)',
+    instantUiUpdates: 'Instant UI update (restart ছাড়া)',
+    instantUiHint: 'ছোট UI change (layout, button, text) restart ছাড়াই app-এর ভেতরে আসবে। বড় engine update নিজে install + restart হবে, login ছাড়া।',
+    uiUpdatedToast: 'UI updated to {version} — restart লাগেনি',
   },
 };
 const t = (key) => (I18N[state.language] || I18N.en)[key] || I18N.en[key] || key;
@@ -97,7 +106,7 @@ let state = {
   focusedId: 1, history: [], language: 'en', layout: 4, needsAllow: [],
   pinnedSets: { A: null, B: null, C: null }, priorityMode: 'hybrid', priorityOrder: [],
   queue: [], scheduled: [], sleepInactive: false, soundOn: true, starred: [], templates: [], theme: 'dark',
-  viewLoad: {}, autoDownloadUpdates: true, autoInstallUpdates: true, uploadDiagnostics: true, approvalSweep: true, approvalSweepMinutes: 2, usageReport: null, update: { status: 'idle', version: null, progress: null, message: '', lastCheckedAt: null },
+  viewLoad: {}, autoDownloadUpdates: true, autoInstallUpdates: true, uploadDiagnostics: true, approvalSweep: true, approvalSweepMinutes: 2, instantUiUpdates: true, uiVersion: null, uiSource: 'bundled', lastUiUpdate: null, usageReport: null, update: { status: 'idle', version: null, progress: null, message: '', lastCheckedAt: null },
   diagnostics: { logPath: '', recentLog: [] },
 };
 // Login gate UI state: 'create' (first run) or 'login'. Null = follow the
@@ -326,6 +335,8 @@ function renderTop() {
   $('approvalSweepOn').checked = state.approvalSweep !== false;
   $('approvalSweepMinutes').value = String(state.approvalSweepMinutes || 2);
   $('approvalSweepMinutes').disabled = state.approvalSweep === false;
+  $('instantUiUpdatesOn').checked = state.instantUiUpdates !== false;
+  $('uiVersionInfo').textContent = `App v${state.version || ''} · UI ${state.uiVersion || state.version || ''} (${state.uiSource || 'bundled'})`;
   $('uploadDiagnosticsOn').disabled = !(state.auth && state.auth.firebase);
   $('uploadDiagHint').textContent = (state.auth && state.auth.firebase) ? t('uploadDiagHint') : t('uploadDiagLocal');
   $('diagUploadStatus').textContent = (state.diagnostics && state.diagnostics.uploadStatus) || '';
@@ -489,7 +500,7 @@ function renderDiagnostics() {
   // confused every update diagnosis) + plain warning for bad locations.
   const inst = (state.diagnostics && state.diagnostics.install) || null;
   const instHtml = inst
-    ? `<div class="diag-sync">Running Muse Multi v${inst.version} from ${String(inst.installDir || '').replace(/</g, '&lt;')}${inst.writable ? '' : ' (folder not writable)'}${inst.warning ? '<br><b>' + String(inst.warning).replace(/</g, '&lt;') + '</b>' : ''}</div>`
+    ? `<div class="diag-sync">Running Muse Multi v${inst.version} · UI ${(state.diagnostics && state.diagnostics.ui && state.diagnostics.ui.uiVersion) || state.uiVersion || inst.version} (${(state.diagnostics && state.diagnostics.ui && state.diagnostics.ui.source) || 'bundled'}) from ${String(inst.installDir || '').replace(/</g, '&lt;')}${inst.writable ? '' : ' (folder not writable)'}${inst.warning ? '<br><b>' + String(inst.warning).replace(/</g, '&lt;') + '</b>' : ''}</div>`
     : '';
   box.innerHTML = instHtml + sync + `<div class="diag-head"><span>Account</span><span>URL</span><span>Load state</span><span>Last error</span></div>` + rows;
   const logBox = $('logBox');
@@ -535,7 +546,7 @@ function renderUsageDay(title, day) {
     ['App', [['Opened', 'app_open'], ['Closed', 'app_close'], ['Login ok', 'login_success'], ['Login failed', 'login_fail'], ['Logout', 'logout'], ['Update-resume login', 'update_resume_login'], ['Crashes/hangs', 'crash_or_hang']]],
     ['Tiles and accounts', [['Loaded', 'tile_load_success'], ['Load failed', 'tile_load_fail'], ['Reloads', 'tile_reload'], ['Accounts added', 'account_added'], ['Accounts removed', 'account_removed'], ['Layout changes', 'layout_changed'], ['Fullscreen in', 'fullscreen_enter'], ['Fullscreen out', 'fullscreen_exit'], ['Tile focus', 'tile_focus']]],
     ['Allow', [['Toggle ON', 'toggle_on'], ['Toggle OFF', 'toggle_off'], ['Allow All ON', 'always_allow_all_on'], ['Allow All OFF', 'always_allow_all_off'], ['Delay changes', 'delay_changed'], ['Detected', 'allow_detected'], ['Countdowns', 'countdown_started'], ['Cancelled', 'countdown_cancelled'], ['Auto-approved', 'auto_approve'], ['Manual', 'manual_approve'], ['Approve failed', 'approve_fail'], ['Click ineffective', 'click_ineffective'], ['Click retries', 'click_retry'], ['Hunts started', 'approval_hunt_start'], ['Hunts found', 'approval_hunt_success'], ['Hunts failed', 'approval_hunt_fail'], ['Sweeps started', 'approval_sweep_start'], ['Sweep approved', 'approval_sweep_approved'], ['Sweeps none', 'approval_sweep_none'], ['Sweeps aborted', 'approval_sweep_abort'], ['Return OK', 'return_to_chat_success'], ['Return failed', 'return_to_chat_fail']]],
-    ['Update', [['Checks', 'update_check'], ['Check failed', 'update_check_fail'], ['Available', 'update_available'], ['Download started', 'update_download_start'], ['Download OK', 'update_download_success'], ['Download failed', 'update_download_fail'], ['Countdowns', 'update_countdown'], ['Install started', 'update_install_start'], ['Install OK', 'update_install_success'], ['Install failed', 'update_install_fail'], ['Blocked (not writable)', 'update_blocked_not_writable'], ['Heartbeat aborts', 'heartbeat_abort']]],
+    ['Update', [['Checks', 'update_check'], ['Check failed', 'update_check_fail'], ['Available', 'update_available'], ['Download started', 'update_download_start'], ['Download OK', 'update_download_success'], ['Download failed', 'update_download_fail'], ['Countdowns', 'update_countdown'], ['Install started', 'update_install_start'], ['Install OK', 'update_install_success'], ['Install failed', 'update_install_fail'], ['Blocked (not writable)', 'update_blocked_not_writable'], ['Heartbeat aborts', 'heartbeat_abort'], ['UI checks', 'ui_update_check'], ['UI downloaded', 'ui_update_downloaded'], ['UI applied', 'ui_update_applied'], ['UI failed', 'ui_update_failed'], ['UI rollbacks', 'ui_update_rollback']]],
     ['Sync and diagnostics', [['Profile sync OK', 'profile_sync_success'], ['Profile sync failed', 'profile_sync_fail'], ['Diagnostics upload OK', 'diagnostics_upload_success'], ['Diagnostics upload failed', 'diagnostics_upload_fail'], ['Event summary uploads', 'event_summary_upload']]],
     ['Companion', [['Connections', 'companion_connect'], ['Commands', 'companion_command']]],
     ['Settings', [['Settings opened', 'settings_opened'], ['User ID set', 'username_set'], ['Email changed', 'email_changed'], ['Diagnostics ON', 'diagnostics_toggle_on'], ['Diagnostics OFF', 'diagnostics_toggle_off']]],
@@ -664,6 +675,7 @@ $('autoInstallUpdatesOn').onchange = (e) => window.museMulti.toggleAutoInstallUp
 $('uploadDiagnosticsOn').onchange = (e) => window.museMulti.toggleUploadDiagnostics(e.target.checked);
 $('approvalSweepOn').onchange = (e) => window.museMulti.toggleApprovalSweep(e.target.checked);
 $('approvalSweepMinutes').onchange = (e) => window.museMulti.setApprovalSweepMinutes(Number(e.target.value));
+$('instantUiUpdatesOn').onchange = (e) => window.museMulti.toggleInstantUiUpdates(e.target.checked);
 $('copyTileScanBtn').onclick = async () => {
   const scan = (state.diagnostics && state.diagnostics.tileScan) || {};
   const lines = state.accounts.map(a => {
@@ -950,4 +962,31 @@ window.museMulti.onAccountResult((d) => {
   if (d.ok && d.kind === 'email') { $('newEmailInput').value = ''; $('emailChangePassword').value = ''; }
 });
 window.museMulti.getCompanionInfo();
+// v1.0.22 instant UI updates: toast after hot-swap, shell-ready ack for
+// rollback safety, and typing reports so a swap never interrupts input.
+let uiToastTimer = null;
+function showUiToast(version) {
+  const el = $('uiToast');
+  if (!el || !version) return;
+  el.textContent = t('uiUpdatedToast').replace('{version}', version);
+  el.classList.remove('hidden');
+  clearTimeout(uiToastTimer);
+  uiToastTimer = setTimeout(() => el.classList.add('hidden'), 6000);
+}
+if (window.museMulti.onUiUpdated) {
+  window.museMulti.onUiUpdated((d) => { if (d && d.version) showUiToast(d.version); });
+}
+let lastShellTyping = false;
+function reportShellTyping() {
+  const el = document.activeElement;
+  const typing = !!(el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && String(el.value || '').length > 0);
+  if (typing !== lastShellTyping) {
+    lastShellTyping = typing;
+    if (window.museMulti.shellTyping) window.museMulti.shellTyping(typing);
+  }
+}
+document.addEventListener('input', reportShellTyping, true);
+document.addEventListener('focusin', reportShellTyping, true);
+document.addEventListener('focusout', () => setTimeout(reportShellTyping, 0), true);
 render();
+if (window.museMulti.shellReady) window.museMulti.shellReady();

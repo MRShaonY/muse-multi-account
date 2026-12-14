@@ -101,10 +101,11 @@ function sanitizeRecentEvents(entries, secrets) {
   }).filter(Boolean);
 }
 
-function buildDiagnosticsDoc({ version, platform, lines, eventSummaryToday, recentEvents, secrets, now }) {
+function buildDiagnosticsDoc({ version, uiVersion, platform, lines, eventSummaryToday, recentEvents, secrets, now }) {
   const cleanLines = sanitizeLogLines(lines, secrets);
   return {
     version: String(version || ''),
+    uiVersion: String(uiVersion || ''),
     updatedAt: (now instanceof Date ? now : new Date()).toISOString(),
     platform: String(platform || ''),
     lines: cleanLines,

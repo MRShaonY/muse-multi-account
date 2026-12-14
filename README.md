@@ -1,4 +1,4 @@
-# Muse Multi — v1.0.21 (Windows)
+# Muse Multi — v1.0.22 (Windows)
 
 10+ Muse accounts in one Windows window, behind one mandatory login. Split grid 1 / 4 / 6 / 9, priority, Allow brings to front, per-account Always Allow with 3/4/5-second delay, Always Allow All button, Firebase login + cloud profile sync (optional), per-account usage analysis, Chrome + Mobile Live Companions, fully automatic updates (download, install and restart by itself, 10s cancel grace), and an account-wide pending-approval finder for cards waiting in another chat.
 
@@ -81,8 +81,23 @@ The repo is `MRShaonY/muse-multi-account`. The app checks its **GitHub Releases*
 To publish a release (github.com, signed in as the owner, or via his Hermes agent):
 1. Bump `version` everywhere, build the portable zip (`npm run pack`, zip `dist/win-unpacked/` contents as `Muse-Multi-Setup-<version>.zip`), and build/obtain the NSIS installer `Muse-Multi-Setup-<version>.exe` (GitHub Actions / real Windows; the Linux VM cannot build NSIS).
 2. Repo → **Releases → Draft a new release** → tag `v<version>` (e.g. `v1.0.7`) → title `Muse Multi v<version>`.
-3. Attach both `Muse-Multi-Setup-<version>.exe` and `Muse-Multi-Setup-<version>.zip` as release assets (exact names — the app looks for them, EXE first).
+3. Attach `Muse-Multi-Setup-<version>.exe`, `Muse-Multi-Setup-<version>.zip`, `ui-bundle-<version>.zip` and `ui-manifest.json` as release assets (exact names — the app looks for them, EXE first; build the UI bundle with `npm run make-ui-bundle`).
 4. **Publish release.** Installed apps see it on their next check (30 minutes, focus, startup, or manual click), download automatically, show the 10-second cancel countdown, then install and restart by themselves with no password prompt.
+
+## Instant UI updates — no restart (v1.0.22)
+
+Minor updates (UI, layout, buttons, text, small features) now arrive **inside the app without restart or reinstall**, like server-driven apps. Bigger engine/main-process changes still use the automatic update above (download, install, restart by itself, no login).
+
+- The renderer ships as `ui-bundle-<uiVersion>.zip` + `ui-manifest.json` (`uiVersion`, `minAppVersion`, `sha256`, `size`, `notes`) as assets on the same GitHub release. The app checks on start, after login, when the network returns, on focus, every 30 minutes, and on manual Check for updates (the same triggers as the engine update).
+- A newer bundle is downloaded to userData, verified by exact size + SHA-256, checked against `minAppVersion`, extracted with a file whitelist (html/js/css/png/svg/woff2), path-traversal guard and size caps, then hot-swapped by reloading **only the shell** — Muse tiles are separate views and do not reload or lose login/state. A toast says "UI updated to X — no restart needed". The swap waits while you are typing in the shell or an auto-allow countdown is running (max 30s).
+- Safety: URLs are constructed by the app from the fixed repo/release/asset names (never taken from the manifest); hash mismatch, corrupt or incompatible bundles are discarded and the current UI stays; if a new shell fails to load or acknowledge, it rolls back to the previous UI automatically. Only renderer files are remote — preload/main never are. Settings → App → **"Instant UI updates (no restart)"** (default ON) is the kill switch; OFF returns to the bundled UI. Settings/Diagnostics show app version + UI version.
+- First install of v1.0.22 itself still arrives via the normal automatic update once; restart-free applies to UI updates after that.
+
+### Publishing a UI-only update (no new app release)
+
+1. Edit `renderer/`, then build the bundle: `node scripts/make-ui-bundle.js <uiVersion> <minAppVersion>` (e.g. `node scripts/make-ui-bundle.js 1.0.23 1.0.22`). This writes `ui-bundle-<uiVersion>.zip` + `ui-manifest.json` with the SHA-256.
+2. Upload **both files as assets on the current latest GitHub release** (replace the old `ui-manifest.json`; release assets are mutable, no new tag — so the engine updater still sees its own version as latest and does not force a restart).
+3. Installed apps pick it up on their next check and hot-swap with no restart. Every normal engine release must also carry a fresh bundle + manifest matching its renderer (`npm run make-ui-bundle`), so the first UI check after an engine update is a no-op.
 
 ## Profile sync (optional — Firebase)
 

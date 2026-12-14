@@ -193,3 +193,6 @@ body[data-theme="light"] .auth-box { background: #ffffff; border-color: #e2e5ec;
 .usage-row { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 6px 0; border-bottom: 1px solid var(--border, #2b3140); }
 .usage-row b { min-width: 90px; }
 #usageReportBox { font-size: 13px; line-height: 1.55; }
+/* v1.0.22 instant UI update toast */
+#uiToast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); z-index: 60; background: var(--accent, #7c5cff); color: #fff; padding: 10px 18px; border-radius: 10px; font-size: 13px; font-weight: 600; box-shadow: 0 10px 30px rgba(0,0,0,.4); }
+#uiToast.hidden { display: none; }
