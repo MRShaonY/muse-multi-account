@@ -1,4 +1,4 @@
-// Muse Multi v1.0.17 renderer — login gate, simple main screen, Settings panel.
+// Muse Multi v1.0.18 renderer — login gate, simple main screen, Settings panel.
 // English-first, EN / বাংলা / Mixed switcher. All state comes from
 // main.js via the 'state' event; this file only renders.
 'use strict';
@@ -473,7 +473,13 @@ function renderDiagnostics() {
     return `<div class="diag-row"><b>${a.name}</b><span>${vl.url || '—'}</span><span>${vl.status}</span><span>${err}${cert ? '<br>' + cert : ''}</span></div>`;
   }).join('');
   const sync = state.auth && state.auth.syncStatus ? `<div class="diag-sync">${state.auth.syncStatus}</div>` : '';
-  box.innerHTML = sync + `<div class="diag-head"><span>Account</span><span>URL</span><span>Load state</span><span>Last error</span></div>` + rows;
+  // v1.0.18: which copy is running, from where (multiple installs
+  // confused every update diagnosis) + plain warning for bad locations.
+  const inst = (state.diagnostics && state.diagnostics.install) || null;
+  const instHtml = inst
+    ? `<div class="diag-sync">Running Muse Multi v${inst.version} from ${String(inst.installDir || '').replace(/</g, '&lt;')}${inst.writable ? '' : ' (folder not writable)'}${inst.warning ? '<br><b>' + String(inst.warning).replace(/</g, '&lt;') + '</b>' : ''}</div>`
+    : '';
+  box.innerHTML = instHtml + sync + `<div class="diag-head"><span>Account</span><span>URL</span><span>Load state</span><span>Last error</span></div>` + rows;
   const logBox = $('logBox');
   if (logBox) {
     const d = state.diagnostics || {};
@@ -668,7 +674,8 @@ $('copyDiagBtn').onclick = async () => {
   const sync = state.auth && state.auth.syncStatus ? `\n${state.auth.syncStatus}` : '';
   const d = state.diagnostics || {};
   const logTxt = `\nLog file: ${d.logPath || '—'}\nRecent log:\n${(d.recentLog || []).join('\n')}`;
-  const text = `Muse Multi v${state.version || ''} diagnostics — ${new Date().toISOString()}${sync}\n` + lines.join('\n') + logTxt;
+  const inst = d.install ? `\nInstall: v${d.install.version} at ${d.install.installDir} (writable: ${d.install.writable})${d.install.warning ? '\nWarning: ' + d.install.warning : ''}` : '';
+  const text = `Muse Multi v${state.version || ''} diagnostics — ${new Date().toISOString()}${sync}${inst}\n` + lines.join('\n') + logTxt;
   let done = false;
   try { await navigator.clipboard.writeText(text); done = true; } catch {}
   if (!done) {

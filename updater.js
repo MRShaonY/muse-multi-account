@@ -78,6 +78,29 @@ function pickAsset(release) {
     || null;
 }
 
+// v1.0.18 NSIS-first update: the detached PowerShell apply NEVER ran on
+// the user's PC (1.0.15->1.0.16 Program Files and 1.0.16 portable->
+// 1.0.17: download+staging+countdown OK, app quit, zero apply log
+// lines, no relaunch). A powershell.exe -ExecutionPolicy Bypass -File
+// child from temp is exactly what AV/policy/job-objects kill. The
+// release's NSIS installer exe is a normal installer binary — spawn IT
+// detached, verify it is alive, then quit; it overwrites the per-user
+// install and relaunches (runAfterFinish). Zip+PowerShell remains only
+// as fallback when no EXE asset exists.
+function pickExeAsset(release) {
+  const assets = (release && release.assets) || [];
+  const version = String((release && release.tag_name) || '').replace(/^v/i, '');
+  return assets.find(a => a && a.name === `Muse-Multi-Setup-${version}.exe`) || null;
+}
+function assetUrls(version) {
+  const zipName = `Muse-Multi-Setup-${version}.zip`;
+  const exeName = `Muse-Multi-Setup-${version}.exe`;
+  return {
+    exeAsset: { name: exeName, size: 0, url: `${UPDATE_DOWNLOAD_BASE}/v${version}/${exeName}` },
+    zipAsset: { name: zipName, size: 0, url: `${UPDATE_DOWNLOAD_BASE}/v${version}/${zipName}` },
+  };
+}
+
 function httpGet(url, headers, redirectsLeft) {
   return new Promise((resolve, reject) => {
     let u;
@@ -121,9 +144,9 @@ async function checkViaRedirect(currentVersion) {
   if (!isNewer(version, currentVersion)) {
     return { detail: `redirect route: latest release is v${version}`, route: 'redirect', status: 'up-to-date', version };
   }
-  const name = `Muse-Multi-Setup-${version}.zip`;
+  const { exeAsset, zipAsset } = assetUrls(version);
   return {
-    asset: { name, size: 0, url: `${UPDATE_DOWNLOAD_BASE}/v${version}/${name}` },
+    asset: exeAsset, exeAsset, zipAsset,
     detail: `redirect route: latest release is v${version}`,
     route: 'redirect', status: 'available', version,
   };
@@ -150,12 +173,17 @@ async function checkViaApi(currentVersion) {
   const version = String(release.tag_name || '').replace(/^v/i, '');
   if (!parseSemver(version)) return { detail: 'api route: latest release has no version tag', route: 'api', status: 'error' };
   if (!isNewer(version, currentVersion)) return { detail: `api route: latest release is v${version}`, route: 'api', status: 'up-to-date', version };
-  const asset = pickAsset(release);
-  if (!asset || !asset.browser_download_url) {
-    return { detail: `api route: release v${version} has no Muse-Multi-Setup-${version}.zip attached`, route: 'api', status: 'error', version };
+  const zip = pickAsset(release);
+  const exe = pickExeAsset(release);
+  if ((!zip || !zip.browser_download_url) && (!exe || !exe.browser_download_url)) {
+    return { detail: `api route: release v${version} has no Muse-Multi-Setup-${version}.exe/.zip attached`, route: 'api', status: 'error', version };
   }
+  const zipAsset = zip && zip.browser_download_url
+    ? { name: zip.name, size: zip.size || 0, url: zip.browser_download_url } : null;
+  const exeAsset = exe && exe.browser_download_url
+    ? { name: exe.name, size: exe.size || 0, url: exe.browser_download_url } : null;
   return {
-    asset: { name: asset.name, size: asset.size || 0, url: asset.browser_download_url },
+    asset: exeAsset || zipAsset, exeAsset, zipAsset,
     detail: `api route: latest release is v${version}`,
     route: 'api', status: 'available', version,
   };
@@ -695,10 +723,81 @@ function validateStaging(root, version) {
   }
 }
 
+// v1.0.18: a downloaded NSIS installer must look like one before it is
+// ever spawned: MZ header + plausible size (the real installer is
+// ~80MB; a 404 HTML page or truncated file fails here, nothing runs).
+function validateInstaller(installerPath) {
+  let st;
+  try { st = fs.statSync(installerPath); } catch {
+    throw new Error('Downloaded installer is missing — nothing was changed.');
+  }
+  if (!st.isFile() || st.size < 1024 * 1024) {
+    throw new Error(`Downloaded installer is too small (${st.size} bytes) — nothing was changed.`);
+  }
+  const fd = fs.openSync(installerPath, 'r');
+  try {
+    const head = Buffer.alloc(2);
+    fs.readSync(fd, head, 0, 2, 0);
+    if (head[0] !== 0x4d || head[1] !== 0x5a) { // 'MZ'
+      throw new Error('Downloaded installer is not a Windows program — nothing was changed.');
+    }
+  } finally { fs.closeSync(fd); }
+  return true;
+}
+
+// v1.0.18: spawn the NSIS installer detached so it survives the app
+// quitting, and VERIFY the process is actually alive before the caller
+// quits. Direct spawn of the installer binary (not via PowerShell, not
+// via a shell): the PowerShell-from-temp child is what never survived
+// on the user's PC. Silent args: /S (electron-builder NSIS), plus
+// --force-run so the app relaunches after install even in silent mode.
+// Resolves { pid, alive } — alive=false means DO NOT QUIT.
+async function spawnInstaller(installerPath, opts) {
+  const o = opts || {};
+  const args = o.args || ['/S', '--force-run'];
+  const waitMs = Number(o.waitMs) || 2000;
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
+  let child;
+  try {
+    // Test hook (VM): a fake installer script stands in for the NSIS exe.
+    const testCmd = process.env.MUSE_MULTI_INSTALLER_CMD;
+    child = spawn(testCmd || installerPath, testCmd ? [installerPath, ...args] : args, {
+      detached: true, env, stdio: 'ignore', windowsHide: true,
+      cwd: path.dirname(installerPath),
+    });
+  } catch (e) {
+    return { pid: null, alive: false, error: (e && e.message) || String(e) };
+  }
+  let spawnError = null;
+  let exited = null;
+  child.on('error', (e) => { spawnError = (e && e.message) || String(e); });
+  child.on('exit', (code) => { exited = code; });
+  child.unref();
+  const pid = child.pid || null;
+  // NSIS silent install takes seconds; a process that dies inside the
+  // wait window (blocked, bad binary, instant error) is NOT started.
+  const deadline = Date.now() + waitMs;
+  while (Date.now() < deadline) {
+    if (spawnError) return { pid, alive: false, error: spawnError };
+    if (exited !== null) {
+      return { pid, alive: false, error: `installer exited immediately (code ${exited})` };
+    }
+    await new Promise(r => setTimeout(r, 200));
+  }
+  if (spawnError) return { pid, alive: false, error: spawnError };
+  if (exited !== null) return { pid, alive: false, error: `installer exited immediately (code ${exited})` };
+  let alive = false;
+  if (pid) {
+    try { process.kill(pid, 0); alive = true; } catch { alive = false; }
+  }
+  return { pid, alive, error: alive ? null : 'installer process not running after spawn' };
+}
+
 module.exports = {
   UPDATE_API_URL, UPDATE_DOWNLOAD_BASE, UPDATE_LATEST_URL, UPDATE_OWNER, UPDATE_REPO,
-  buildPowerShellApplyScript, checkForUpdate, checkViaApi, checkViaRedirect,
+  assetUrls, buildPowerShellApplyScript, checkForUpdate, checkViaApi, checkViaRedirect,
   cleanupInstallLeftovers, downloadAsset, extractAsarFile, extractZip, isInstallDirWritable,
-  findStagingRoot, isNewer, parseSemver, pickAsset, prepareApply, spawnApply,
-  validateStaging,
+  findStagingRoot, isNewer, parseSemver, pickAsset, pickExeAsset, prepareApply, spawnApply,
+  spawnInstaller, validateInstaller, validateStaging,
 };

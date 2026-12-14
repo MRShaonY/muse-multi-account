@@ -1,4 +1,4 @@
-// Muse Multi v1.0.17 — Windows Electron app.
+// Muse Multi v1.0.18 — Windows Electron app.
 // One isolated WebContentsView per Muse account, each with its own session
 // partition persist:muse-<id>. Logins live in the partition (Electron
 // userData), NOT in the app folder, so updating the app never logs anyone out.
@@ -165,6 +165,10 @@ let ineffectiveLogAt = {}; // id -> last suppression log (throttled)
 let pendingAllowFingerprint = {}; // id -> fingerprint of the request currently being handled
 let lastApprovedFingerprint = {}; // id -> fingerprint of the last approved request (same-request suppression)
 let chatReturnState = {}; // id -> { href, historyLength, capturedAt } remembered BEFORE clicking Review
+let huntInProgress = new Set(); // v1.0.18 ids currently hunting a pending approval in another chat
+let huntLastAt = {}; // id -> { strong, weak } last approval-hunt timestamps (cooldowns)
+let huntReturnLock = {}; // id -> { href } original chat a hunt must return to (capture must not overwrite)
+let huntWeakSig = {}; // id -> last weak-indicator label set a hunt ran for
 let returnInProgress = new Set(); // ids currently returning to chat after an approve
 let autoFocusedForAllow = {}; // id -> { layout } — the layout the app itself
 // replaced when it auto-brought this tile to the front for an Allow
@@ -176,7 +180,7 @@ let companionServer = null;
 // v1.0.6 in-app update state, shown as the top-right Update button when
 // an update exists and honestly in Settings otherwise.
 let updateState = { autoDownload: true, autoInstall: true, countdownSec: null, lastCheckedAt: null, message: 'Not checked yet.', progress: null, status: 'idle', version: null };
-let stagedUpdate = null; // { version, stagingRoot, asset } downloaded + extracted, ready to install
+let stagedUpdate = null; // v1.0.18 { kind:'nsis'|'zip', version, installerPath?, stagingRoot?, asset } downloaded, ready to install
 // v1.0.14 force-update: staged update installs + restarts by itself after
 // a 10s grace countdown (Cancel postpones to the next check cycle / next
 // launch). One automatic attempt per staged version per launch — a failed
@@ -914,7 +918,7 @@ function statePayload() {
     update: updateState,
     usageReport: usageReportPayload(),
     version: app.getVersion(),
-    diagnostics: { logPath: logFilePath(), recentLog: recentLogLines.slice(-30), tileScan: tileScanLatest, uploadStatus: diagUploadStatus },
+    diagnostics: { install: installInfo(), logPath: logFilePath(), recentLog: recentLogLines.slice(-30), tileScan: tileScanLatest, uploadStatus: diagUploadStatus },
     viewLoad: Object.fromEntries([...viewLoad.entries()].map(([id, v]) => [id, { certInfo: v.certInfo, error: v.error, lastError: v.lastError, status: v.status, url: v.url }])),
   };
 }
@@ -2172,6 +2176,7 @@ async function runTileScan() {
       line,
     };
     logEvent('tile-scan', acc.id, line);
+    maybeStartApprovalHunt(acc.id, res.labels || [], 'tile-scan'); // v1.0.18
   }
   pushState();
 }
@@ -2183,6 +2188,203 @@ function startTileScanTimer() {
   if (first.unref) first.unref();
   tileScanTimer = setInterval(() => { runTileScan(); }, TILE_SCAN_MS);
   if (tileScanTimer.unref) tileScanTimer.unref();
+}
+
+// ------------------------------------- account-wide approval hunt
+// v1.0.18 (user requirement 2026-12-14): the tile may show the main
+// chat while an approval is pending in a SIDE chat (or vice versa) —
+// the card never enters the tile DOM, so nothing detects it and the
+// user approves manually. Evidence labels from tile-scan: "Chats
+// Unread chats Open chat and side chats", "Invite, new activity", and
+// the Windows toast "MD 02 needs approval".
+// Conservative best-effort hunt, Always-Allow-ON accounts only:
+//   - STRONG indicator label (needs approval/review, pending approval,
+//     awaiting approval): hunt, cooldown 3 min.
+//   - WEAK indicator ("new activity" / unread) only when the label
+//     set CHANGED since the last weak hunt, cooldown 15 min — these
+//     labels can be persistent UI, so never hunt them on a timer.
+//   - Hunt: remember the current chat, click ONLY the chats-list
+//     control, then ONLY a row whose own text carries a pending
+//     marker, wait for the Review/Allow card, hand over to the normal
+//     countdown flow, and return to the ORIGINAL chat afterwards
+//     (huntReturnLock). No marker row / timeout: navigate back,
+//     log [approval-hunt] abort. Never clicks unrelated chats/buttons.
+// Caveat: real muse.ai sidebar DOM is unproven from the VM; matching
+// is strict-label based and every step is logged for diagnosis.
+const HUNT_STRONG_COOLDOWN_MS = Number(process.env.MUSE_MULTI_HUNT_COOLDOWN_MS) || 3 * 60 * 1000;
+const HUNT_WEAK_COOLDOWN_MS = Number(process.env.MUSE_MULTI_HUNT_WEAK_COOLDOWN_MS) || 15 * 60 * 1000;
+const HUNT_TIMEOUT_MS = Number(process.env.MUSE_MULTI_HUNT_TIMEOUT_MS) || 45000;
+const STRONG_INDICATOR = /needs approval|needs review|pending approval|awaiting approval|approval needed|review needed/i;
+const WEAK_INDICATOR = /new activity|unread/i;
+
+function maybeStartApprovalHunt(id, labels, source) {
+  if (!loggedIn || !alwaysAllow.has(id) || !views.has(id)) return false;
+  const acc = ACCOUNTS.find(a => a.id === id);
+  if (!acc || acc.needsAllow) return false;
+  if (pendingCountdowns.has(id) || allowClickInProgress.has(id)
+      || returnInProgress.has(id) || huntInProgress.has(id)) return false;
+  const list = (labels || []).map(l => String(l || ''));
+  const strong = list.filter(l => STRONG_INDICATOR.test(l));
+  const weak = list.filter(l => WEAK_INDICATOR.test(l));
+  const now = Date.now();
+  const last = huntLastAt[id] || { strong: 0, weak: 0 };
+  let reason = null;
+  if (strong.length && now - last.strong >= HUNT_STRONG_COOLDOWN_MS) {
+    reason = `strong indicator "${strong[0].slice(0, 60)}" via ${source}`;
+    last.strong = now;
+  } else if (!strong.length && weak.length && source === 'tile-scan' && now - last.weak >= HUNT_WEAK_COOLDOWN_MS) {
+    const sig = weak.slice().sort().join('|'); // weak labels only: sources report different full sets
+    if (huntWeakSig[id] === undefined) { huntWeakSig[id] = sig; return false; } // first sighting = baseline
+    if (huntWeakSig[id] === sig) return false; // persistent UI, not new
+    huntWeakSig[id] = sig;
+    reason = `weak indicator "${weak[0].slice(0, 60)}" (label set changed) via ${source}`;
+    last.weak = now;
+  } else {
+    return false;
+  }
+  huntLastAt[id] = last;
+  huntApproval(id, reason); // fire-and-forget; guarded by huntInProgress
+  return true;
+}
+
+// Click ONLY the chats-list control (strict labels). Returns label.
+async function huntClickChatsList(id) {
+  const view = views.get(id);
+  if (!view) return null;
+  try {
+    return await view.webContents.executeJavaScript(`(() => {
+      const SEL = 'button, [role="button"], a';
+      function visible(el) {
+        if (!el.getClientRects || el.getClientRects().length === 0) return false;
+        const cs = getComputedStyle(el);
+        return cs.display !== 'none' && cs.visibility !== 'hidden';
+      }
+      for (const el of document.querySelectorAll(SEL)) {
+        if (!visible(el)) continue;
+        const vals = [el.innerText, el.getAttribute('aria-label'), el.getAttribute('title')];
+        for (const v of vals) {
+          const s = (v || '').trim().replace(/\\s+/g, ' ').toLowerCase();
+          if (s === 'chats' || s.includes('open chat and side chats')) {
+            try { el.focus(); } catch {}
+            for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+              try { el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window })); } catch {}
+            }
+            try { el.click(); } catch {}
+            return s.slice(0, 60);
+          }
+        }
+      }
+      return null;
+    })()`);
+  } catch { return null; }
+}
+
+// Click ONLY a row/control whose own text carries a pending marker.
+// Smallest matching element wins (the row, not the whole list).
+async function huntClickPendingRow(id) {
+  const view = views.get(id);
+  if (!view) return null;
+  try {
+    return await view.webContents.executeJavaScript(`(() => {
+      const MARK = /needs approval|needs review|pending approval|awaiting approval|approval needed|review needed/i;
+      const SEL = 'a, button, [role="button"], [role="listitem"], [role="option"], li';
+      function visible(el) {
+        if (!el.getClientRects || el.getClientRects().length === 0) return false;
+        const cs = getComputedStyle(el);
+        return cs.display !== 'none' && cs.visibility !== 'hidden';
+      }
+      let best = null;
+      for (const el of document.querySelectorAll(SEL)) {
+        if (!visible(el)) continue;
+        const t = ((el.innerText || el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
+        if (!t || t.length > 160 || !MARK.test(t)) continue;
+        if (!best || t.length < best.text.length) best = { el, text: t };
+      }
+      if (!best) return null;
+      try { best.el.focus(); } catch {}
+      for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+        try { best.el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window })); } catch {}
+      }
+      try { best.el.click(); } catch {}
+      return best.text.slice(0, 80);
+    })()`);
+  } catch { return null; }
+}
+
+async function huntApproval(id, reason) {
+  if (huntInProgress.has(id)) return;
+  huntInProgress.add(id);
+  const acc = ACCOUNTS.find(a => a.id === id);
+  const name = acc ? acc.name : 'Muse ' + id;
+  const deadline = Date.now() + HUNT_TIMEOUT_MS;
+  let original = null;
+  let handedOver = false;
+  try {
+    const state = await pageState(id);
+    if (!state || !state.href) {
+      logEvent('approval-hunt', id, `${name}: hunt aborted — tile page state unknown (${reason})`);
+      return;
+    }
+    if (state.hasReview || state.hasApprove) {
+      logEvent('approval-hunt', id, `${name}: hunt skipped — approval card already in this chat (${reason})`);
+      return;
+    }
+    original = { href: state.href, historyLength: state.historyLength, capturedAt: Date.now() };
+    huntReturnLock[id] = original;
+    chatReturnState[id] = original;
+    logEvent('approval-hunt', id, `${name}: hunting pending approval in another chat (${reason}); original chat ${original.href}`);
+    focusTileView(id);
+    const chatsLabel = await huntClickChatsList(id);
+    if (!chatsLabel) {
+      logEvent('approval-hunt', id, `${name}: hunt aborted — no chats-list control found; staying on original chat`);
+      return;
+    }
+    logEvent('approval-hunt', id, `${name}: opened chats list via "${chatsLabel}"`);
+    let rowText = null;
+    for (let attempt = 0; attempt < 3 && Date.now() < deadline; attempt++) {
+      await sleep(attempt === 0 ? 1500 : 2000);
+      // Card may appear directly (activity panel) without a row click.
+      const st = await pageState(id);
+      if (st && (st.hasReview || st.hasApprove)) { rowText = '(card in panel)'; break; }
+      rowText = await huntClickPendingRow(id);
+      if (rowText) break;
+    }
+    if (!rowText) {
+      logEvent('approval-hunt', id, `${name}: hunt found no pending-approval chat in the list — returning to original chat`);
+      return;
+    }
+    logEvent('approval-hunt', id, `${name}: opened pending chat "${rowText}" — waiting for the approval card`);
+    let found = false;
+    while (Date.now() < deadline) {
+      const st = await pageState(id);
+      if (st && (st.hasReview || st.hasApprove)) { found = true; break; }
+      await sleep(500);
+    }
+    if (!found) {
+      logEvent('approval-hunt', id, `${name}: hunt timed out waiting for the approval card — returning to original chat`);
+      return;
+    }
+    // Hand over to the normal flow: countdown -> approve -> return to
+    // the ORIGINAL chat (huntReturnLock keeps capture from overwriting).
+    logEvent('approval-hunt', id, `${name}: approval card found in another chat — auto-allow countdown started; will return to original chat after approve`);
+    if (acc) acc.needsAllow = true;
+    if (!pendingCountdowns.has(id)) startCountdown(id, defaultDelay(id));
+    handedOver = true;
+  } catch (e) {
+    logEvent('approval-hunt', id, `${name}: hunt failed (${(e && e.message) || e}) — returning to original chat`);
+  } finally {
+    huntInProgress.delete(id);
+    if (!handedOver) {
+      delete huntReturnLock[id];
+      if (original && original.href) {
+        const cur = await pageState(id).catch(() => null);
+        if (!cur || normalizeUrl(cur.href) !== normalizeUrl(original.href)) {
+          navigateTileTo(id, original.href);
+          logEvent('approval-hunt', id, `${name}: back on original chat ${original.href}`);
+        }
+      }
+    }
+  }
 }
 
 // ------------------------------------------- diagnostics log auto-upload
@@ -2382,6 +2584,7 @@ function isChatState(state, remembered) {
 // the remembered chat, so a second approval handled from the
 // permission page still returns to the original chat.
 async function captureChatReturnState(id) {
+  if (huntReturnLock[id]) return huntReturnLock[id]; // v1.0.18 hunt: original chat wins
   const state = await pageState(id);
   if (state && state.hasComposer && !state.permissionOnly && state.href) {
     chatReturnState[id] = { href: state.href, historyLength: state.historyLength, capturedAt: Date.now() };
@@ -2567,6 +2770,7 @@ async function returnToChatAfterApprove(id, via) {
     logEvent('approve-return-failed', id, `${name} approved (${via}) — return threw: ${(e && e.message) || e} via [${attempts.join(', ')}]`);
   } finally {
     returnInProgress.delete(id);
+    delete huntReturnLock[id]; // v1.0.18: hunt return done (or failed) — unlock
   }
   let returnedToGrid = false;
   const autoFocus = autoFocusedForAllow[id];
@@ -2718,6 +2922,7 @@ async function finishAutoAllow(id, delaySec) {
     returnToChatAfterApprove(id, 'auto');
     return;
   }
+  delete huntReturnLock[id]; // v1.0.18: approve failed — tile stays where the card is
   // Muse changed its UI — fall back to manual Allow flow
   recordEvent('auto_allow_fail', id);
   if (acc) acc.needsAllow = true;
@@ -2946,8 +3151,12 @@ function maybeScheduleAutoInstall() {
   if (updateInstallFailure && updateInstallFailure.version === version) return;
   if (!app.isPackaged && !process.env.MUSE_MULTI_INSTALL_DIR) return;
   // v1.0.17: never count down to an apply that cannot write the install
-  // folder — banner instead, app stays open.
-  if (!guardInstallWritable(version, stagedUpdate.asset, currentInstallDir())) return;
+  // folder — banner instead, app stays open. v1.0.18: the NSIS route
+  // needs no writable probe (the installer installs per-user itself,
+  // which is also the migration out of a Program Files copy); only the
+  // zip/PowerShell fallback is guarded.
+  if (stagedUpdate.kind !== 'nsis'
+      && !guardInstallWritable(version, stagedUpdate.asset, currentInstallDir())) return;
   autoInstallCountdownEndsAt = Date.now() + AUTO_INSTALL_DELAY_MS;
   const tick = () => {
     if (!stagedUpdate || stagedUpdate.version !== version || !autoInstallUpdates) {
@@ -3031,12 +3240,19 @@ function restoreStagedUpdate() {
       }
     }
   } catch {}
-  if (!ready || !ready.version || !ready.stagingRoot) return;
-  if (!updater.isNewer(ready.version, app.getVersion()) || !fs.existsSync(ready.stagingRoot)) {
+  if (!ready || !ready.version || (!ready.stagingRoot && !ready.installerPath)) return;
+  const stagedPath = ready.kind === 'nsis' ? ready.installerPath : ready.stagingRoot;
+  if (!updater.isNewer(ready.version, app.getVersion()) || !stagedPath || !fs.existsSync(stagedPath)) {
     cleanupStagedUpdate(ready.version);
     return;
   }
-  stagedUpdate = { asset: ready.asset || null, stagingRoot: ready.stagingRoot, version: ready.version };
+  stagedUpdate = {
+    asset: ready.asset || null,
+    installerPath: ready.installerPath || null,
+    kind: ready.kind === 'nsis' ? 'nsis' : 'zip',
+    stagingRoot: ready.stagingRoot || null,
+    version: ready.version,
+  };
   lastAvailableVersion = ready.version;
   if (updateInstallFailure && updateInstallFailure.version === ready.version) {
     setUpdateState({
@@ -3054,7 +3270,10 @@ function restoreStagedUpdate() {
   maybeScheduleAutoInstall();
 }
 async function downloadUpdateInBackground(res) {
-  const { version, asset } = res;
+  const { version } = res;
+  const exeAsset = res.exeAsset || null;
+  const zipAsset = res.zipAsset || (res.asset && /\.zip$/i.test(res.asset.name || '') ? res.asset : null);
+  const asset = exeAsset || zipAsset || res.asset;
   if (!version || !asset) return false;
   if (stagedUpdate && stagedUpdate.version === version) {
     if (updateInstallFailure && updateInstallFailure.version === version) {
@@ -3076,29 +3295,29 @@ async function downloadUpdateInBackground(res) {
   autoDownloadInFlight = version;
   const base = updateStagingBase();
   const versionDir = path.join(base, `v${version}`);
-  const partialPath = path.join(versionDir, `${asset.name}.partial`);
-  const zipPath = path.join(versionDir, asset.name);
-  const stagingDir = path.join(versionDir, 'staging');
   try {
     fs.rmSync(versionDir, { force: true, recursive: true });
     fs.mkdirSync(versionDir, { recursive: true });
-    setUpdateState({
-      asset, message: `Downloading update v${version} in the background…`,
-      progress: 0, status: 'downloading', version,
-    });
-    logEvent('update-download-auto', null, `downloading ${asset.name} (${asset.size ? `${asset.size} bytes` : 'size from server'}) in background`);
-    let lastPct = -1;
-    await updater.downloadAsset(asset, partialPath, (received, total) => {
-      const pct = total ? Math.floor((received / total) * 100) : null;
-      if (pct !== null && pct !== lastPct) { lastPct = pct; setUpdateState({ progress: pct }); }
-    });
-    fs.renameSync(partialPath, zipPath); // size verified by downloadAsset
-    setUpdateState({ message: `Preparing update v${version}…`, progress: 100, status: 'downloading', version, asset });
-    await updater.extractZip(zipPath, stagingDir);
-    const root = updater.findStagingRoot(stagingDir);
-    updater.validateStaging(root, version); // exe + asar version marker
-    try { fs.rmSync(zipPath, { force: true }); } catch {}
-    stagedUpdate = { asset, stagingRoot: root, version };
+    // v1.0.18: NSIS installer first. The detached PowerShell apply
+    // never survived on the user's PC; the installer exe is spawned
+    // directly and verified alive before the app quits. Zip staging
+    // is only the fallback when the EXE asset is missing/invalid.
+    let staged = null;
+    let exeError = null;
+    if (exeAsset) {
+      try {
+        staged = await downloadInstallerAsset(version, exeAsset, versionDir);
+      } catch (e) {
+        exeError = e;
+        logEvent('update-download-auto-failed', null,
+          `installer download of v${version} failed: ${(e && e.message) || e} — falling back to zip staging`);
+      }
+    }
+    if (!staged && zipAsset) {
+      staged = await downloadZipAsset(version, zipAsset, versionDir);
+    }
+    if (!staged) throw exeError || new Error('no downloadable update asset');
+    stagedUpdate = staged;
     fs.mkdirSync(base, { recursive: true });
     fs.writeFileSync(path.join(base, 'ready.json'), JSON.stringify(stagedUpdate, null, 2));
     recordEvent('update_downloaded_auto');
@@ -3115,7 +3334,7 @@ async function downloadUpdateInBackground(res) {
         progress: null, status: 'ready', version,
       });
     }
-    logEvent('update-ready', null, `v${version} downloaded automatically and staged`);
+    logEvent('update-ready', null, `v${version} downloaded automatically and staged (${staged.kind} route)`);
     if (autoInstallUpdates) maybeScheduleAutoInstall();
     else notify('Update ready', `Muse Multi v${version} is downloaded. Click Restart to update when you are ready.`);
     return true;
@@ -3134,6 +3353,47 @@ async function downloadUpdateInBackground(res) {
   } finally {
     autoDownloadInFlight = null;
   }
+}
+// v1.0.18: download + validate the NSIS installer asset into staging.
+async function downloadInstallerAsset(version, asset, versionDir) {
+  const partialPath = path.join(versionDir, `${asset.name}.partial`);
+  const installerPath = path.join(versionDir, asset.name);
+  setUpdateState({
+    asset, message: `Downloading update v${version} in the background…`,
+    progress: 0, status: 'downloading', version,
+  });
+  logEvent('update-download-auto', null, `downloading ${asset.name} (${asset.size ? `${asset.size} bytes` : 'size from server'}) in background (NSIS route)`);
+  let lastPct = -1;
+  await updater.downloadAsset(asset, partialPath, (received, total) => {
+    const pct = total ? Math.floor((received / total) * 100) : null;
+    if (pct !== null && pct !== lastPct) { lastPct = pct; setUpdateState({ progress: pct }); }
+  });
+  fs.renameSync(partialPath, installerPath); // size verified by downloadAsset
+  updater.validateInstaller(installerPath); // MZ header + plausible size
+  return { asset, installerPath, kind: 'nsis', stagingRoot: null, version };
+}
+// Zip route (fallback): download, extract, validate staging marker.
+async function downloadZipAsset(version, asset, versionDir) {
+  const partialPath = path.join(versionDir, `${asset.name}.partial`);
+  const zipPath = path.join(versionDir, asset.name);
+  const stagingDir = path.join(versionDir, 'staging');
+  setUpdateState({
+    asset, message: `Downloading update v${version} in the background…`,
+    progress: 0, status: 'downloading', version,
+  });
+  logEvent('update-download-auto', null, `downloading ${asset.name} (${asset.size ? `${asset.size} bytes` : 'size from server'}) in background (zip fallback)`);
+  let lastPct = -1;
+  await updater.downloadAsset(asset, partialPath, (received, total) => {
+    const pct = total ? Math.floor((received / total) * 100) : null;
+    if (pct !== null && pct !== lastPct) { lastPct = pct; setUpdateState({ progress: pct }); }
+  });
+  fs.renameSync(partialPath, zipPath); // size verified by downloadAsset
+  setUpdateState({ message: `Preparing update v${version}…`, progress: 100, status: 'downloading', version, asset });
+  await updater.extractZip(zipPath, stagingDir);
+  const root = updater.findStagingRoot(stagingDir);
+  updater.validateStaging(root, version); // exe + asar version marker
+  try { fs.rmSync(zipPath, { force: true }); } catch {}
+  return { asset, installerPath: null, kind: 'zip', stagingRoot: root, version };
 }
 async function checkUpdates(manual) {
   if (['downloading', 'applying', 'countdown'].includes(updateState.status)) return;
@@ -3162,13 +3422,13 @@ async function checkUpdates(manual) {
     if (stagedUpdate && stagedUpdate.version === res.version) {
       if (updateInstallFailure && updateInstallFailure.version === res.version) {
         setUpdateState({
-          asset: res.asset, lastCheckedAt: at,
+          asset: res.asset, exeAsset: res.exeAsset || null, zipAsset: res.zipAsset || null, lastCheckedAt: at,
           message: updateFailureMessage(res.version, updateInstallFailure.count, updateInstallFailure.error),
           progress: null, status: 'install-failed', version: res.version,
         });
       } else {
         setUpdateState({
-          asset: res.asset, lastCheckedAt: at,
+          asset: res.asset, exeAsset: res.exeAsset || null, zipAsset: res.zipAsset || null, lastCheckedAt: at,
           message: `Update ready: v${res.version}.`,
           progress: null, status: 'ready', version: res.version,
         });
@@ -3178,10 +3438,10 @@ async function checkUpdates(manual) {
     }
     if (stagedUpdate && stagedUpdate.version !== res.version) cleanupStagedUpdate(stagedUpdate.version);
     if (autoDownloadUpdates) {
-      setUpdateState({ asset: res.asset, lastCheckedAt: at, version: res.version });
+      setUpdateState({ asset: res.asset, exeAsset: res.exeAsset || null, zipAsset: res.zipAsset || null, lastCheckedAt: at, version: res.version });
       downloadUpdateInBackground(res); // background download, then automatic install (v1.0.14)
     } else {
-      setUpdateState({ asset: res.asset, lastCheckedAt: at, message: `Version ${res.version} is available. Click Update to update inside the app.`, progress: null, status: 'available', version: res.version });
+      setUpdateState({ asset: res.asset, exeAsset: res.exeAsset || null, zipAsset: res.zipAsset || null, lastCheckedAt: at, message: `Version ${res.version} is available. Click Update to update inside the app.`, progress: null, status: 'available', version: res.version });
       if (updateNotifiedVersion !== res.version) {
         updateNotifiedVersion = res.version;
         notify('Update available', `Muse Multi v${res.version} is available. Click Update in the app.`);
@@ -3210,7 +3470,7 @@ async function checkUpdates(manual) {
   // v1.0.17: a blocked update re-probes on each check cycle — if the
   // folder became writable, it goes ready and auto-install reschedules.
   if (updateState.status === 'install-blocked' && stagedUpdate
-      && updater.isInstallDirWritable(currentInstallDir()).ok) {
+      && (stagedUpdate.kind === 'nsis' || updater.isInstallDirWritable(currentInstallDir()).ok)) {
     setUpdateState({ message: `Update ready: v${stagedUpdate.version}.`, progress: null, status: 'ready', version: stagedUpdate.version });
     maybeScheduleAutoInstall();
   }
@@ -3321,6 +3581,56 @@ async function applyStagedUpdate(version, stagingRoot, installDir) {
   setTimeout(() => app.quit(), 600);
   return true;
 }
+// v1.0.18 install identity for Settings -> Diagnostics: which copy is
+// running, from where. Multiple installs (Program Files + portable +
+// per-user) confused every update diagnosis on 2026-12-14 — show it
+// plainly, with a warning for the known bad locations.
+function installInfo() {
+  const exePath = app.getPath('exe');
+  const dir = currentInstallDir();
+  const lower = String(dir).toLowerCase();
+  let warning = '';
+  if (lower.includes('\\program files')) {
+    warning = 'This copy is in Program Files (admin folder) — it cannot update itself by copying files. The NSIS update installs a per-user copy; afterwards uninstall this Program Files copy so only one Muse Multi remains.';
+  } else if (lower.includes('portable') || lower.includes('\\downloads\\')) {
+    warning = 'This looks like a portable/extracted copy. The NSIS update installs the per-user copy; afterwards delete this portable folder so only one Muse Multi remains.';
+  }
+  return {
+    exePath, installDir: dir, packaged: app.isPackaged,
+    version: app.getVersion(), warning,
+    writable: updater.isInstallDirWritable(dir).ok,
+  };
+}
+
+// v1.0.18 NSIS apply: spawn the downloaded installer detached, VERIFY
+// it is alive, only then quit. Resume token + pending version are
+// written before quit so the relaunched app skips login and the next
+// launch can tell installed vs failed. Installer not started = abort,
+// stay open, plain failure — never a silent close.
+async function applyNsisUpdate(version, installerPath) {
+  setUpdateState({ message: `Installing v${version} — the app will close and reopen by itself…`, progress: null, status: 'applying', version });
+  logEvent('update-apply', null, `handing over to NSIS installer ${installerPath} (silent) and quitting`);
+  eventStore.pendingUpdateVersion = version;
+  saveEventStore();
+  writeResumeToken(version);
+  const waitMs = Number(process.env.MUSE_MULTI_INSTALLER_WAIT_MS) || 2000;
+  const res = await updater.spawnInstaller(installerPath, { waitMs });
+  if (!res.alive) {
+    deleteResumeToken();
+    eventStore.pendingUpdateVersion = null;
+    saveEventStore();
+    const msg = `Update v${version} could not start installing (the installer did not start${res.error ? `: ${res.error}` : ''}) — nothing was changed and the app stays open. Click to retry.`;
+    setUpdateState({ message: msg, progress: null, status: 'install-failed', version });
+    logEvent('updater', null, `NSIS installer not started for v${version} (${res.error || 'unknown'}) — aborting update, app NOT quitting`);
+    recordEvent('update_fail');
+    return false;
+  }
+  logEvent('updater', null, `NSIS installer running (pid ${res.pid}) — quitting so v${version} can install and relaunch`);
+  saveState();
+  setTimeout(() => app.quit(), 600);
+  return true;
+}
+
 async function installUpdate() {
   // 'install-failed' is the retry click after a rolled-back apply:
   // with staging present it re-applies; without, it re-downloads.
@@ -3329,18 +3639,22 @@ async function installUpdate() {
   if (!ready && !((updateState.status === 'available' || updateState.status === 'install-failed') && updateState.asset)) return;
   const version = ready ? stagedUpdate.version : updateState.version;
   const asset = ready ? stagedUpdate.asset : updateState.asset;
-  const installDir = process.env.MUSE_MULTI_INSTALL_DIR || path.dirname(app.getPath('exe'));
+  const installDir = currentInstallDir();
   if (!app.isPackaged && !process.env.MUSE_MULTI_INSTALL_DIR) {
-    setUpdateState({ message: 'In-app update works in the packaged app (the zip build), not in this dev run.', status: 'error' });
+    setUpdateState({ message: 'In-app update works in the packaged app, not in this dev run.', status: 'error' });
     return;
   }
-  // v1.0.17: manual Restart click gets the same writable guard as the
-  // force countdown — Program Files installs get the banner, no quit.
-  if (!guardInstallWritable(version, asset, installDir)) return;
   if (ready) {
-    // His click: apply the already-downloaded staging and relaunch.
     try {
-      await applyStagedUpdate(version, stagedUpdate.stagingRoot, installDir);
+      if (stagedUpdate.kind === 'nsis' && stagedUpdate.installerPath) {
+        // v1.0.18: no writable guard — the installer installs per-user
+        // itself (also the migration out of Program Files/portable).
+        await applyNsisUpdate(version, stagedUpdate.installerPath);
+      } else {
+        // Zip fallback keeps the v1.0.17 writable guard + heartbeat.
+        if (!guardInstallWritable(version, asset, installDir)) return;
+        await applyStagedUpdate(version, stagedUpdate.stagingRoot, installDir);
+      }
     } catch (e) {
       recordEvent('update_fail');
       const msg = `Update failed: ${(e && e.message) || e} Nothing was changed — click to retry.`;
@@ -3349,23 +3663,33 @@ async function installUpdate() {
     }
     return;
   }
-  const tmp = fs.mkdtempSync(path.join(require('os').tmpdir(), 'muse-multi-dl-'));
-  const zipPath = path.join(tmp, asset.name);
-  const stagingDir = path.join(tmp, 'staging');
+  // Not staged (auto-download off / failed): download now, EXE first.
+  const urls = updater.assetUrls(version);
+  const exeAsset = updateState.exeAsset || urls.exeAsset;
+  const zipAsset = updateState.zipAsset || urls.zipAsset;
+  const base = updateStagingBase();
+  const versionDir = path.join(base, `v${version}`);
   try {
-    setUpdateState({ message: `Downloading v${version}…`, progress: 0, status: 'downloading' });
-    logEvent('update-download', null, `downloading ${asset.name} (${asset.size ? `${asset.size} bytes` : 'size from server'})`);
-    let lastPct = -1;
-    await updater.downloadAsset(asset, zipPath, (received, total) => {
-      const pct = total ? Math.floor((received / total) * 100) : null;
-      if (pct !== null && pct !== lastPct) { lastPct = pct; setUpdateState({ progress: pct }); }
-    });
-    logEvent('update-download', null, 'download complete, size verified — extracting');
-    setUpdateState({ message: `Extracting v${version}…`, progress: 100, status: 'downloading' });
-    await updater.extractZip(zipPath, stagingDir);
-    const root = updater.findStagingRoot(stagingDir);
-    updater.validateStaging(root, version); // exe + asar version marker
-    await applyStagedUpdate(version, root, installDir);
+    fs.rmSync(versionDir, { force: true, recursive: true });
+    fs.mkdirSync(versionDir, { recursive: true });
+    let staged = null;
+    let exeError = null;
+    try {
+      staged = await downloadInstallerAsset(version, exeAsset, versionDir);
+    } catch (e) {
+      exeError = e;
+      logEvent('update-download-failed', null,
+        `installer download of v${version} failed: ${(e && e.message) || e} — falling back to zip staging`);
+    }
+    if (!staged) {
+      if (!guardInstallWritable(version, zipAsset, installDir)) return;
+      staged = await downloadZipAsset(version, zipAsset, versionDir);
+    }
+    stagedUpdate = staged;
+    fs.mkdirSync(base, { recursive: true });
+    fs.writeFileSync(path.join(base, 'ready.json'), JSON.stringify(stagedUpdate, null, 2));
+    if (staged.kind === 'nsis') await applyNsisUpdate(version, staged.installerPath);
+    else await applyStagedUpdate(version, staged.stagingRoot, installDir);
   } catch (e) {
     recordEvent('update_fail');
     const msg = `Update failed: ${(e && e.message) || e} Nothing was changed — click Update to try again.`;
@@ -3638,6 +3962,7 @@ onApp('tile-indicator', (e, d) => {
       const labels = (d && Array.isArray(d.labels) ? d.labels : [])
         .map(l => String(l).slice(0, 60)).filter(Boolean).slice(0, 10);
       if (!labels.length) break;
+      maybeStartApprovalHunt(id, labels, 'tile-indicator'); // v1.0.18 (own cooldowns)
       const sig = labels.join('|');
       const prev = tileScanLatest[id] || {};
       if (prev.indicatorSig === sig && Date.now() - (prev.indicatorAtMs || 0) < 5 * 60 * 1000) break;
