@@ -25,6 +25,7 @@
       <input id="authConfirm" type="password" autocomplete="new-password" placeholder="Confirm password" />
     </div>
     <button id="authBtn">Log in</button>
+    <button id="authCancel" class="linklike hidden">Cancel — keep using the app</button>
     <p id="authErr" class="err"></p>
     <button id="authToggle" class="linklike hidden">I already have a login</button>
     <!-- v1.0.10: one-time cloud-login setup for copies without a Firebase
@@ -82,6 +83,7 @@
     <button id="goToAllow">Bring to front</button>
     <button id="snoozeBtn">Snooze 10 min</button>
   </div>
+  <div id="cloudBanner" class="hidden"><span id="cloudBannerText"></span><button id="cloudReloginBtn">Log in</button></div>
   <div id="updateBanner" class="hidden"><span id="updateBannerText"></span><button id="updateBannerCancel">Cancel</button></div>
   <div id="uiToast" class="hidden" role="status"></div>
   <div id="queueStrip" class="hidden"><span class="queue-label">Waiting for Allow</span><div id="allowQueue"></div></div>
@@ -95,6 +97,13 @@
       <section id="liteSection">
         <label class="check"><input type="checkbox" id="advancedModeOn" /> <span data-i18n="advancedMode">Advanced</span></label>
         <p class="hint" data-i18n="advancedHint">Simple mode shows only accounts, Always Allow, layout and updates. Turn on Advanced for priority, comments, companion and other extras.</p>
+      </section>
+      <section id="cloudSetupSection" class="hidden">
+        <h3>Cloud login not set up</h3>
+        <p class="hint">Profile sync and diagnostics log upload need your Firebase config once. Paste the firebaseConfig here — it is saved on this PC and updates will never lose it. Then log in once from the banner.</p>
+        <textarea id="settingsCloudText" rows="5" placeholder='{"apiKey": "...", "authDomain": "...", "projectId": "..."}'></textarea>
+        <button id="settingsCloudSave">Save cloud config</button>
+        <p class="hint" id="settingsCloudMsg"></p>
       </section>
       <section id="accountSection">
         <h3 data-i18n="account">Account</h3>

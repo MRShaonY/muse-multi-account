@@ -160,7 +160,9 @@ let authCooldownUntil = 0; // timestamp; login attempts before this are refused
 // successful Firebase login) — never a second password to remember.
 // Without a config, the local gate is the login and sync stays off.
 let firebaseConfig = null; // parsed firebase-config.json, or null
-let firebaseSession = null; // { uid, idToken, refreshToken, expiresAt } — memory only, never saved
+let firebaseSession = null; // { uid, idToken, refreshToken, expiresAt } — memory; refresh token also kept encrypted in userData (v1.0.25)
+let cloudSessionMissing = false; // v1.0.25 config present but no live Firebase session
+let cloudRelogin = false; // v1.0.25 login overlay shown over the running app to restore cloud session
 // v1.0.15 User ID: a username alias for the email login. The username
 // syncs in the profile; a local alias cache (userData) maps it to the
 // email on THIS PC so the login screen accepts either. On a brand-new
@@ -388,11 +390,8 @@ function writeResumeToken(targetVersion) {
       expiresAt: Date.now() + 15 * 60 * 1000,
       firebaseRefreshEncrypted: null,
     };
-    if (firebaseSession && firebaseSession.refreshToken && safeStorage
-      && typeof safeStorage.isEncryptionAvailable === 'function'
-      && safeStorage.isEncryptionAvailable()) {
-      meta.firebaseRefreshEncrypted = safeStorage
-        .encryptString(firebaseSession.refreshToken).toString('base64');
+    if (firebaseSession && firebaseSession.refreshToken) {
+      meta.firebaseRefreshEncrypted = encryptRefreshToken(firebaseSession.refreshToken);
     }
     const p = resumePaths();
     fs.writeFileSync(p.token, token, { mode: 0o600 });
@@ -431,6 +430,119 @@ function consumeResumeToken() {
   }
   if (!meta.loginId) return null;
   return meta;
+}
+
+// v1.0.25: Firebase session must survive update-resume. Before, the
+// refresh token only rode the one-time resume meta (encrypted) — if
+// safeStorage was unavailable at that moment, or the session was
+// already absent when the update was written, the session was lost
+// forever and diagnostics/profile uploads pended silently. Now the
+// refresh token is kept encrypted (safeStorage/DPAPI) in userData,
+// refreshed silently on every app entry/resume, and if it is truly
+// gone the app says so with a plain banner + one-click re-login
+// (app use is never blocked). Never stored plain, never logged.
+// Encryption for the stored refresh token: Electron safeStorage
+// (DPAPI on Windows) when available. Fallback (safeStorage missing,
+// e.g. no OS keyring): AES-256-GCM with a key derived from this PC's
+// login-record salt + userData path — never plain text, and the token
+// alone in the file is useless without this PC's login record. This
+// fallback exists because safeStorage unavailability is exactly how
+// the session was being lost across update restarts.
+function refreshFallbackKey() {
+  const salt = (loginRecord && loginRecord.salt) || 'muse-multi';
+  return crypto.scryptSync(`muse-multi-refresh:${app.getPath('userData')}`, salt, 32);
+}
+function encryptRefreshToken(token) {
+  if (safeStorage && typeof safeStorage.isEncryptionAvailable === 'function'
+    && safeStorage.isEncryptionAvailable()) {
+    return 'ss:' + safeStorage.encryptString(token).toString('base64');
+  }
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', refreshFallbackKey(), iv);
+  const data = Buffer.concat([cipher.update(token, 'utf8'), cipher.final()]);
+  return 'aes:' + Buffer.concat([iv, cipher.getAuthTag(), data]).toString('base64');
+}
+function decryptRefreshToken(enc) {
+  const str = String(enc || '');
+  if (str.startsWith('ss:')) {
+    return safeStorage.decryptString(Buffer.from(str.slice(3), 'base64'));
+  }
+  if (str.startsWith('aes:')) {
+    const raw = Buffer.from(str.slice(4), 'base64');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', refreshFallbackKey(), raw.subarray(0, 12));
+    decipher.setAuthTag(raw.subarray(12, 28));
+    return Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]).toString('utf8');
+  }
+  // Legacy v1.0.15-1.0.24 resume meta: bare base64 safeStorage blob.
+  return safeStorage.decryptString(Buffer.from(str, 'base64'));
+}
+function firebaseSessionPath() {
+  return path.join(app.getPath('userData'), 'muse-multi-firebase-session.json');
+}
+function saveFirebaseSession() {
+  try {
+    if (!firebaseSession || !firebaseSession.refreshToken) return;
+    const rec = {
+      uid: firebaseSession.uid || null,
+      email: firebaseSession.email || accountEmail || null,
+      refreshEncrypted: encryptRefreshToken(firebaseSession.refreshToken),
+      savedAt: new Date().toISOString(),
+    };
+    fs.writeFileSync(firebaseSessionPath() + '.tmp', JSON.stringify(rec, null, 2), { mode: 0o600 });
+    fs.renameSync(firebaseSessionPath() + '.tmp', firebaseSessionPath());
+  } catch {}
+}
+function loadStoredRefreshToken() {
+  try {
+    const rec = JSON.parse(fs.readFileSync(firebaseSessionPath(), 'utf8'));
+    if (!rec || !rec.refreshEncrypted) return null;
+    return {
+      refreshToken: decryptRefreshToken(rec.refreshEncrypted),
+      email: rec.email || null,
+    };
+  } catch { return null; }
+}
+let firebaseSessionCheck = null;
+async function ensureFirebaseSession(reason) {
+  if (!firebaseConfig) {
+    cloudSessionMissing = false;
+    return null;
+  }
+  if (firebaseSession) {
+    cloudSessionMissing = false;
+    logEvent('firebase-session', null, `present (${reason || 'check'})`);
+    return firebaseSession;
+  }
+  if (firebaseSessionCheck) return firebaseSessionCheck;
+  firebaseSessionCheck = (async () => {
+    const stored = loadStoredRefreshToken();
+    if (stored && stored.refreshToken) {
+      try {
+        const fresh = await firebase.refreshIdToken(firebaseConfig, stored.refreshToken);
+        firebaseSession = { ...fresh, email: stored.email || accountEmail };
+        accountEmail = accountEmail || firebaseSession.email || null;
+        cloudSessionMissing = false;
+        saveFirebaseSession(); // persist rotated refresh token
+        logEvent('firebase-session', null, `refreshed from stored token (${reason || 'check'})`);
+        syncStatus = 'Profile sync: on (Firebase) — session restored.';
+        pushState();
+        // Flush anything that pended while the session was absent.
+        uploadDiagnosticsLog('firebase session restored', { force: true });
+        uploadEventSummaries('firebase session restored');
+        scheduleProfileUpload();
+        return firebaseSession;
+      } catch (e) {
+        logEvent('firebase-session', null,
+          `stored refresh failed (${(e && e.code) || (e && e.message) || e}) — cloud login needed once`);
+      }
+    }
+    cloudSessionMissing = true;
+    syncStatus = 'Cloud login expired — log in once to resume sync and log upload. The app keeps working meanwhile.';
+    logEvent('firebase-session', null, `missing (${reason || 'check'}) — banner shown, app use not blocked`);
+    pushState();
+    return null;
+  })();
+  try { return await firebaseSessionCheck; } finally { firebaseSessionCheck = null; }
 }
 
 // ------------------------------------------------------------- profile sync
@@ -502,6 +614,7 @@ async function ensureFreshIdToken() {
   if (Date.now() < firebaseSession.expiresAt - 60000) return firebaseSession.idToken;
   const fresh = await firebase.refreshIdToken(firebaseConfig, firebaseSession.refreshToken);
   firebaseSession = { ...firebaseSession, ...fresh };
+  saveFirebaseSession(); // v1.0.25 rotated refresh token persists
   return firebaseSession.idToken;
 }
 // Change-only, debounced upload (free-tier friendly): called from
@@ -993,6 +1106,11 @@ function authPayload() {
     email: loggedIn ? (accountEmail || (firebaseConfig && loginId && loginId.includes('@') ? loginId : null)) : null,
     username: loggedIn ? (username || (!firebaseConfig ? loginId : null)) : null,
     syncStatus, // human-readable profile-sync state for Diagnostics
+    // v1.0.25: cloud session state for banner + Diagnostics (yes/no only)
+    configPresent: !!firebaseConfig,
+    sessionPresent: !!firebaseSession,
+    cloudSessionMissing: !!(firebaseConfig && loggedIn && !firebaseSession),
+    cloudRelogin,
   };
 }
 function statePayload() {
@@ -1552,7 +1670,10 @@ function enterApp(enterReason) {
   // v1.0.23: diagnostics upload on every app entry (login, resume,
   // update restart), forced past debounce/change-hash; version-change
   // and stale state are named in the reason.
-  setTimeout(() => {
+  setTimeout(async () => {
+    // v1.0.25: restore Firebase session first (stored encrypted
+    // refresh token), so the entry diagnostics upload can land.
+    await ensureFirebaseSession(enterReason || 'app entry');
     const reasons = [enterReason || 'app-entered'];
     if (diagVersionChanged) reasons.push(`version change to ${app.getVersion()}`);
     if (diagState.pending) reasons.push('pending upload');
@@ -1689,6 +1810,9 @@ async function completeLogin(id, session) {
   authFailures = 0;
   authCooldownUntil = 0;
   firebaseSession = session || null;
+  if (session) { saveFirebaseSession(); cloudSessionMissing = false; }
+  const wasRelogin = cloudRelogin;
+  cloudRelogin = false;
   // v1.0.15: track email + adopt the cached username only when it
   // belongs to this same email (never leak a previous user's alias).
   accountEmail = (session && session.email) || (String(id).includes('@') ? id : accountEmail);
@@ -1700,6 +1824,14 @@ async function completeLogin(id, session) {
   if (session) await syncProfileOnLogin(); // never blocks entry on failure
   saveAliasCache();
   sendAuthResult({ ok: true });
+  if (wasRelogin && appEntered) {
+    // v1.0.25: cloud re-login over the running app — flush pendings.
+    logEvent('firebase-session', null, 'present (cloud re-login) — flushing pending uploads');
+    uploadDiagnosticsLog('cloud re-login', { force: true });
+    uploadEventSummaries('cloud re-login');
+    scheduleProfileUpload();
+    pushState();
+  }
   enterApp('app-entered after login');
   // Fire-and-forget: pending daily summaries upload after entry, never
   // delaying the tiles. No Firebase session = stays local for later.
@@ -1719,12 +1851,24 @@ async function tryResumeAfterUpdate(meta) {
   authFailures = 0;
   authCooldownUntil = 0;
   let session = null;
-  if (firebaseConfig && meta.firebaseRefreshEncrypted && safeStorage
-    && typeof safeStorage.isEncryptionAvailable === 'function'
-    && safeStorage.isEncryptionAvailable()) {
+  if (firebaseConfig && !meta.firebaseRefreshEncrypted) {
+    // v1.0.25: resume meta carried no token (safeStorage/session was
+    // absent when written) — fall back to the persisted encrypted one.
+    const stored = loadStoredRefreshToken();
+    if (stored && stored.refreshToken) {
+      try {
+        const fresh = await firebase.refreshIdToken(firebaseConfig, stored.refreshToken);
+        session = { ...fresh, email: accountEmail || stored.email };
+        logEvent('firebase-session', null, 'refreshed from stored token (update resume)');
+      } catch (e) {
+        logEvent('firebase-session', null,
+          `stored refresh failed on resume (${(e && e.code) || (e && e.message) || e})`);
+      }
+    }
+  }
+  if (!session && firebaseConfig && meta.firebaseRefreshEncrypted) {
     try {
-      const refreshToken = safeStorage.decryptString(
-        Buffer.from(meta.firebaseRefreshEncrypted, 'base64'));
+      const refreshToken = decryptRefreshToken(meta.firebaseRefreshEncrypted);
       const fresh = await firebase.refreshIdToken(firebaseConfig, refreshToken);
       session = { ...fresh, email: accountEmail };
     } catch (e) {
@@ -1732,6 +1876,8 @@ async function tryResumeAfterUpdate(meta) {
     }
   }
   firebaseSession = session;
+  if (session) { saveFirebaseSession(); cloudSessionMissing = false; }
+  else if (firebaseConfig) cloudSessionMissing = true;
   recordEvents(['login_success', 'update_resume_login']);
   logEvent('update-resume', null, `entered without password after update to v${app.getVersion()}`);
   if (session) {
@@ -1798,7 +1944,7 @@ async function handleCreateLogin(d) {
   }
 }
 async function handleLogin(d) {
-  if (loggedIn) return;
+  if (loggedIn && !cloudRelogin) return; // v1.0.25 cloud re-login allowed
   const id = String((d && d.id) || '').trim();
   const password = String((d && d.password) || '');
   const waitMs = authCooldownUntil - Date.now();
@@ -1949,6 +2095,7 @@ async function handleChangeEmail(d) {
       expiresAt: updated.expiresAt,
     };
     accountEmail = firebaseSession.email;
+    saveFirebaseSession();
     recordEvent('email_changed');
     loginId = accountEmail;
     cacheLocalCredential(accountEmail, password); // offline fallback follows the new email
@@ -2003,7 +2150,11 @@ function parseCloudConfig(text) {
 }
 function handleSaveCloudConfig(text) {
   const reply = (result) => { if (win) win.webContents.send('cloud-config-result', result); };
-  if (loggedIn || firebaseConfig) { reply({ ok: false, error: 'Cloud login is already set up in this copy.' }); return; }
+  // v1.0.25: also reachable from Settings (simple UI) while logged in
+  // when this copy has NO config — real case: NSIS updates replaced
+  // the app folder, config beside the old portable exe was lost, and
+  // the auth-screen paste was unreachable after local login.
+  if (firebaseConfig) { reply({ ok: false, error: 'Cloud login is already set up in this copy.' }); return; }
   const cfg = parseCloudConfig(text);
   if (!cfg) {
     logEvent('cloud-config', null, 'cloud config saved via paste: no (could not parse)');
@@ -2026,10 +2177,15 @@ function handleSaveCloudConfig(text) {
     return;
   }
   firebaseConfig = cfg;
-  syncStatus = 'Profile sync: Firebase configured — log in to sync your profile.';
-  logEvent('cloud-config', null, 'cloud config saved via paste: yes');
+  diagUploadInfo.configPresent = true;
+  syncStatus = loggedIn
+    ? 'Cloud login expired — log in once to resume sync and log upload.'
+    : 'Profile sync: Firebase configured — log in to sync your profile.';
+  if (loggedIn && !firebaseSession) cloudSessionMissing = true;
+  logEvent('cloud-config', null, 'cloud config saved via paste: yes (userData, survives updates)');
   reply({ ok: true });
-  pushState(); // auth screen re-renders in cloud (Email) mode at once
+  pushState(); // auth screen / Settings re-render at once
+  if (loggedIn) ensureFirebaseSession('config pasted in Settings');
 }
 
 // ------------------------------------------------------------------ accounts
@@ -2096,11 +2252,13 @@ function renameAccount(id, name, color, group) {
 // only fills the generic "Muse N" default. Login/logout pages yield
 // nothing and the last known name is kept (never blank/generic flip).
 let accountNameScanAt = {}; // id -> last scan timestamp
-const GENERIC_ACCOUNT_NAMES = /^(muse|muse \d+|profile|account|settings|chat|chats|new chat|home|user|guest|sign in|log in|login|menu|more|activity|history|ideas|tasks|apps)$/i;
+const GENERIC_ACCOUNT_NAMES = /^(muse|muse \d+|profile|account|settings|chat|chats|new chat|home|user|guest|sign in|log in|login|menu|more|activity|history|ideas|tasks|apps|idle|online|offline|typing|working|thinking|away|busy|active|active now|just now|today|yesterday|now)$/i;
 function validAccountDisplayName(raw) {
   const s = String(raw || '').trim().replace(/\s+/g, ' ');
   if (s.length < 2 || s.length > 40) return null;
   if (s.includes('@') || /https?:/i.test(s)) return null;
+  if (/^\d{1,2}:\d{2}/.test(s) || /^\d+$/.test(s)) return null; // times/counts
+  if (/\b(dictate|attach|message|send|voice|microphone|composer)\b/i.test(s)) return null; // composer controls
   if (!/^[\p{L}\p{N}][\p{L}\p{N} ._-]*$/u.test(s)) return null;
   if (s.split(' ').length > 4) return null;
   if (GENERIC_ACCOUNT_NAMES.test(s)) return null;
@@ -2118,7 +2276,7 @@ async function scanAccountName(id) {
   if (!acc || !view || acc.nameSource === 'manual') return null;
   if (viewLoadState(id).status !== 'loaded') return null;
   const now = Date.now();
-  const throttle = acc.autoName ? 5 * 60 * 1000 : 60 * 1000;
+  const throttle = acc.autoName ? 5 * 60 * 1000 : 15 * 1000; // unnamed: retry soon (composer may render late)
   if (now - (accountNameScanAt[id] || 0) < throttle) return null;
   accountNameScanAt[id] = now;
   let found = null;
@@ -2140,6 +2298,50 @@ async function scanAccountName(id) {
       for (const el of document.querySelectorAll('[role="tooltip"], [data-tooltip], [class*="tooltip" i]')) {
         push(el.innerText, 'tooltip');
       }
+      // 2b) v1.0.25 chat-area assistant identity labels — the visible
+      //     name under/beside the assistant avatar in the chat UI
+      //     (screenshots: "AiSolution" under avatar, "LinkedIn
+      //     Engagement" tooltip, "MD 02"). Sender/author/assistant
+      //     shaped elements + short leaf text next to an avatar image.
+      for (const el of document.querySelectorAll(
+        '[data-testid*="assistant" i], [data-testid*="sender" i], [data-testid*="author" i], [data-testid*="agent-name" i], [class*="assistant-name" i], [class*="sender-name" i], [class*="author-name" i], [class*="agent-name" i], [class*="name-chip" i], [class*="identity" i]')) {
+        push(clean(el.getAttribute('aria-label') || el.innerText), 'assistant');
+      }
+      for (const img of document.querySelectorAll('img')) {
+        let box = img.parentElement;
+        for (let up = 0; up < 3 && box; up++) {
+          for (const leaf of box.querySelectorAll('*')) {
+            if (leaf.children.length) continue;
+            if (/^(button|a|time|svg|path)$/i.test(leaf.tagName)) continue;
+            if (leaf.closest && leaf.closest('button, a, [role="button"]')) continue;
+            const txt = (leaf.innerText || '').trim();
+            if (txt && txt.length >= 2 && txt.length <= 40) push(txt, 'assistant');
+          }
+          box = box.parentElement;
+        }
+      }
+      // 2c) v1.0.25 real tile-scan evidence: account name appears in
+      //     control-label order right after composer controls
+      //     (Message / Attach / Dictate a message -> "MD 02" /
+      //     "AiSolution"). Label after the last composer control is a
+      //     strong candidate (validated strictly in main).
+      try {
+        const labels = [];
+        for (const el of document.querySelectorAll('button, [role="button"], a, input[type="button"], input[type="submit"]')) {
+          if (!el.getClientRects || el.getClientRects().length === 0) continue;
+          const vals = [el.innerText, el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.value];
+          for (const v of vals) {
+            const t = String(v || '').trim().replace(/\s+/g, ' ');
+            if (t) { if (!labels.includes(t.slice(0, 60))) labels.push(t.slice(0, 60)); break; }
+          }
+        }
+        let lastComposer = -1;
+        labels.forEach((l, i) => {
+          if (/^(message|attach.*|dictate.*|send|voice|microphone)$/i.test(l)) lastComposer = i;
+        });
+        if (lastComposer >= 0 && labels[lastComposer + 1]) push(labels[lastComposer + 1], 'composer');
+        if (labels.length) push(labels[labels.length - 1], 'composer');
+      } catch {}
       // 3) Profile-shaped elements (testid / class / id), short text.
       for (const el of document.querySelectorAll(
         '[data-testid*="profile" i], [data-testid*="account" i], [data-testid*="user-name" i], [data-testid*="username" i], [data-testid*="display-name" i], [class*="profile-name" i], [class*="account-name" i], [class*="user-name" i], [class*="display-name" i]')) {
@@ -2185,23 +2387,30 @@ async function scanAccountName(id) {
       let m = title.match(/^(.{2,40})\s*[|·—-]\s*Muse$/i)
         || title.match(/^Muse\s*[|·—-]\s*(.{2,40})$/i);
       if (m) push(m[1], 'title');
-      return out.slice(0, 30);
+      return out.slice(0, 60);
     })()`);
   } catch { return null; }
   // Prefer profile-area candidates; validate strictly (2-40 chars, no
   // email/@, no chat sentences — validAccountDisplayName).
-  const rank = { profile: 0, tooltip: 1, element: 2, header: 3, storage: 4, meta: 5, title: 6 };
+  const rank = { profile: 0, tooltip: 1, assistant: 2, composer: 3, element: 4, header: 5, storage: 6, meta: 7, title: 8 };
   const valid = [];
   for (const cand of found || []) {
     const name = validAccountDisplayName(cand && cand.v);
-    if (name && !valid.some(v => v.name === name)) {
-      valid.push({ name, src: (cand && cand.src) || '?' });
+    if (!name) continue;
+    const src = (cand && cand.src) || '?';
+    const existing = valid.find(v => v.name === name);
+    if (existing) {
+      existing.count += 1; // repeated label = likelier identity
+      if ((rank[src] ?? 9) < (rank[existing.src] ?? 9)) existing.src = src;
+    } else {
+      valid.push({ name, src, count: 1 });
     }
   }
-  valid.sort((a, b) => (rank[a.src] ?? 9) - (rank[b.src] ?? 9));
+  valid.sort((a, b) => (rank[a.src] ?? 9) - (rank[b.src] ?? 9) || b.count - a.count);
   // Instrument: log what the real page offers (names only), once per
   // distinct set, so diagnostics settles where muse.ai keeps the name.
   const candLine = valid.map(v => `${v.name} (${v.src})`).join(', ');
+  if (process.env.MUSE_MULTI_NAME_DEBUG) logEvent('account-name', id, `raw candidates=${JSON.stringify(found).slice(0,400)}`);
   if (accountNameCandidatesSeen[id] !== candLine) {
     accountNameCandidatesSeen[id] = candLine;
     logEvent('account-name', id,
@@ -2816,6 +3025,27 @@ async function listVisibleButtons(id) {
 const TILE_SCAN_MS = Number(process.env.MUSE_MULTI_TILE_SCAN_MS) || 60000; // test hook
 let tileScanTimer = null;
 
+// v1.0.25: real tile-scan labels end with the account name after the
+// composer controls ("Dictate a message", "MD 02"). Apply that label
+// as the auto name when strictly valid and not already set/manual.
+function applyComposerAdjacentName(id, labels) {
+  const acc = ACCOUNTS.find(a => a.id === id);
+  if (!acc || acc.nameSource === 'manual' || acc.autoName) return;
+  const list = (labels || []).map(l => String(l || '').trim());
+  let lastComposer = -1;
+  list.forEach((l, i) => {
+    if (/^(message|attach.*|dictate.*|send|voice|microphone)$/i.test(l)) lastComposer = i;
+  });
+  const cand = lastComposer >= 0 ? list[lastComposer + 1] : list[list.length - 1];
+  const name = validAccountDisplayName(cand);
+  if (!name) return;
+  acc.autoName = name;
+  acc.nameSource = 'auto';
+  saveAccounts();
+  scheduleProfileUpload();
+  logEvent('account-name', id, `Muse ${id} -> ${name} (composer)`);
+  pushState();
+}
 async function scanTileLabels(id) {
   const view = views.get(id);
   if (!view) return null;
@@ -2873,6 +3103,7 @@ async function runTileScan() {
       line,
     };
     logEvent('tile-scan', acc.id, line);
+    applyComposerAdjacentName(acc.id, res.labels || []); // v1.0.25
     maybeStartApprovalHunt(acc.id, res.labels || [], 'tile-scan'); // v1.0.18
   }
   pushState();
@@ -2959,7 +3190,11 @@ const BOTTOM_NAV_JS = `
     return best ? best.row.map(c => c.el) : [];
   }
 `;
-const BOTTOM_NAV_FORBIDDEN = /settings|preferences|grid|apps\b|ideas?\b|lightbulb|menu|more options|profile|account settings/i;
+// Real labels (user PC diagnostics 2026-12-14): ["Chat","Feed","Ideas",
+// "Goals","Library","More"] — NO approval/history button. Sweep opens
+// "More" and looks for Activity/Approvals/History in that menu, and
+// checks the Goals page. Feed/Ideas/Library are never clicked.
+const BOTTOM_NAV_FORBIDDEN = /settings|preferences|grid|apps\b|ideas?\b|lightbulb|menu|more options|profile|account settings|feed|library/i;
 function bottomNavApprovalScore(label) {
   const s = String(label || '').trim().toLowerCase();
   if (!s || BOTTOM_NAV_FORBIDDEN.test(s)) return 0;
@@ -2984,6 +3219,11 @@ function bottomNavChatScore(label) {
 function chooseBottomNavButton(labels, kind) {
   const list = (labels || []).map(l => String(l || ''));
   if (list.length < 3) return null;
+  if (kind === 'more' || kind === 'goals') {
+    const want = kind === 'more' ? /^more$/i : /^goals$/i;
+    const index = list.findIndex(l => want.test(l.trim()));
+    return index >= 0 ? { index, score: 100, mode: 'label' } : null;
+  }
   const score = kind === 'chat' ? bottomNavChatScore : bottomNavApprovalScore;
   let best = null;
   list.forEach((label, index) => {
@@ -3063,6 +3303,45 @@ async function bottomNavClick(id, kind) {
     };
   } catch { return { ok: false, reason: 'click-failed', labels: probe.labels }; }
 }
+// v1.0.25: open bottom-nav "More", log its menu labels, click an
+// Activity/Approvals/History entry if present. Never clicks
+// Feed/Ideas/Library/Settings. Returns opener result for sweep place.
+async function openMoreMenuApproval(id) {
+  const nav = await bottomNavClick(id, 'more');
+  if (!nav.ok) return { ok: false, reason: `no More button (${nav.reason})` };
+  await sleep(700);
+  const view = views.get(id);
+  if (!view) return { ok: false, reason: 'no-view' };
+  try {
+    const res = await view.webContents.executeJavaScript(`(() => {
+      ${BOTTOM_NAV_JS}
+      const navEls = __mmBottomNav();
+      const inNav = (el) => navEls.some(n => n === el || n.contains(el));
+      const items = [];
+      for (const el of document.querySelectorAll('[role="menuitem"], [role="menu"] button, [role="menu"] a, button, [role="button"], a')) {
+        if (!__mmVisible(el) || inNav(el)) continue;
+        const label = __mmLabel(el);
+        if (label && label.length <= 60 && !items.some(i => i.label === label)) items.push({ el, label });
+      }
+      const labels = items.map(i => i.label).slice(0, 20);
+      const pick = items.find(i => /^(activity|approvals?|approval history|history|pending approvals?|approval requests?)$/i.test(i.label.trim()))
+        || items.find(i => /\b(approvals?|activity|history)\b/i.test(i.label)
+          && !/feed|ideas|library|settings|profile/i.test(i.label));
+      if (!pick) return { labels, clicked: null };
+      __mmClickEl(pick.el);
+      return { labels, clicked: pick.label };
+    })()`);
+    logEvent('bottom-nav', id,
+      `more-menu labels=[${(res.labels || []).map(l => JSON.stringify(l)).join(',')}]`);
+    if (!res.clicked) return { ok: false, reason: 'More menu has no Activity/Approvals/History entry' };
+    return { ok: true, via: `bottom-nav More menu "${res.clicked}"` };
+  } catch { return { ok: false, reason: 'More menu click failed' }; }
+}
+async function openGoalsPage(id) {
+  const nav = await bottomNavClick(id, 'goals');
+  if (!nav.ok) return { ok: false, reason: `no Goals button (${nav.reason})` };
+  return { ok: true, via: 'bottom-nav Goals' };
+}
 // After opening an approval/history/activity page, verify it really is
 // one before clicking anything: headings/labels/text OUTSIDE the bottom
 // nav must carry approval/history/activity/pending markers (the nav's
@@ -3075,7 +3354,7 @@ async function approvalPageVerify(id) {
       ${BOTTOM_NAV_JS}
       const navEls = __mmBottomNav();
       const inNav = (el) => navEls.some(n => n === el || n.contains(el));
-      const HEAD_MARK = /pending approvals?|approval history|approvals?|awaiting approval|needs approval|needs review|approval requests?|activity history|\\bhistory\\b|\\bactivity\\b|nothing pending|no pending|allowed\\s*·/i;
+      const HEAD_MARK = /pending approvals?|approval history|approvals?|awaiting approval|needs approval|needs review|approval requests?|activity history|\\bhistory\\b|\\bactivity\\b|\\bgoals\\b|nothing pending|no pending|allowed\\s*·/i;
       const BTN_MARK = /pending approvals?|approval history|awaiting approval|needs approval|needs review|approval requests?|nothing pending|no pending/i;
       const markers = [];
       // Headings first: a persistent header "Activity" button must not
@@ -3785,7 +4064,10 @@ async function sweepApproval(id, reason) {
               nav.ok ? (nav.mode === 'label' ? 'label' : 'position-fallback') : 'none');
           }
           if (!nav.ok) {
-            return { ok: false, reason: `no bottom-nav approval/history button (${nav.reason}; labels=[${(nav.labels || []).map(l => JSON.stringify(l)).join(',')}])` };
+            // Real nav has no approval button: try More menu.
+            const more = await openMoreMenuApproval(id);
+            if (more.ok) return more;
+            return { ok: false, reason: `no bottom-nav approval/history button (${nav.reason}; labels=[${(nav.labels || []).map(l => JSON.stringify(l)).join(',')}]); ${more.reason}` };
           }
           return { ok: true, via: `bottom-nav (${nav.mode}${nav.label ? ` "${nav.label}"` : ''})` };
         });
@@ -3836,8 +4118,11 @@ async function sweepApproval(id, reason) {
       if (canContinue()) {
         passFound += await checkApprovalPagePlace('activity', async () => {
           const label = await sweepClickActivity(id);
-          if (!label) return { ok: false, reason: 'no distinct Activity control outside the bottom nav' };
-          return { ok: true, via: `activity control "${label}"` };
+          if (label) return { ok: true, via: `activity control "${label}"` };
+          // Real nav: check Goals page for pending approvals.
+          const goals = await openGoalsPage(id);
+          if (goals.ok) return goals;
+          return { ok: false, reason: `no distinct Activity control; ${goals.reason}` };
         });
       }
       logEvent('approval-sweep', id,
@@ -4139,6 +4424,7 @@ async function uploadDiagnosticsLog(reason, opts) {
             `diagnostics upload got HTTP ${e.status} — refreshing Firebase session and retrying once`);
           const fresh = await firebase.refreshIdToken(firebaseConfig, firebaseSession.refreshToken);
           firebaseSession = { ...firebaseSession, ...fresh };
+          saveFirebaseSession();
           token = firebaseSession.idToken;
           await firebase.uploadDiagnosticsDoc(firebaseConfig, firebaseSession.uid, token, doc);
         } else throw e;
@@ -5512,6 +5798,18 @@ function onApp(channel, fn) {
 }
 ipcMain.on('create-login', (_e, d) => { handleCreateLogin(d); });
 ipcMain.on('login', (_e, d) => { handleLogin(d); });
+// v1.0.25: banner button — show login overlay over the running app to
+// restore the cloud session; cancel returns without blocking anything.
+onApp('cloud-relogin', () => {
+  if (!firebaseConfig || firebaseSession) return;
+  cloudRelogin = true;
+  logEvent('firebase-session', null, 'cloud re-login opened from banner');
+  pushState();
+});
+onApp('cloud-relogin-cancel', () => {
+  cloudRelogin = false;
+  pushState();
+});
 ipcMain.on('save-cloud-config', (_e, text) => { handleSaveCloudConfig(text); });
 ipcMain.on('check-for-updates', () => checkUpdates(true));
 ipcMain.on('install-update', () => installUpdate());

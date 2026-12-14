@@ -61,6 +61,8 @@ contextBridge.exposeInMainWorld('museMulti', {
   // Mandatory login gate (v1.0.5) — the only channels open before login.
   createLogin: (d) => ipcRenderer.send('create-login', d),
   login: (d) => ipcRenderer.send('login', d),
+  cloudRelogin: () => ipcRenderer.send('cloud-relogin'),
+  cloudReloginCancel: () => ipcRenderer.send('cloud-relogin-cancel'),
   onAuthResult: (cb) => ipcRenderer.on('auth-result', (_e, d) => cb(d)),
   onAccountResult: (cb) => ipcRenderer.on('account-result', (_e, d) => cb(d)),
   // v1.0.9 one-time cloud-login setup (paste firebaseConfig on the auth

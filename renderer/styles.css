@@ -206,3 +206,8 @@ body[data-theme="light"] .auth-box { background: #ffffff; border-color: #e2e5ec;
    layout + update. Advanced extras appear only with the Advanced toggle. */
 body[data-ui-mode="simple"] .advanced-only { display: none !important; }
 #liteSection .check { font-size: 15px; font-weight: 600; }
+
+/* v1.0.25 cloud-login-expired banner */
+#cloudBanner { background: var(--amber, #f59e0b); color: #111; padding: 9px 14px; font-weight: 700; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; flex-shrink: 0; }
+#cloudBanner.hidden { display: none; }
+#cloudBanner button { background: #111; color: #fff; border: 0; padding: 6px 12px; border-radius: 7px; cursor: pointer; font-weight: 600; }

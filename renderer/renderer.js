@@ -34,6 +34,7 @@ const I18N = {
     uiUpdatedToast: 'UI updated to {version} — no restart needed',
     advancedMode: 'Advanced',
     advancedHint: 'Simple mode shows only accounts, Always Allow, layout and updates. Turn on Advanced for priority, comments, companion and other extras.',
+    cloudExpired: 'Cloud login expired — log in once to resume sync and log upload.', cloudReloginBtn: 'Log in',
   },
   bn: {
     accounts: 'অ্যাকাউন্ট', priorityMode: 'Priority মোড', sets: 'সেট', autoFront: 'Allow এলে অটো সামনে আনবে',
@@ -66,6 +67,7 @@ const I18N = {
     uiUpdatedToast: 'UI update হয়ে {version} হয়েছে — restart লাগেনি',
     advancedMode: 'Advanced (বাড়তি সেটিংস)',
     advancedHint: 'সাধারণ মোডে শুধু অ্যাকাউন্ট, Always Allow, layout আর update দেখাবে। Priority, comment, companion আর বাকি বাড়তি জিনিসের জন্য Advanced চালু করুন।',
+    cloudExpired: 'Cloud login-এর মেয়াদ শেষ — sync আর log upload আবার চালু করতে একবার login করুন।', cloudReloginBtn: 'Login করুন',
   },
   mixed: {
     accounts: 'Accounts', priorityMode: 'Priority মোড', sets: 'Sets', autoFront: 'Allow এলে auto সামনে আনবে',
@@ -98,6 +100,7 @@ const I18N = {
     uiUpdatedToast: 'UI updated to {version} — restart লাগেনি',
     advancedMode: 'Advanced',
     advancedHint: 'Simple mode-এ শুধু accounts, Always Allow, layout আর update দেখাবে। Priority, comments, companion আর extras-এর জন্য Advanced on করুন।',
+    cloudExpired: 'Cloud login expired — sync আর log upload resume করতে একবার login করুন।', cloudReloginBtn: 'Log in',
   },
 };
 const t = (key) => (I18N[state.language] || I18N.en)[key] || I18N.en[key] || key;
@@ -399,6 +402,9 @@ function renderTop() {
   $('instantUiUpdatesOn').checked = state.instantUiUpdates !== false;
   $('uiVersionInfo').textContent = `App v${state.version || ''} · UI ${state.uiVersion || state.version || ''} (${state.uiSource || 'bundled'})`;
   $('uploadDiagnosticsOn').disabled = !(state.auth && state.auth.firebase);
+  // v1.0.25: paste-config reachable in simple UI when not configured
+  const cloudSec = $('cloudSetupSection');
+  if (cloudSec) cloudSec.classList.toggle('hidden', !!(state.auth && state.auth.firebase));
   $('uploadDiagHint').textContent = (state.auth && state.auth.firebase) ? t('uploadDiagHint') : t('uploadDiagLocal');
   // v1.0.24: last diagnostics upload result, plainly — ok/failed,
   // when, and why (HTTP status / no config / toggle off).
@@ -412,7 +418,18 @@ function renderTop() {
     else if (du.lastOkAt) duText = `Diagnostics log last uploaded OK: ${when(du.lastOkAt)} (attempts: ${du.attempts}).`;
     else duText = duText || 'Diagnostics log has not uploaded yet on this copy.';
   }
+  if (du) duText += ` Cloud config: ${du.configPresent ? 'yes' : 'no'} · Firebase session: ${du.sessionPresent ? 'yes' : 'no'}.`;
   $('diagUploadStatus').textContent = duText;
+  // v1.0.25 cloud-login-expired banner (never blocks app use)
+  const cloudBanner = $('cloudBanner');
+  if (cloudBanner) {
+    const missing = !!(state.auth && state.auth.cloudSessionMissing);
+    cloudBanner.classList.toggle('hidden', !missing);
+    if (missing) {
+      $('cloudBannerText').textContent = t('cloudExpired');
+      $('cloudReloginBtn').textContent = t('cloudReloginBtn');
+    }
+  }
   // v1.0.24: if a Muse display name was not auto-detected, say how to
   // set it once — manual rename persists and syncs.
   const unnamed = (state.accounts || []).filter(a => !a.autoName && a.nameSource !== 'manual');
@@ -445,13 +462,31 @@ function renderTop() {
 // for it. With Firebase configured the ID is an email and the same
 // credentials work on another PC, where the profile downloads.
 function authMode() {
+  if (state.auth && state.auth.cloudRelogin) return 'login';
   if (authModeOverride) return authModeOverride;
   return state.auth && state.auth.loginExists ? 'login' : 'create';
 }
 function renderAuth() {
   const auth = state.auth || {};
-  $('authOverlay').classList.toggle('hidden', !!auth.loggedIn);
-  if (auth.loggedIn) return;
+  const relogin = !!(auth.loggedIn && auth.cloudRelogin);
+  $('authOverlay').classList.toggle('hidden', !!auth.loggedIn && !relogin);
+  if (auth.loggedIn && !relogin) return;
+  if (relogin) {
+    $('authTitle').textContent = 'Cloud login';
+    $('authSub').textContent = t('cloudExpired');
+    $('authIdLabel').textContent = 'Email or User ID';
+    const idInput = $('authId');
+    if (!idInput.value && auth.email) idInput.value = auth.email;
+    $('authConfirmRow').classList.add('hidden');
+    $('authToggle').classList.add('hidden');
+    $('authCloudSetup').classList.add('hidden');
+    $('authCloudBox').classList.add('hidden');
+    $('authCancel').classList.remove('hidden');
+    $('authBtn').disabled = authBusy || authCooldownActive;
+    if (!authCooldownActive) $('authBtn').textContent = t('cloudReloginBtn');
+    return;
+  }
+  $('authCancel').classList.add('hidden');
   if (!authStateKnown) {
     $('authTitle').textContent = 'Muse Multi';
     $('authSub').textContent = 'Loading…';
@@ -856,6 +891,12 @@ $('themeBtn').onclick = () => window.museMulti.setTheme(state.theme === 'dark' ?
 // Login gate (v1.0.5): submit on button or Enter in any field; the
 // toggle switches between create and log-in (Firebase mode).
 $('authBtn').onclick = () => submitAuth();
+$('cloudReloginBtn').onclick = () => window.museMulti.cloudRelogin();
+$('settingsCloudSave').onclick = () => {
+  $('settingsCloudMsg').textContent = 'Saving…';
+  window.museMulti.saveCloudConfig($('settingsCloudText').value);
+};
+$('authCancel').onclick = () => window.museMulti.cloudReloginCancel();
 for (const fid of ['authId', 'authPassword', 'authConfirm']) {
   $(fid).addEventListener('keydown', (e) => { if (e.key === 'Enter') submitAuth(); });
 }
@@ -885,10 +926,13 @@ window.museMulti.onCloudConfigResult((d) => {
     // push that follows re-renders as Email/cloud mode.
     cloudBoxOpen = false;
     $('authCloudText').value = '';
+    const sc = $('settingsCloudText'); if (sc) sc.value = '';
+    const sm = $('settingsCloudMsg'); if (sm) sm.textContent = 'Cloud config saved. Log in once from the banner to resume sync and log upload.';
     setAuthError('');
     renderAuth();
   } else {
     setAuthError((d && d.error) || 'That config could not be saved.');
+    const sm2 = $('settingsCloudMsg'); if (sm2) sm2.textContent = (d && d.error) || 'That config could not be saved.';
   }
 });
 $('popoutBtn').onclick = () => window.museMulti.popoutAccount(state.focusedId);

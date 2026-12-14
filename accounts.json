@@ -1,74 +1,103 @@
 {
   "accounts": [
     {
+      "autoName": null,
       "color": "#7c5cff",
       "group": "Main",
       "id": 1,
       "name": "Muse 1",
+      "nameSource": null,
       "partition": "persist:muse-1"
     },
     {
+      "autoName": null,
       "color": "#0ea5e9",
       "group": "Main",
       "id": 2,
       "name": "Muse 2",
+      "nameSource": null,
       "partition": "persist:muse-2"
     },
     {
+      "autoName": null,
       "color": "#22c55e",
       "group": "Main",
       "id": 3,
       "name": "Muse 3",
+      "nameSource": null,
       "partition": "persist:muse-3"
     },
     {
+      "autoName": null,
       "color": "#f59e0b",
       "group": "Main",
       "id": 4,
       "name": "Muse 4",
+      "nameSource": null,
       "partition": "persist:muse-4"
     },
     {
+      "autoName": null,
       "color": "#ef4444",
       "group": "Main",
       "id": 5,
       "name": "Muse 5",
+      "nameSource": null,
       "partition": "persist:muse-5"
     },
     {
+      "autoName": null,
       "color": "#ec4899",
       "group": "Backup",
       "id": 6,
       "name": "Muse 6",
+      "nameSource": null,
       "partition": "persist:muse-6"
     },
     {
+      "autoName": null,
       "color": "#14b8a6",
       "group": "Backup",
       "id": 7,
       "name": "Muse 7",
+      "nameSource": null,
       "partition": "persist:muse-7"
     },
     {
+      "autoName": null,
       "color": "#f97316",
       "group": "Backup",
       "id": 8,
       "name": "Muse 8",
+      "nameSource": null,
       "partition": "persist:muse-8"
     },
     {
+      "autoName": null,
       "color": "#a855f7",
       "group": "Backup",
       "id": 9,
       "name": "Muse 9",
+      "nameSource": null,
       "partition": "persist:muse-9"
     },
     {
+      "autoName": null,
       "color": "#64748b",
       "group": "Backup",
       "id": 10,
       "name": "Muse 10",
+      "nameSource": null,
       "partition": "persist:muse-10"
+    },
+    {
+      "autoName": null,
+      "color": "#7c5cff",
+      "group": "Main",
+      "id": 11,
+      "name": "Extra",
+      "nameSource": null,
+      "partition": "persist:muse-11"
     }
   ],
   "note": "Names, groups and colors only. No passwords, no cookies, no tokens in this repo. New accounts get the next id and partition persist:muse-<id>."
