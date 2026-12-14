@@ -125,6 +125,13 @@ let diagLastHash = null;
 let diagUploadTimer = null; // pending debounced/rate-capped upload
 let diagHourlyTimer = null;
 let diagUploadInFlight = null;
+// v1.0.24: upload kept failing silently after 1.0.18 (bare catch, no
+// reason anywhere). Every attempt now records its result plainly —
+// local log + Settings — with backoff retry, so the real failure
+// (HTTP status / no session / no config / toggle off) is visible.
+let diagUploadInfo = { lastAttemptAt: 0, lastOkAt: 0, lastError: '', attempts: 0, configPresent: false, sessionPresent: false };
+let diagRetryTimer = null;
+let diagRetryDelayMs = 0;
 let eventStore = eventCounts.sanitizeStore(null, app.getVersion());
 let appCloseCounted = false; // v1.0.19: count app_close once per launch
 let eventSaveTimer = null;
@@ -1014,7 +1021,7 @@ function statePayload() {
     usageReport: usageReportPayload(),
     version: app.getVersion(),
     uiVersion: currentUiVersion(), uiSource: activeUiSource, lastUiUpdate,
-    diagnostics: { install: installInfo(), logPath: logFilePath(), recentLog: recentLogLines.slice(-30), tileScan: tileScanLatest, uploadStatus: diagUploadStatus, ui: uiDiagnostics(), ram: lastRamMetrics },
+    diagnostics: { install: installInfo(), logPath: logFilePath(), recentLog: recentLogLines.slice(-30), tileScan: tileScanLatest, uploadStatus: diagUploadStatus, uploadInfo: { ...diagUploadInfo, configPresent: !!firebaseConfig, sessionPresent: !!firebaseSession, toggleOn: !!uploadDiagnostics, pending: !!diagState.pending }, ui: uiDiagnostics(), ram: lastRamMetrics },
     viewLoad: Object.fromEntries([...viewLoad.entries()].map(([id, v]) => [id, { certInfo: v.certInfo, error: v.error, lastError: v.lastError, status: v.status, url: v.url }])),
   };
 }
@@ -1534,6 +1541,7 @@ function enterApp(enterReason) {
   logEvent('app-entered', null, `entered app v${app.getVersion()} — ${visibleIds().length} tiles shown and loading together; ${ACCOUNTS.length - visibleIds().length} accounts load when shown`);
   syncTileLoading();
   startTileScanTimer();
+  startAccountNameTimer(); // v1.0.24 name re-scan
   startApprovalSweepTimer();
   startTileViewWatchdog(); // v1.0.23 bounds/visibility drift repair
   ensureHiddenAlwaysAllowViews('enter-app');
@@ -1582,11 +1590,26 @@ function createWindow() {
   // app folder — dropping a real config in any of those turns Firebase
   // login + profile sync on with no rebuild. The shipped placeholder has
   // empty values and counts as not configured.
-  firebaseConfig = firebase.loadFirebaseConfig([
+  const cfgFound = firebase.loadFirebaseConfigWithSource([
     app.getPath('userData'),
     path.dirname(app.getPath('exe')),
     __dirname,
   ]);
+  firebaseConfig = cfgFound ? cfgFound.cfg : null;
+  // v1.0.24: installer updates replace the install folder — a config
+  // that only lived beside the exe could vanish with it. Copy a valid
+  // config into userData once so updates can never lose cloud login.
+  if (cfgFound && cfgFound.dir !== app.getPath('userData')) {
+    try {
+      const dest = path.join(app.getPath('userData'), 'firebase-config.json');
+      if (!fs.existsSync(dest)) {
+        fs.writeFileSync(dest + '.tmp', JSON.stringify(cfgFound.cfg, null, 2));
+        fs.renameSync(dest + '.tmp', dest);
+        logEvent('cloud-config', null, 'firebase config copied to userData so installer updates cannot lose it');
+      }
+    } catch {}
+  }
+  diagUploadInfo.configPresent = !!firebaseConfig;
   if (firebaseConfig) {
     syncStatus = 'Profile sync: Firebase configured — log in to sync your profile.';
   }
@@ -2088,6 +2111,7 @@ function accountDisplayName(acc) {
   if (acc.nameSource === 'manual') return acc.name;
   return acc.autoName || acc.name;
 }
+let accountNameCandidatesSeen = {}; // id -> last logged candidate set
 async function scanAccountName(id) {
   const acc = ACCOUNTS.find(a => a.id === id);
   const view = views.get(id);
@@ -2102,61 +2126,110 @@ async function scanAccountName(id) {
     found = await view.webContents.executeJavaScript(`(() => {
       const out = [];
       const push = (v, src) => { if (v) out.push({ v: String(v).trim(), src }); };
-      // 1) Profile/avatar/account aria-labels: "Profile: MD02" etc.
-      for (const el of document.querySelectorAll('[aria-label]')) {
-        const s = (el.getAttribute('aria-label') || '').trim();
-        const m = s.match(/^(?:profile|account|user|avatar|signed in as)[:\\-\\s]+(.{2,40})$/i);
-        if (m) push(m[1], 'aria');
+      const clean = (v) => String(v || '').replace(/^(?:profile|account|user|avatar|signed in as|my profile)[:\-\s]+/i, '').trim();
+      // 1) Profile/avatar/account aria-labels + titles + img alt (hover
+      //    tooltip text lives in title/aria-label on muse.ai avatars).
+      for (const el of document.querySelectorAll('[aria-label], [title], img[alt]')) {
+        const raw = (el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('alt') || '').trim();
+        if (!raw || raw.length > 60) continue;
+        const m = raw.match(/^(?:profile|account|user|avatar|signed in as|my profile)[:\-\s]+(.{2,40})$/i);
+        if (m) push(m[1], 'profile');
+        else if (/avatar|profile|account/i.test(String(el.className || '') + ' ' + (el.getAttribute('data-testid') || ''))) push(clean(raw), 'profile');
       }
-      // 2) Profile-shaped elements (testid / class / id), short text.
+      // 2) Tooltip elements (hover cards show the display name).
+      for (const el of document.querySelectorAll('[role="tooltip"], [data-tooltip], [class*="tooltip" i]')) {
+        push(el.innerText, 'tooltip');
+      }
+      // 3) Profile-shaped elements (testid / class / id), short text.
       for (const el of document.querySelectorAll(
-        '[data-testid*="profile" i], [data-testid*="account" i], [data-testid*="user-name" i], [data-testid*="username" i], [class*="profile-name" i], [class*="account-name" i], [class*="user-name" i]')) {
-        push(el.getAttribute('aria-label') || el.innerText, 'element');
+        '[data-testid*="profile" i], [data-testid*="account" i], [data-testid*="user-name" i], [data-testid*="username" i], [data-testid*="display-name" i], [class*="profile-name" i], [class*="account-name" i], [class*="user-name" i], [class*="display-name" i]')) {
+        push(clean(el.getAttribute('aria-label') || el.innerText), 'element');
       }
-      // 3) localStorage profile-shaped fields only (never tokens).
+      // 4) Header/banner short name-like text (first heading only).
       try {
-        for (let i = 0; i < localStorage.length; i++) {
-          const key = localStorage.key(i) || '';
-          if (!/profile|user|account/i.test(key)) continue;
-          if (/token|session|auth|password|secret/i.test(key)) continue;
-          const raw = localStorage.getItem(key) || '';
-          if (raw.length > 20000) continue;
-          try {
-            const obj = JSON.parse(raw);
-            const walk = (o, depth) => {
-              if (!o || typeof o !== 'object' || depth > 3) return;
-              for (const [k, v] of Object.entries(o)) {
-                if (/^(displayName|display_name|fullName|full_name|name)$/.test(k)
-                    && typeof v === 'string') push(v, 'storage');
-                else if (v && typeof v === 'object') walk(v, depth + 1);
-              }
-            };
-            walk(obj, 0);
-          } catch {}
-        }
+        const h = document.querySelector('header h1, header h2, [role="banner"] h1');
+        if (h) push(h.innerText, 'header');
       } catch {}
-      // 4) Document title pattern: "MD02 | Muse" / "Muse — MD02".
+      // 5) Meta tags.
+      for (const sel of ['meta[property="og:title"]', 'meta[name="author"]', 'meta[property="profile:username"]']) {
+        const el = document.querySelector(sel);
+        if (el) push(el.getAttribute('content'), 'meta');
+      }
+      // 6) localStorage + sessionStorage profile/name fields (never tokens).
+      for (const store of [window.localStorage, window.sessionStorage]) {
+        try {
+          for (let i = 0; i < store.length; i++) {
+            const key = store.key(i) || '';
+            if (/token|session|auth|password|secret|cookie/i.test(key)) continue;
+            if (!/profile|user|account|display|name/i.test(key)) continue;
+            const raw = store.getItem(key) || '';
+            if (!raw || raw.length > 20000) continue;
+            if (raw.length <= 40 && /name/i.test(key)) { push(raw, 'storage'); continue; }
+            try {
+              const obj = JSON.parse(raw);
+              const walk = (o, depth) => {
+                if (!o || typeof o !== 'object' || depth > 4) return;
+                for (const [k, v] of Object.entries(o)) {
+                  if (/^(displayName|display_name|fullName|full_name|name|username|userName)$/.test(k)
+                      && typeof v === 'string') push(v, 'storage');
+                  else if (v && typeof v === 'object') walk(v, depth + 1);
+                }
+              };
+              walk(obj, 0);
+            } catch {}
+          }
+        } catch {}
+      }
+      // 7) Document title pattern: "MD02 | Muse" / "Muse — MD02".
       const title = (document.title || '').trim();
-      let m = title.match(/^(.{2,40})\\s*[|·—-]\\s*Muse$/i)
-        || title.match(/^Muse\\s*[|·—-]\\s*(.{2,40})$/i);
+      let m = title.match(/^(.{2,40})\s*[|·—-]\s*Muse$/i)
+        || title.match(/^Muse\s*[|·—-]\s*(.{2,40})$/i);
       if (m) push(m[1], 'title');
-      return out.slice(0, 10);
+      return out.slice(0, 30);
     })()`);
   } catch { return null; }
+  // Prefer profile-area candidates; validate strictly (2-40 chars, no
+  // email/@, no chat sentences — validAccountDisplayName).
+  const rank = { profile: 0, tooltip: 1, element: 2, header: 3, storage: 4, meta: 5, title: 6 };
+  const valid = [];
   for (const cand of found || []) {
     const name = validAccountDisplayName(cand && cand.v);
-    if (!name) continue;
-    if (acc.autoName !== name) {
-      acc.autoName = name;
-      if (acc.nameSource !== 'manual') acc.nameSource = 'auto';
-      saveAccounts();
-      scheduleProfileUpload();
-      logEvent('account-name', id, `Muse ${id} -> ${name}`);
-      pushState();
+    if (name && !valid.some(v => v.name === name)) {
+      valid.push({ name, src: (cand && cand.src) || '?' });
     }
-    return name;
   }
-  return null; // login page / not found: keep last known name
+  valid.sort((a, b) => (rank[a.src] ?? 9) - (rank[b.src] ?? 9));
+  // Instrument: log what the real page offers (names only), once per
+  // distinct set, so diagnostics settles where muse.ai keeps the name.
+  const candLine = valid.map(v => `${v.name} (${v.src})`).join(', ');
+  if (accountNameCandidatesSeen[id] !== candLine) {
+    accountNameCandidatesSeen[id] = candLine;
+    logEvent('account-name', id,
+      `Muse ${id} name candidates=[${candLine || 'none found on page'}]`);
+  }
+  const best = valid[0];
+  if (!best) return null; // login page / not found: keep last known name
+  if (acc.autoName !== best.name) {
+    acc.autoName = best.name;
+    if (acc.nameSource !== 'manual') acc.nameSource = 'auto';
+    saveAccounts();
+    scheduleProfileUpload();
+    logEvent('account-name', id, `Muse ${id} -> ${best.name} (${best.src})`);
+    pushState();
+  }
+  return best.name;
+}
+// v1.0.24: also re-scan every 5 min (load + tile-scan/sweep already
+// call scanAccountName, throttled inside).
+let accountNameTimer = null;
+function startAccountNameTimer() {
+  if (accountNameTimer) return;
+  const ms = Number(process.env.MUSE_MULTI_NAME_SCAN_MS) || 5 * 60 * 1000; // test hook
+  accountNameTimer = setInterval(() => {
+    if (!loggedIn) return;
+    for (const acc of ACCOUNTS) if (views.has(acc.id)) scanAccountName(acc.id);
+  }, ms);
+  if (accountNameTimer.unref) accountNameTimer.unref();
 }
 
 // ------------------------------------------------------------ Allow engine
@@ -3944,6 +4017,9 @@ function loadDiagState() {
       lastHash: raw.lastHash || null,
       pending: !!raw.pending,
     };
+    if (raw.uploadInfo && typeof raw.uploadInfo === 'object') {
+      diagUploadInfo = { ...diagUploadInfo, ...raw.uploadInfo };
+    }
   } catch {}
   diagLastUploadAt = diagState.lastUploadAt || 0;
   diagLastHash = diagState.lastHash || null;
@@ -3957,6 +4033,7 @@ function loadDiagState() {
 function persistDiagState() {
   diagState.lastUploadAt = diagLastUploadAt || diagState.lastUploadAt || 0;
   diagState.lastHash = diagLastHash || diagState.lastHash || null;
+  diagState.uploadInfo = diagUploadInfo;
   try {
     fs.writeFileSync(diagStatePath() + '.tmp', JSON.stringify(diagState, null, 2));
     fs.renameSync(diagStatePath() + '.tmp', diagStatePath());
@@ -3982,20 +4059,58 @@ function scheduleDiagnosticsUpload(reason) {
   if (diagUploadTimer.unref) diagUploadTimer.unref();
 }
 
+function diagFailureReason(e) {
+  const status = e && e.status ? `HTTP ${e.status}` : '';
+  const code = e && e.code ? String(e.code) : '';
+  const msg = String((e && e.message) || e || 'unknown error')
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[email]')
+    .slice(0, 160);
+  return [status, code, msg].filter(Boolean).join(' — ');
+}
+function scheduleDiagRetry(reason) {
+  if (diagRetryTimer) return;
+  const base = Number(process.env.MUSE_MULTI_DIAG_RETRY_MS) || 60000; // test hook
+  diagRetryDelayMs = diagRetryDelayMs ? Math.min(diagRetryDelayMs * 5, 60 * 60 * 1000) : base;
+  const wait = diagRetryDelayMs;
+  diagRetryTimer = setTimeout(() => {
+    diagRetryTimer = null;
+    uploadDiagnosticsLog(`retry after failure (${reason})`, { force: true });
+  }, wait);
+  if (diagRetryTimer.unref) diagRetryTimer.unref();
+  logEvent('diagnostics-upload', null,
+    `diagnostics upload retry queued in ${Math.round(wait / 1000)}s (${reason})`);
+}
+
 async function uploadDiagnosticsLog(reason, opts) {
   const force = !!(opts && opts.force); // bypass 5-min cap + change-hash
-  if (!uploadDiagnostics) return false; // Settings toggle OFF blocks all
+  diagUploadInfo.configPresent = !!firebaseConfig;
+  diagUploadInfo.sessionPresent = !!firebaseSession;
+  if (!uploadDiagnostics) {
+    diagUploadStatus = 'Diagnostics upload is OFF in Settings — log stays on this PC.';
+    logEvent('diagnostics-upload', null, `diagnostics log upload: skipped (${reason}) — toggle OFF in Settings`);
+    pushState();
+    return false;
+  }
   if (!loggedIn) return false;
-  if (!firebaseConfig || !firebaseSession) {
+  if (!firebaseConfig) {
+    // v1.0.24: plain, visible — never silent. Placeholder config after
+    // an installer update lands here.
+    diagState.pending = true;
+    persistDiagState();
+    diagUploadStatus = 'Cloud login not configured on this copy — diagnostics log stays on this PC. Set up cloud login (paste config) on the login screen.';
+    logEvent('diagnostics-upload', null,
+      `diagnostics log upload: failed (${reason}) — cloud login not configured (no valid firebase-config.json found)`);
+    pushState();
+    return false;
+  }
+  if (!firebaseSession) {
     if (force) {
-      // e.g. resume entry whose Firebase session could not refresh:
-      // never silently drop the upload — persist pending and retry on
-      // next login / hourly check.
       diagState.pending = true;
       persistDiagState();
       diagUploadStatus = 'Diagnostics upload pending — will upload when Firebase session is available.';
       logEvent('diagnostics-upload', null,
         `diagnostics log upload: deferred (${reason}) — no Firebase session yet; pending upload saved, will retry`);
+      scheduleDiagRetry(reason);
       pushState();
     }
     return false;
@@ -4006,32 +4121,51 @@ async function uploadDiagnosticsLog(reason, opts) {
     return false;
   }
   const run = (async () => {
+    diagUploadInfo.attempts += 1;
+    diagUploadInfo.lastAttemptAt = Date.now();
     try {
       const doc = buildCurrentDiagnosticsDoc();
       const hash = diagnosticsDocHash(doc);
       if (!force && hash === diagLastHash) return true; // change-only (force bypasses)
-      const token = await ensureFreshIdToken();
+      let token = await ensureFreshIdToken();
       if (!token || !firebaseSession) throw new Error('no Firebase session');
-      await firebase.uploadDiagnosticsDoc(firebaseConfig, firebaseSession.uid, token, doc);
+      try {
+        await firebase.uploadDiagnosticsDoc(firebaseConfig, firebaseSession.uid, token, doc);
+      } catch (e) {
+        // 401/403: stale idToken is the likely cause — force one
+        // refresh and retry the REST write once before giving up.
+        if ((e && (e.status === 401 || e.status === 403)) && firebaseSession.refreshToken) {
+          logEvent('diagnostics-upload', null,
+            `diagnostics upload got HTTP ${e.status} — refreshing Firebase session and retrying once`);
+          const fresh = await firebase.refreshIdToken(firebaseConfig, firebaseSession.refreshToken);
+          firebaseSession = { ...firebaseSession, ...fresh };
+          token = firebaseSession.idToken;
+          await firebase.uploadDiagnosticsDoc(firebaseConfig, firebaseSession.uid, token, doc);
+        } else throw e;
+      }
       diagLastHash = hash;
       recordEvent('diagnostics_upload_success');
       diagLastUploadAt = Date.now();
+      diagUploadInfo.lastOkAt = diagLastUploadAt;
+      diagUploadInfo.lastError = '';
+      diagRetryDelayMs = 0;
       diagState.pending = false;
       diagState.lastSeenVersion = app.getVersion();
       diagVersionChanged = false;
       persistDiagState();
       diagUploadStatus = `Diagnostics log uploaded to Firebase (${reason}, ${new Date().toLocaleTimeString()}).`;
-      logEvent('diagnostics-upload', null, `diagnostics log upload: yes (${reason}, ${doc.lines.length} lines)`);
+      logEvent('diagnostics-upload', null, `diagnostics log upload: ok (${reason}, ${doc.lines.length} lines)`);
       pushState();
       return true;
-    } catch {
+    } catch (e) {
       recordEvent('diagnostics_upload_fail');
       diagState.pending = true;
+      const why = diagFailureReason(e);
+      diagUploadInfo.lastError = why;
       persistDiagState();
-      // Offline / rules not pasted yet / quota: stay local, retry at the
-      // next trigger. Never popup, never block core.
-      diagUploadStatus = 'Diagnostics log is saved on this PC; Firebase upload will retry automatically.';
-      logEvent('diagnostics-upload', null, `diagnostics log upload: no (${reason})`);
+      diagUploadStatus = `Diagnostics upload failed: ${why}. Saved on this PC; retrying automatically.`;
+      logEvent('diagnostics-upload', null, `diagnostics log upload: failed (${reason}) — ${why}`);
+      scheduleDiagRetry(reason);
       pushState();
       return false;
     } finally {

@@ -400,7 +400,26 @@ function renderTop() {
   $('uiVersionInfo').textContent = `App v${state.version || ''} · UI ${state.uiVersion || state.version || ''} (${state.uiSource || 'bundled'})`;
   $('uploadDiagnosticsOn').disabled = !(state.auth && state.auth.firebase);
   $('uploadDiagHint').textContent = (state.auth && state.auth.firebase) ? t('uploadDiagHint') : t('uploadDiagLocal');
-  $('diagUploadStatus').textContent = (state.diagnostics && state.diagnostics.uploadStatus) || '';
+  // v1.0.24: last diagnostics upload result, plainly — ok/failed,
+  // when, and why (HTTP status / no config / toggle off).
+  const du = (state.diagnostics && state.diagnostics.uploadInfo) || null;
+  let duText = (state.diagnostics && state.diagnostics.uploadStatus) || '';
+  if (du) {
+    const when = (ts) => ts ? new Date(ts).toLocaleString() : 'never';
+    if (!du.configPresent) duText = 'Cloud login not configured on this copy — diagnostics log stays on this PC.';
+    else if (!du.toggleOn) duText = 'Diagnostics upload is OFF — log stays on this PC.';
+    else if (du.lastError) duText = `Last diagnostics upload FAILED (${when(du.lastAttemptAt)}): ${du.lastError}. Retrying automatically. Last OK: ${when(du.lastOkAt)}.`;
+    else if (du.lastOkAt) duText = `Diagnostics log last uploaded OK: ${when(du.lastOkAt)} (attempts: ${du.attempts}).`;
+    else duText = duText || 'Diagnostics log has not uploaded yet on this copy.';
+  }
+  $('diagUploadStatus').textContent = duText;
+  // v1.0.24: if a Muse display name was not auto-detected, say how to
+  // set it once — manual rename persists and syncs.
+  const unnamed = (state.accounts || []).filter(a => !a.autoName && a.nameSource !== 'manual');
+  const nameHint = $('accountNameHint');
+  if (nameHint) nameHint.textContent = unnamed.length
+    ? `Account name not detected yet for ${unnamed.map(a => a.baseName || a.name).join(', ')} — double-click the account in the sidebar and rename it once (e.g. MD02); it will stay and sync.`
+    : '';
   renderUpdate();
   // v1.0.15 Account section (Settings). Inputs are not clobbered while
   // typing; email change needs Firebase, local mode explains itself.

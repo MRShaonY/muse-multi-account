@@ -1,7 +1,13 @@
-# Muse Multi — v1.0.23 (Windows)
+# Muse Multi — v1.0.24 (Windows)
 
 10+ Muse accounts in one Windows window, behind one mandatory login. Split grid 1 / 4 / 6 / 9, priority, Allow brings to front, per-account Always Allow with 3/4/5-second delay, Always Allow All button, Firebase login + cloud profile sync (optional), per-account usage analysis, Chrome + Mobile Live Companions, fully automatic updates (download, install and restart by itself, 10s cancel grace), and an account-wide pending-approval finder for cards waiting in another chat.
 
+
+## What's new in v1.0.24
+
+- **Diagnostics upload failures are no longer silent.** Live failure: the Firebase diagnostics doc stayed stale at v1.0.18 through 1.0.20→1.0.23 updates and logins — the upload error was swallowed by a bare catch with no reason anywhere. Now every attempt logs its result plainly (`[diagnostics-upload] ok/failed … HTTP 403 — PERMISSION_DENIED — …`), Settings → Diagnostics shows last OK/failed time + reason + attempt count, failures retry with backoff (1m → 5m → 25m → 1h), a 401/403 forces one Firebase session refresh and retries the write once, a missing/placeholder config says plainly "Cloud login not configured on this copy", toggle OFF logs as skipped, and a valid config found beside the exe is copied into userData once so installer updates can never lose cloud login.
+- **Account-name detection broadened + instrumented.** Real names (MD02, AiSolution, LinkedIn Engagement) did not appear after 1.0.23 — detection missed the real muse.ai DOM. Candidates now also come from avatar `title`/img `alt` (hover tooltip), tooltip elements, display-name testids/classes, header heading, meta tags, and sessionStorage name fields, ranked profile-area first, still strict (2–40 chars, no email/@, no chat sentences). Every distinct candidate set logs `[account-name] Muse N name candidates=[...]` (names only) so diagnostics shows what the real page offers. Scans run on load, on tile-scan/sweep, and every 5 minutes. If no name is detected, Settings says to double-click the account in the sidebar and rename once — manual rename persists and syncs, and always wins.
+- Honest caveat: where muse.ai actually keeps the display name, and the real Firebase write failure reason on the user's PC, are unproven until the candidate/status lines land in diagnostics; v1.0.24 is the instrument that makes both visible.
 
 ## What's new in v1.0.23
 

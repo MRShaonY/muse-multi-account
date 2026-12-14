@@ -32,9 +32,10 @@ const REQUEST_TIMEOUT_MS = 10000;
 // distinction for its offline fallback. Auth rejections carry the
 // Firebase error code (EMAIL_EXISTS, INVALID_LOGIN_CREDENTIALS, ...).
 class FirebaseError extends Error {
-  constructor(message, code) {
+  constructor(message, code, status) {
     super(message);
     this.code = code || 'UNKNOWN';
+    this.status = status || null; // v1.0.24: HTTP status for plain failure logs
   }
 }
 
@@ -48,15 +49,19 @@ function isValidConfig(cfg) {
 // main.js passes: userData, the folder next to the .exe, the app folder —
 // so the user can drop the file beside the portable exe or into userData
 // and sync turns on without a rebuild.
-function loadFirebaseConfig(dirs) {
+function loadFirebaseConfigWithSource(dirs) {
   for (const dir of dirs || []) {
     if (!dir) continue;
     try {
       const cfg = JSON.parse(fs.readFileSync(path.join(dir, 'firebase-config.json'), 'utf8'));
-      if (isValidConfig(cfg)) return cfg;
+      if (isValidConfig(cfg)) return { cfg, dir };
     } catch { /* not here / not valid — keep looking */ }
   }
   return null;
+}
+function loadFirebaseConfig(dirs) {
+  const found = loadFirebaseConfigWithSource(dirs);
+  return found ? found.cfg : null;
 }
 
 async function fetchJson(url, options) {
@@ -187,7 +192,7 @@ async function downloadProfileDoc(cfg, uid, idToken) {
   if (status === 404) return null;
   if (status !== 200 || !body) {
     const msg = (body && body.error && body.error.message) || `Firestore download failed (HTTP ${status}).`;
-    throw new FirebaseError(msg, (body && body.error && body.error.status) || `HTTP_${status}`);
+    throw new FirebaseError(msg, (body && body.error && body.error.status) || `HTTP_${status}`, status);
   }
   const profile = {};
   for (const [k, val] of Object.entries(body.fields || {})) profile[k] = fromFirestoreValue(val);
@@ -204,7 +209,7 @@ async function uploadProfileDoc(cfg, uid, idToken, profile) {
   });
   if (status !== 200) {
     const msg = (body && body.error && body.error.message) || `Firestore upload failed (HTTP ${status}).`;
-    throw new FirebaseError(msg, (body && body.error && body.error.status) || `HTTP_${status}`);
+    throw new FirebaseError(msg, (body && body.error && body.error.status) || `HTTP_${status}`, status);
   }
   return true;
 }
@@ -230,7 +235,7 @@ async function uploadEventSummaryDoc(cfg, uid, idToken, summary) {
   });
   if (status !== 200) {
     const msg = (body && body.error && body.error.message) || `Firestore event-summary upload failed (HTTP ${status}).`;
-    throw new FirebaseError(msg, (body && body.error && body.error.status) || `HTTP_${status}`);
+    throw new FirebaseError(msg, (body && body.error && body.error.status) || `HTTP_${status}`, status);
   }
   return true;
 }
@@ -255,7 +260,7 @@ async function uploadDiagnosticsDoc(cfg, uid, idToken, doc) {
   });
   if (status !== 200) {
     const msg = (body && body.error && body.error.message) || `Firestore diagnostics upload failed (HTTP ${status}).`;
-    throw new FirebaseError(msg, (body && body.error && body.error.status) || `HTTP_${status}`);
+    throw new FirebaseError(msg, (body && body.error && body.error.status) || `HTTP_${status}`, status);
   }
   return true;
 }
@@ -264,6 +269,7 @@ module.exports = {
   FirebaseError,
   isValidConfig,
   loadFirebaseConfig,
+  loadFirebaseConfigWithSource,
   signUp,
   signIn,
   updateEmail,
