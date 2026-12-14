@@ -1,6 +1,6 @@
-# Muse Multi — Handover for any Muse agent (v1.0.8, Windows)
+# Muse Multi — Handover for any Muse agent (v1.0.9, Windows)
 
-Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.8. 10+ Muse accounts in one window behind one mandatory login, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
+Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.9. 10+ Muse accounts in one window behind one mandatory login, split-screen grid, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
 
 ## Single source of truth
 - GitHub private repo (user chose GitHub, 2026-12-09). Proposed name: **`muse-multi-account`**. Repo does NOT exist yet — see README "GitHub setup" for the exact steps. This folder is the repo root.
@@ -270,3 +270,22 @@ User requirement (2026-12-14 00:46): approval cards often show an Always allow t
 - (e) Toggle already ON: zero toggle clicks, Allow clicked with toggleState true — never turned off.
 - node --check all JS; fresh asar verified (1.0.8, clickApproval markers, placeholder config). Sign step fails on VM after pack as before; portable zip is the deliverable.
 - Deliverables: Muse-Multi-Setup-1.0.8-firebase.zip (real config beside exe, verified inside), Muse-Multi-Setup-1.0.8.zip (PLAIN release asset, placeholder config — parent publishes release v1.0.8 via the custom.github-releases connector), source zip.
+
+## Version 1.0.9 (2026-12-14) — login screen: always offer Log in + paste cloud config + update on first screen
+
+User screenshot (2026-12-14 12:46, plain v1.0.7 on another laptop): fresh install without Firebase config showed "Create your login" with NO way to switch to Log in — he already has a login and asked how existing users enter. Cause: `renderAuth()` hid the "I already have a login" toggle unless Firebase config was loaded. Then two additions same day: he will keep that plain install and update via the Update button (public asset can never carry his real config), and he will not log in yet — so where is the Update option? It sat behind the login gate.
+
+### Changes (login screen + updater start only; core unchanged)
+- Toggle ALWAYS visible on the auth screen, config or not, create or login mode.
+- Login submit with no local record AND no Firebase config: plain error ("No login found on this PC, and cloud login is not set up in this copy. Use \"Set up cloud login (paste config)\" below…"), no cooldown (not a guessing attempt); wrong-password cooldown unchanged.
+- Create mode without config: subtitle plainly says "This copy has no cloud sync, so the profile stays on this PC."
+- Startup log line: `firebase config loaded: yes/no; local login record exists: yes/no` (no secrets).
+- **Paste cloud config (one-time):** auth screen shows "Set up cloud login (paste config)" only when no config is loaded. Accepts the firebaseConfig as JSON or the Firebase-console JS snippet (`const firebaseConfig = {...};`, unquoted keys, single quotes, trailing commas — normalised, never eval'd). Validates non-empty apiKey/projectId/authDomain; saves string fields to `userData/firebase-config.json` (searched first at startup, untouched by in-app updates); takes effect immediately, no restart (label becomes Email, sign-in proceeds). Invalid: plain error, nothing saved. Contents never logged — only `cloud config saved via paste: yes/no`.
+- **Update on the first screen:** update checker starts at app startup BEFORE login (1s initial check, then 6h; idempotent). Auth screen shows "⬆ Update available: vX.Y.Z — Update" when a newer release exists, a plain status line (up to date / checking / could not check), and a "Check for updates" link. Click = same download → size verify → apply → rollback → relaunch; install only on click. `check-for-updates`/`install-update` IPC open pre-login; views/scheduler/companion still start only after login. Main-screen top-right button unchanged.
+- **Bug found by testing:** updater-apply inherited `ELECTRON_RUN_AS_NODE=1` into the relaunch spawn, so the updated app would start as plain Node. `relaunch()` now strips it from the child env.
+- Auth-screen strings remain English-only (they were hardcoded English before; consistent, noted).
+
+### Testing (VM Xvfb + CDP, fake-Muse + Firebase mock + mock releases; muse.ai proxy-blocked on VM, NOT proven — user confirms on PC)
+- 54/54 PASS. (a) Fresh no-config: Create screen, toggle visible, no-cloud-sync subtitle, 0 page loads pre-login; toggle → Log in (confirm hidden); submit → clear no-login error, still gated, no cooldown. (d) Create local login → enters, 4 tiles together (32ms spread). Auto-allow regression: Always-allow toggle ON + Allow clicked, allow-path logged. (c) Relaunch: Log in screen, toggle visible, wrong password rejected + 2s cooldown, correct enters. (b) Firebase mock config: Email label, toggle visible, login-mode sign-in, profile downloaded/applied. (f) Garbage paste → clear error, no file; incomplete → missing-fields error, nothing saved. (e) Valid paste (JS wrapper) → Email mode at once, config in userData, contents not in log, sign-in + profile download work. (g) Restart → still firebase mode. (i) No newer release → no auth update button, status "up to date", Check link re-checks. (j) Pre-login: 0 Muse loads, companion refused, only updater ran. (h) Mock v1.0.10 → Update button on auth screen before login; click installs (marker replaced), firebase-config.json + accounts.json beside exe preserved, app relaunches to auth screen, userData log intact.
+- node --check all JS; fresh asar verified (1.0.9, placeholder config). Sign step fails on VM after pack as before; portable zip is the deliverable.
+- Deliverables: Muse-Multi-Setup-1.0.9-firebase.zip (real config beside exe, verified inside), Muse-Multi-Setup-1.0.9.zip (PLAIN release asset, placeholder config — parent publishes release v1.0.9 via the custom.github-releases connector so the plain 1.0.7 install updates via its Update button, then the user pastes the config once), source zip.

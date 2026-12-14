@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Muse Multi — v1.0.8</title>
+<title>Muse Multi — v1.0.9</title>
 <link rel="stylesheet" href="styles.css" />
 </head>
 <body data-theme="dark">
@@ -12,7 +12,7 @@
      companion/scheduler until login succeeds. -->
 <div id="authOverlay">
   <div class="auth-box">
-    <div class="brand auth-brand">Muse <span>Multi</span><small>v1.0.8 · Windows</small></div>
+    <div class="brand auth-brand">Muse <span>Multi</span><small>v1.0.9 · Windows</small></div>
     <h2 id="authTitle">Log in</h2>
     <p id="authSub">Enter your login to open Muse Multi.</p>
     <label id="authIdLabel" for="authId">Login ID</label>
@@ -26,11 +26,25 @@
     <button id="authBtn">Log in</button>
     <p id="authErr" class="err"></p>
     <button id="authToggle" class="linklike hidden">I already have a login</button>
+    <!-- v1.0.9: one-time cloud-login setup for copies without a Firebase
+         config (e.g. installed from the plain public release). Paste the
+         firebaseConfig once; it is saved in userData and survives updates. -->
+    <button id="authCloudSetup" class="linklike hidden">Set up cloud login (paste config)</button>
+    <div id="authCloudBox" class="hidden">
+      <label for="authCloudText">Paste your firebaseConfig here</label>
+      <textarea id="authCloudText" rows="6" placeholder='{"apiKey": "...", "authDomain": "...", "projectId": "..."}'></textarea>
+      <button id="authCloudSave">Save cloud config</button>
+    </div>
+    <!-- v1.0.9: update option on the first screen — the check runs at
+         startup before login; install happens only on click. -->
+    <button id="authUpdateBtn" class="hidden">Update available</button>
+    <p id="authUpdateStatus" class="auth-update-status hidden"></p>
+    <button id="authUpdateCheck" class="linklike">Check for updates</button>
   </div>
 </div>
 
 <aside id="sidebar">
-  <div class="brand">Muse <span>Multi</span><small>v1.0.8 · Windows</small></div>
+  <div class="brand">Muse <span>Multi</span><small>v1.0.9 · Windows</small></div>
   <div class="search-row"><input id="searchBox" type="search" placeholder="Search accounts…" /></div>
   <div class="side-label"><span data-i18n="accounts">Accounts</span> · <span id="accCount">10</span></div>
   <div id="accountList"></div>

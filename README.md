@@ -1,4 +1,4 @@
-# Muse Multi — v1.0.8 (Windows)
+# Muse Multi — v1.0.9 (Windows)
 
 10+ Muse accounts in one Windows window, behind one mandatory login. Split grid 1 / 4 / 6 / 9, priority, Allow brings to front, per-account Always Allow with 3/4/5-second delay, Always Allow All button, Firebase login + cloud profile sync (optional), Chrome + Mobile Live Companions, auto-update.
 
@@ -7,7 +7,9 @@
 - **First run:** create your one login (ID + password, at least 8 characters, typed twice). **Every later launch** asks for it. There is no skip and no backdoor: no Muse view loads and nothing in the app works until you log in. Wrong attempts get a growing wait (2s, 4s, 8s… up to 30s) so guessing is slow, but you are never permanently locked out.
 - The password is stored only as a salted scrypt hash in the app's userData folder (`muse-multi-login.json`) — never plain text, never in this repo.
 - **With Firebase configured** (see Profile sync below), the login is your email + password verified by Firebase Authentication, and your profile syncs. The same email + password on another PC opens the app there with the same profile. A hashed copy is cached locally after a successful Firebase login so you can still enter when offline — same ID, same password, never two passwords to remember.
-- **Without Firebase**, the login is local to this PC. The same ID + password works on another PC, but the profile there starts fresh until Firebase sync is set up.
+- **Without Firebase**, the login is local to this PC. The same ID + password works on another PC, but the profile there starts fresh until Firebase sync is set up. The create screen says so plainly ("This copy has no cloud sync…").
+- **"I already have a login" is always there (v1.0.9).** The login/create toggle shows on the first screen whether or not Firebase is configured — existing users can always switch to Log in. (Before v1.0.9 the toggle only appeared with Firebase configured, so a fresh plain copy showed only "Create your login".)
+- **Set up cloud login by pasting the config (v1.0.9).** A copy installed from the plain public release has no Firebase config (the public download can never carry your real one). On the login screen, **"Set up cloud login (paste config)"** lets you paste your `firebaseConfig` once — the whole `{...}` part, with or without the `const firebaseConfig =` wrapper. It is saved in userData (survives in-app updates), takes effect immediately with no restart, and then you sign in with your existing email + password and your profile downloads. One time per PC.
 - This login replaces the old optional PIN lock — there is exactly one gate now.
 
 ## How it works
@@ -37,7 +39,7 @@
 
 ## Install (Windows)
 
-1. Download `Muse-Multi-Setup-1.0.8.zip` (portable — unzip and run `Muse Multi.exe`) from the GitHub Releases page (or use the installer file given to you).
+1. Download `Muse-Multi-Setup-1.0.9.zip` (portable — unzip and run `Muse Multi.exe`) from the GitHub Releases page (or use the installer file given to you).
 2. Run it. If Windows SmartScreen appears (unsigned build): **More info → Run anyway** — normal for a self-built app. A code-signing certificate (~$200–400/year) would remove this warning; it is optional.
 3. First run: create your Muse Multi login (see Login above), then log in once per tile in Muse. After that the Muse logins persist, and each launch asks only for your Muse Multi login.
 
@@ -51,7 +53,7 @@ npm start
 ## Updating — your data is safe
 
 - Your data (Muse logins in the partitions, account list, settings, Always Allow flags, templates) lives in Electron **userData** (`%APPDATA%\Muse Multi`), separate from the app folder. Installing a newer version over the old one does NOT log you out and does NOT erase settings.
-- **In-app update (v1.0.6+):** the app checks GitHub Releases automatically (on startup, every 6 hours, and Settings → "Check for updates"). When a new version is out, an **"⬆ Update available"** button appears at the **top-right**. Nothing downloads or installs until **you click it** — then it downloads inside the app (progress shown), installs, and reopens by itself. No manual zip download. Your logins/settings and your `firebase-config.json` are preserved; if anything fails mid-install it rolls back to the previous version.
+- **In-app update (v1.0.6+):** the app checks GitHub Releases automatically (on startup, every 6 hours, and Settings → "Check for updates"). When a new version is out, an **"⬆ Update available"** button appears at the **top-right** — and since v1.0.9 also **on the login screen itself** (the check runs at startup, before login, with a "Check for updates" link there too), so you can update before ever logging in. Nothing downloads or installs until **you click it** — then it downloads inside the app (progress shown), installs, and reopens by itself. No manual zip download. Your logins/settings and your `firebase-config.json` are preserved; if anything fails mid-install it rolls back to the previous version.
 - **Manual update:** unzip the new portable zip over the old folder (app closed first). Same result.
 - The ONLY ways to lose data: a full uninstall with "delete user data" ticked, or deleting `%APPDATA%\Muse Multi` by hand. Never change `persist:muse-<id>` partition names in an update — that would log that account out.
 
@@ -107,6 +109,15 @@ To publish a release (github.com, signed in as the owner, or via his Hermes agen
 - Unsigned installer shows SmartScreen on first run (see Install).
 - In-app update needs a published GitHub Release the app can see signed-out (public repo — see Publishing above). Without it, the app works fully and reports the check honestly in Settings.
 - Firebase sync and remote companions need the setup steps above; without them the app is local-only, which is the default.
+
+## What's new in v1.0.9
+
+- **"I already have a login" always shows.** The login/create toggle is now always visible on the first screen, with or without Firebase config. Before, a fresh copy without config showed only "Create your login" and existing users had no way to switch to Log in.
+- **Set up cloud login by pasting the config.** On a copy without Firebase config, the login screen offers "Set up cloud login (paste config)": paste your `firebaseConfig` once, it saves to userData (survives updates), cloud login turns on immediately, and you sign in with your existing login. No need to switch to a different zip.
+- **Update option on the first screen.** The update check now runs at app startup, before login. If a newer release exists, an "⬆ Update available: vX.Y.Z — Update" button shows on the login screen (plus a "Check for updates" link). Install still happens only when you click. Views, scheduler and companion still start only after login.
+- Login mode with no local login and no cloud config now explains itself plainly instead of "Wrong ID or password", and the create screen states when a copy has no cloud sync. A startup log line records whether a Firebase config and a local login record were found (yes/no only).
+- Fixed: the in-app updater's relaunch could inherit `ELECTRON_RUN_AS_NODE` and start the new version as plain Node instead of the app.
+- Everything else unchanged: instant loading, return-to-chat, Always-allow preference, top-right Update button after login, simple UI.
 
 ## What's new in v1.0.8
 

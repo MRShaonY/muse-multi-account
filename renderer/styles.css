@@ -151,7 +151,14 @@ body[data-theme="light"] #autoLog > div, body[data-theme="light"] #debugBox > di
 #authOverlay { position: fixed; inset: 0; background: #0b0e13; display: flex; align-items: center; justify-content: center; z-index: 200; }
 body[data-theme="light"] #authOverlay { background: #f4f5f7; }
 #authOverlay.hidden { display: none; }
-#authConfirmRow.hidden, #authToggle.hidden { display: none; }
+#authConfirmRow.hidden, #authToggle.hidden, #authCloudSetup.hidden, #authCloudBox.hidden, #authUpdateBtn.hidden, #authUpdateStatus.hidden { display: none; }
+.auth-box #authUpdateBtn { width: 100%; margin-top: 14px; background: var(--accent); color: #fff; border: 0; padding: 11px 22px; border-radius: 8px; font-weight: 700; font-size: 14px; cursor: pointer; }
+.auth-box #authUpdateBtn:hover { background: var(--accent-hover); }
+.auth-box #authUpdateBtn:disabled { opacity: 0.55; cursor: default; }
+.auth-box .auth-update-status { margin: 10px 0 0; font-size: 12px; }
+.auth-box textarea { display: block; width: 100%; box-sizing: border-box; padding: 10px 12px; font-size: 12px; font-family: monospace; resize: vertical; }
+.auth-box #authCloudSave { width: 100%; margin-top: 10px; background: var(--accent); color: #fff; border: 0; padding: 10px 22px; border-radius: 8px; font-weight: 700; font-size: 13px; cursor: pointer; }
+.auth-box #authCloudSave:hover { background: var(--accent-hover); }
 .auth-box { background: #171a21; border: 1px solid #2b3140; border-radius: 14px; padding: 32px 36px; width: 340px; text-align: center; box-shadow: 0 18px 50px rgba(0, 0, 0, 0.45); }
 body[data-theme="light"] .auth-box { background: #ffffff; border-color: #e2e5ec; }
 .auth-brand { justify-content: center; margin-bottom: 6px; }

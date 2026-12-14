@@ -1,4 +1,4 @@
-// Muse Multi v1.0.8 — Windows Electron app.
+// Muse Multi v1.0.9 — Windows Electron app.
 // One isolated WebContentsView per Muse account, each with its own session
 // partition persist:muse-<id>. Logins live in the partition (Electron
 // userData), NOT in the app folder, so updating the app never logs anyone out.
@@ -662,10 +662,12 @@ function removeView(id) {
 }
 
 let appEntered = false;
-// Everything that makes the app usable — Muse views, scheduler, companion
-// server, auto-updater — starts ONLY here, after a successful login.
+// Everything that makes the app usable — Muse views, scheduler,
+// companion server — starts ONLY here, after a successful login.
 // Before that the window shows just the login gate: no view loads, no
-// Muse session is touched, the companion serves nothing.
+// Muse session is touched, the companion serves nothing. (The update
+// checker is the one exception since v1.0.9: it starts at app startup
+// so an available update shows on the login screen itself.)
 function enterApp() {
   if (appEntered) return;
   appEntered = true;
@@ -675,7 +677,6 @@ function enterApp() {
   syncTileLoading();
   startScheduler();
   startCompanion();
-  startUpdateChecker();
   layoutViews();
   pushState();
   if (win) {
@@ -699,6 +700,10 @@ function createWindow() {
   if (firebaseConfig) {
     syncStatus = 'Profile sync: Firebase configured — log in to sync your profile.';
   }
+  // v1.0.9 diagnosis line: which login world this copy is in (cloud
+  // config present or not, local login already created or not). No
+  // secrets — just yes/no, so a screenshot/log can settle it at once.
+  logEvent('startup', null, `v${app.getVersion()} — firebase config loaded: ${firebaseConfig ? 'yes' : 'no'}; local login record exists: ${loginRecord ? 'yes' : 'no'}`);
   if (!ACCOUNTS.some(a => a.id === focusedId)) focusedId = priorityOrder[0];
   win = new BrowserWindow({
     height: 900, width: 1600,
@@ -706,6 +711,9 @@ function createWindow() {
   });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   win.on('resize', layoutViews);
+  // v1.0.9: update check runs at startup, before login — if a newer
+  // release exists, the Update button shows on the login screen.
+  startUpdateChecker();
   // First state push once the renderer is up, so the login gate renders
   // with the right mode (create vs log in, Firebase vs local) and theme.
   win.webContents.on('did-finish-load', () => { pushState(); layoutViews(); });
@@ -799,6 +807,17 @@ async function handleLogin(d) {
   }
   if (!id || !password) { sendAuthResult({ ok: false, error: 'Enter your ID and password.', cooldownSec: 0 }); return; }
   if (!firebaseConfig) {
+    // v1.0.9: login mode on a copy with no local login and no cloud
+    // config — there is nothing to check the password against. Say so
+    // plainly instead of a misleading "Wrong ID or password." This is
+    // not a guessing attempt, so no cooldown (same as validation
+    // errors); wrong-password cooldown rules are unchanged.
+    if (!loginRecord) {
+      const error = 'No login found on this PC, and cloud login is not set up in this copy. Use "Set up cloud login (paste config)" below to sign in with your existing login, or create a login here.';
+      sendAuthResult({ ok: false, error, cooldownSec: 0 });
+      logEvent('auth-failed', null, 'Login attempted but no local login record and no Firebase config in this copy');
+      return;
+    }
     if (localCredentialMatches(id, password)) await completeLogin(id, null);
     else authFailed('Wrong ID or password.');
     return;
@@ -822,6 +841,72 @@ async function handleLogin(d) {
       authFailed(friendlyAuthError(e));
     }
   }
+}
+
+// v1.0.9 one-time cloud-login setup: a copy installed from the plain
+// public release has only the placeholder firebase-config.json, and the
+// public asset can never carry the user's real config. So the auth
+// screen offers "Set up cloud login (paste config)": paste the
+// firebaseConfig once, it is saved to userData/firebase-config.json
+// (searched FIRST at startup, untouched by in-app updates) and takes
+// effect immediately — no restart. The config contents are never
+// logged; only yes/no.
+function parseCloudConfig(text) {
+  let s = String(text || '').trim();
+  if (!s) return null;
+  // Accept the object with or without the JS wrapper
+  // (`const firebaseConfig = {...};`): take the outermost {...} block.
+  const first = s.indexOf('{');
+  const last = s.lastIndexOf('}');
+  if (first === -1 || last <= first) return null;
+  s = s.slice(first, last + 1);
+  let obj = null;
+  try { obj = JSON.parse(s); } catch {
+    // Firebase console snippet is a JS object literal (unquoted keys,
+    // maybe single quotes / trailing commas) — normalise, never eval.
+    try {
+      const jsonish = s
+        .replace(/([{,]\s*)([A-Za-z_$][\w$]*)\s*:/g, '$1"$2":')
+        .replace(/'([^'\\]*)'/g, '"$1"')
+        .replace(/,\s*([}\]])/g, '$1');
+      obj = JSON.parse(jsonish);
+    } catch { return null; }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  // Keep string fields only (apiKey, authDomain, projectId, ...).
+  const cfg = {};
+  for (const [k, v] of Object.entries(obj)) if (typeof v === 'string' && v) cfg[k] = v;
+  return cfg;
+}
+function handleSaveCloudConfig(text) {
+  const reply = (result) => { if (win) win.webContents.send('cloud-config-result', result); };
+  if (loggedIn || firebaseConfig) { reply({ ok: false, error: 'Cloud login is already set up in this copy.' }); return; }
+  const cfg = parseCloudConfig(text);
+  if (!cfg) {
+    logEvent('cloud-config', null, 'cloud config saved via paste: no (could not parse)');
+    reply({ ok: false, error: 'That does not look like a firebaseConfig. Paste the whole {...} part from Firebase — it starts with { and ends with }.' });
+    return;
+  }
+  const missing = ['apiKey', 'projectId', 'authDomain'].filter(k => !cfg[k]);
+  if (missing.length) {
+    logEvent('cloud-config', null, 'cloud config saved via paste: no (missing fields)');
+    reply({ ok: false, error: `That config is missing ${missing.join(', ')}. Paste the complete firebaseConfig.` });
+    return;
+  }
+  try {
+    const dest = path.join(app.getPath('userData'), 'firebase-config.json');
+    fs.writeFileSync(dest + '.tmp', JSON.stringify(cfg, null, 2));
+    fs.renameSync(dest + '.tmp', dest);
+  } catch (e) {
+    logEvent('cloud-config', null, 'cloud config saved via paste: no (write failed)');
+    reply({ ok: false, error: 'Could not save the config on this PC. Try again.' });
+    return;
+  }
+  firebaseConfig = cfg;
+  syncStatus = 'Profile sync: Firebase configured — log in to sync your profile.';
+  logEvent('cloud-config', null, 'cloud config saved via paste: yes');
+  reply({ ok: true });
+  pushState(); // auth screen re-renders in cloud (Email) mode at once
 }
 
 // ------------------------------------------------------------------ accounts
@@ -1767,11 +1852,11 @@ async function checkUpdates(manual) {
   const res = await updater.checkForUpdate(app.getVersion());
   const at = new Date().toISOString();
   if (res.status === 'available') {
-    setUpdateState({ lastCheckedAt: at, message: `Version ${res.version} is available. Click "Update available" at the top-right to update inside the app.`, progress: null, status: 'available', version: res.version, asset: res.asset });
+    setUpdateState({ lastCheckedAt: at, message: `Version ${res.version} is available. Click Update to update inside the app.`, progress: null, status: 'available', version: res.version, asset: res.asset });
     logEvent('update-available', null, `v${res.version} available (${res.asset.name}, ${res.asset.size} bytes)`);
     if (updateNotifiedVersion !== res.version) {
       updateNotifiedVersion = res.version;
-      notify('Update available', `Muse Multi v${res.version} is available. Click Update at the top-right of the app.`);
+      notify('Update available', `Muse Multi v${res.version} is available. Click Update in the app.`);
     }
   } else if (res.status === 'up-to-date') {
     setUpdateState({ lastCheckedAt: at, message: `You are up to date (v${app.getVersion()}).`, progress: null, status: 'up-to-date', version: null });
@@ -1783,11 +1868,16 @@ async function checkUpdates(manual) {
     setUpdateState({ lastCheckedAt: at, message: `Update check failed: ${res.message || 'unknown error'}`, progress: null, status: 'error', version: null });
     logEvent('update-check-failed', null, res.message || 'unknown error');
   }
-  if (manual) logEvent('update-check', null, 'manual check from Settings');
+  if (manual) logEvent('update-check', null, 'manual check');
 }
+let updateCheckerStarted = false;
 function startUpdateChecker() {
-  setTimeout(() => checkUpdates(false), 5000);
-  if (updateCheckTimer) clearInterval(updateCheckTimer);
+  // v1.0.9: started at app startup, BEFORE login, so an available
+  // update shows on the first (login) screen. Idempotent — enterApp
+  // no longer restarts it. Install still happens only on user click.
+  if (updateCheckerStarted) return;
+  updateCheckerStarted = true;
+  setTimeout(() => checkUpdates(false), 1000);
   updateCheckTimer = setInterval(() => checkUpdates(false), 6 * 60 * 60 * 1000);
 }
 async function installUpdate() {
@@ -1872,13 +1962,21 @@ function startCompanion() {
 
 // ----------------------------------------------------------------------- IPC
 // The login gate is enforced here in the main process, not just by the
-// overlay: every app action is ignored until login succeeds. Only the two
-// auth channels are open before login. There is no skip and no backdoor.
+// overlay: every app action is ignored until login succeeds. Open before
+// login: the auth channels, the one-time cloud-config paste (v1.0.9),
+// and update check/install (v1.0.9 — the Update option must be reachable
+// on the first screen, before login; views/scheduler/companion still
+// start only after login). There is no skip and no backdoor.
 function onApp(channel, fn) {
   ipcMain.on(channel, (e, ...args) => { if (loggedIn) fn(e, ...args); });
 }
 ipcMain.on('create-login', (_e, d) => { handleCreateLogin(d); });
 ipcMain.on('login', (_e, d) => { handleLogin(d); });
+ipcMain.on('save-cloud-config', (_e, text) => { handleSaveCloudConfig(text); });
+ipcMain.on('check-for-updates', () => checkUpdates(true));
+ipcMain.on('install-update', () => installUpdate());
+ipcMain.on('download-update', () => installUpdate()); // legacy channel name
+ipcMain.on('quit-and-install', () => installUpdate()); // legacy channel name
 onApp('set-layout', (_e, n) => { layout = n; saveState(); syncTileLoading(); layoutViews(); });
 onApp('focus-account', (_e, id) => {
   focusedId = id;
@@ -1981,10 +2079,8 @@ onApp('popout-account', (_e, id) => {
   popout.loadURL(MUSE_URL);
   popout.on('closed', () => { popout = null; });
 });
-onApp('check-for-updates', () => checkUpdates(true));
-onApp('install-update', () => installUpdate());
-onApp('download-update', () => installUpdate()); // legacy channel name
-onApp('quit-and-install', () => installUpdate()); // legacy channel name
+// (check-for-updates / install-update are registered above, open
+// before login since v1.0.9 — see the IPC gate comment.)
 onApp('get-companion-info', () => {
   if (win) win.webContents.send('companion-info', { port: COMPANION_PORT, token: companionToken, url: `http://localhost:${COMPANION_PORT}` });
 });

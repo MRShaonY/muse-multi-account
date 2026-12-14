@@ -1,4 +1,4 @@
-// Muse Multi v1.0.8 renderer — login gate, simple main screen, Settings panel.
+// Muse Multi v1.0.9 renderer — login gate, simple main screen, Settings panel.
 // English-first, EN / বাংলা / Mixed switcher. All state comes from
 // main.js via the 'state' event; this file only renders.
 'use strict';
@@ -46,6 +46,7 @@ let authBusy = false;
 let authCooldownTimer = null;
 let authCooldownActive = false;
 let authStateKnown = false; // until the first state push, show a neutral gate
+let cloudBoxOpen = false; // v1.0.9 paste-config box on the auth screen
 let countdowns = new Map(); // id -> seconds left
 let searchTerm = '';
 let settingsOpen = false;
@@ -251,7 +252,9 @@ function renderAuth() {
   $('authSub').textContent = create
     ? (auth.firebase
       ? 'One login for Muse Multi. The same email + password on another PC opens your profile there.'
-      : 'One login for Muse Multi. You will need it every time you open the app.')
+      // v1.0.9: say plainly this copy has no cloud sync, so a login
+      // created here will not bring a profile from another PC.
+      : 'One login for Muse Multi. This copy has no cloud sync, so the profile stays on this PC.')
     : 'Enter your login to open Muse Multi.';
   $('authIdLabel').textContent = auth.firebase ? 'Email' : 'Login ID';
   $('authId').placeholder = auth.firebase ? 'Email' : 'Login ID';
@@ -261,8 +264,40 @@ function renderAuth() {
   $('authBtn').disabled = authBusy || authCooldownActive;
   if (!authCooldownActive) $('authBtn').textContent = create ? 'Create login' : 'Log in';
   const toggle = $('authToggle');
-  toggle.classList.toggle('hidden', !auth.firebase);
+  // v1.0.9: the toggle is ALWAYS visible — with or without Firebase
+  // config, in create mode and login mode. Before this fix it only
+  // appeared when Firebase was configured, so on a fresh copy without
+  // config an existing user saw only "Create your login" and had no
+  // way to switch to Log in.
+  toggle.classList.remove('hidden');
   toggle.textContent = create ? 'I already have a login' : 'Create a new login';
+  // v1.0.9: one-time cloud-login setup, shown only when this copy has
+  // NO Firebase config loaded (e.g. plain public release). After a
+  // successful paste the state push flips auth.firebase on and both
+  // the button and the box disappear.
+  $('authCloudSetup').classList.toggle('hidden', !!auth.firebase);
+  $('authCloudBox').classList.toggle('hidden', !(cloudBoxOpen && !auth.firebase));
+  // v1.0.9: update option on the first screen. The check runs at
+  // startup before login; when a newer release exists the Update
+  // button shows here (install only on click, same flow as the
+  // main-screen top-right button). The status line reports the last
+  // check plainly; the Check link re-checks manually.
+  const u = state.update || {};
+  const ub = $('authUpdateBtn');
+  const showBtn = ['available', 'downloading', 'applying'].includes(u.status);
+  ub.classList.toggle('hidden', !showBtn);
+  if (showBtn) {
+    ub.disabled = u.status !== 'available';
+    ub.textContent = u.status === 'available'
+      ? `⬆ Update available: v${u.version} — Update`
+      : u.status === 'downloading'
+        ? `Downloading v${u.version}…${u.progress != null ? ' ' + u.progress + '%' : ''}`
+        : `Installing v${u.version} — the app will close and reopen…`;
+  }
+  const us = $('authUpdateStatus');
+  const showStatus = ['checking', 'up-to-date', 'no-release', 'error'].includes(u.status);
+  us.classList.toggle('hidden', !showStatus);
+  if (showStatus) us.textContent = u.status === 'checking' ? 'Checking for updates…' : (u.message || '');
 }
 function setAuthError(msg) { $('authErr').textContent = msg || ''; }
 function submitAuth() {
@@ -483,6 +518,30 @@ $('authToggle').onclick = () => {
   setAuthError('');
   renderAuth();
 };
+$('authCloudSetup').onclick = () => {
+  cloudBoxOpen = !cloudBoxOpen;
+  setAuthError('');
+  renderAuth();
+  if (cloudBoxOpen) $('authCloudText').focus();
+};
+$('authCloudSave').onclick = () => {
+  setAuthError('');
+  window.museMulti.saveCloudConfig($('authCloudText').value);
+};
+$('authUpdateBtn').onclick = () => window.museMulti.installUpdate();
+$('authUpdateCheck').onclick = () => window.museMulti.checkForUpdates();
+window.museMulti.onCloudConfigResult((d) => {
+  if (d && d.ok) {
+    // Config saved in userData and active now (no restart): the state
+    // push that follows re-renders as Email/cloud mode.
+    cloudBoxOpen = false;
+    $('authCloudText').value = '';
+    setAuthError('');
+    renderAuth();
+  } else {
+    setAuthError((d && d.error) || 'That config could not be saved.');
+  }
+});
 $('popoutBtn').onclick = () => window.museMulti.popoutAccount(state.focusedId);
 $('checkUpdateBtn').onclick = () => { $('updateStatus').textContent = 'Checking…'; window.museMulti.checkForUpdates(); };
 $('updateBtn').onclick = () => { window.museMulti.installUpdate(); };

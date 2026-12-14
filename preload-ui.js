@@ -40,6 +40,11 @@ contextBridge.exposeInMainWorld('museMulti', {
   createLogin: (d) => ipcRenderer.send('create-login', d),
   login: (d) => ipcRenderer.send('login', d),
   onAuthResult: (cb) => ipcRenderer.on('auth-result', (_e, d) => cb(d)),
+  // v1.0.9 one-time cloud-login setup (paste firebaseConfig on the auth
+  // screen when this copy has no config). Open before login, like the
+  // login channels above; main validates and saves to userData.
+  saveCloudConfig: (text) => ipcRenderer.send('save-cloud-config', text),
+  onCloudConfigResult: (cb) => ipcRenderer.on('cloud-config-result', (_e, d) => cb(d)),
   popoutAccount: (id) => ipcRenderer.send('popout-account', id),
   checkForUpdates: () => ipcRenderer.send('check-for-updates'),
   downloadUpdate: () => ipcRenderer.send('install-update'),

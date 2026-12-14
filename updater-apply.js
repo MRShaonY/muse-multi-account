@@ -138,12 +138,17 @@ function main() {
 }
 
 function relaunch() {
+  // This apply step itself runs via the exe with ELECTRON_RUN_AS_NODE=1;
+  // the relaunched app must NOT inherit that, or Electron starts as
+  // plain Node instead of the app (found by the v1.0.9 VM test).
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
   try {
     if (args['relaunch-cmd']) {
-      spawn(args['relaunch-cmd'], { detached: true, shell: true, stdio: 'ignore' }).unref();
+      spawn(args['relaunch-cmd'], { detached: true, env, shell: true, stdio: 'ignore' }).unref();
       log(`relaunched via command: ${args['relaunch-cmd']}`);
     } else if (args.relaunch) {
-      spawn(args.relaunch, [], { cwd: INSTALL, detached: true, stdio: 'ignore' }).unref();
+      spawn(args.relaunch, [], { cwd: INSTALL, detached: true, env, stdio: 'ignore' }).unref();
       log(`relaunched ${args.relaunch}`);
     }
   } catch (e) {
