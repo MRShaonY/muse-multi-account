@@ -2,7 +2,7 @@
   "author": "Mahabubur Rahman Shaon Yuvi",
   "build": {
     "appId": "com.exandata.muse-multi",
-    "copyright": "Copyright \u00a9 2026 Mahabubur Rahman Shaon Yuvi",
+    "copyright": "Copyright © 2026 Mahabubur Rahman Shaon Yuvi",
     "directories": {
       "output": "dist"
     },
@@ -69,7 +69,7 @@
   "dependencies": {
     "electron-updater": "^6.3.0"
   },
-  "description": "Muse Multi v1.0.40 PRIVATE TEST \u2014 populated-chat extraction strategies + DOM-shape diagnostic, empty root history-not-loaded, tray max 2 total live, drafts preserved, phone/browser main, desktop light engine, priority tiers, per-account Always Allow, chat history sync via laptop host, auto-update",
+  "description": "Muse Multi v1.0.42 PRIVATE TEST — count-only mirror parity diagnostic + extractor controls/nested/virtualized, unknown role instead of guessing, allowlist-only diagnostics, tray max 2 total live, phone/browser main, desktop light engine, per-account Always Allow, chat history sync via laptop host, auto-update",
   "devDependencies": {
     "electron": "^32.0.0",
     "electron-builder": "^25.0.0"
@@ -84,5 +84,5 @@
     "start": "electron .",
     "make-ui-bundle": "node scripts/make-ui-bundle.js"
   },
-  "version": "1.0.41"
+  "version": "1.0.42"
 }

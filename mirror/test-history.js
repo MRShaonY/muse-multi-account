@@ -1,10 +1,11 @@
-// v1.0.41 history tests (incl. v1.0.35 fixtures + empty-root fix): inert fixture Muse pages (3 DOM shapes),
+// v1.0.42 history tests (parity + controls/nested/virtualized + canary;
+// incl. v1.0.41 allowlist + v1.0.35 fixtures): inert fixture Muse pages,
 // extractor + store + companion integration. No live messages, no real
 // accounts. Run: node mirror/test-history.js
 'use strict';
 const crypto = require('crypto');
 const vm = require('vm');
-const { extractorScript, normalizeExtraction, formatDomShape, HistoryStore } = require('../history');
+const { extractorScript, normalizeExtraction, formatDomShape, formatParity, normalizeParity, HistoryStore } = require('../history');
 const { start } = require('../companion');
 
 let pass = 0, fail = 0;
@@ -259,6 +260,138 @@ const mainWrap = kids => el('main', {}, kids);
     && crafted.strategy === 'none' && crafted.path === '/other', craftedLine);
 }
 
+
+
+// Shape J: controls mixed with bubbles (v1.0.42 parity). Toolbar, action
+// card and action-line blocks are excluded as controls/actionLine, the
+// assistant bubble's own Copy/Retry lines are stripped, and parity
+// accounting holds: visibleBlocks = extracted + sum(excluded).
+{
+  const raw = runExtractor([el('main', { 'data-rect': '0,1000,0,800' }, [
+    el('div', { class: 'scroll-area', 'data-rect': '0,1000,0,700', 'data-scroll-h': '2400', 'data-client-h': '700' }, [
+      el('div', { class: 'row', 'data-rect': '600,950,0,60' }, [], 'user question fixture J with enough text'),
+      el('div', { class: 'row', 'data-rect': '50,700,70,220' }, [
+        el('div', { class: 'prose' }, [el('p', {}, [], 'assistant answer fixture J with enough text')]),
+        el('div', { class: 'message-actions' }, [
+          el('button', {}, [], 'Copy'), el('button', {}, [], 'Retry')]),
+      ]),
+      el('div', { class: 'toolbar', role: 'toolbar' }, [
+        el('button', {}, [], 'Copy'), el('button', {}, [], 'Share')]),
+      el('div', { class: 'action-card' }, [
+        el('p', {}, [], 'Permission requested for a tool'),
+        el('button', {}, [], 'Allow'), el('button', {}, [], 'Decline')]),
+      el('div', { class: 'row' }, [], 'Copy\nRetry'),
+      el('div', { class: 'row', 'data-rect': '600,950,300,360' }, [], 'user followup fixture J with enough text'),
+    ]),
+  ]), composer()], '/');
+  const n = normalizeExtraction(raw);
+  const p = n.parity;
+  const line = formatParity(p, 'Muse 2');
+  ok('shape J controls excluded, bubbles extracted',
+    n.connected && n.messages.length === 3
+    && n.messages.map(m => m.role).join(',') === 'user,assistant,user'
+    && !n.messages.some(m => /Permission requested|Copy|Retry/.test(m.text)),
+    n.strategy + ' ' + line);
+  ok('shape J parity accounting + categories',
+    p.visibleBlocks === p.extracted + Object.values(p.excluded).reduce((a, b) => a + b, 0)
+    && p.extracted === 3 && p.excluded.controls === 2 && p.excluded.actionLine === 1
+    && p.roles.user === 2 && p.roles.assistant === 1 && p.roles.unknown === 0
+    && p.scrollContainers >= 1 && Object.keys(p.candidateDepths).length >= 1
+    && Object.values(p.heightBuckets).reduce((a, b) => a + b, 0) === p.visibleBlocks,
+    line);
+  ok('parity line format allowlisted', /^\[mirror-parity\] Muse 2 visibleBlocks=\d+ extracted=\d+ excluded=\{nav:\d+,composer:\d+,controls:\d+,tooShort:\d+,duplicate:\d+,noAnchor:\d+,actionLine:\d+,capped:\d+\} roles=\{user:\d+,assistant:\d+,unknown:\d+\} candidateDepths=\{[\d:,]*\} scrollContainers=\d+ heightBuckets=\{h0:\d+,h1:\d+,h2:\d+,h3:\d+,h4:\d+,h5:\d+\}$/.test(line), line);
+}
+// Shape K: nested wrappers + virtualized items + long message (v1.0.42).
+// Parent+child must not double-count; duplicate virtual render counted
+// duplicate; spacer tooShort; long message capped, not dropped.
+{
+  const long = 'long assistant fixture K ' + 'word '.repeat(1200);
+  const item = (idx, rect, kids, text) => el('div',
+    { class: 'virtual-item', 'data-index': String(idx), 'data-rect': rect }, kids, text);
+  const raw = runExtractor([el('main', { 'data-rect': '0,1000,0,800' }, [
+    el('div', { class: 'scroll-area', 'data-rect': '0,1000,0,700', 'data-scroll-h': '4000', 'data-client-h': '700' }, [
+      el('div', { class: 'spacer' }, [], ''),
+      item(0, '600,950,0,60', [el('div', { class: 'bubble' }, [
+        el('div', { class: 'inner' }, [], 'nested user question fixture K here')])]),
+      item(1, '50,800,70,500', [el('div', { class: 'bubble' }, [
+        el('div', { class: 'prose' }, [el('p', {}, [], long), el('p', {}, [], 'second paragraph fixture K')]),
+        el('div', { class: 'message-actions' }, [el('button', {}, [], 'Copy')]),
+      ])]),
+      item(1, '50,800,70,500', [el('div', { class: 'bubble' }, [], long)]),
+      item(2, '600,950,520,580', [el('div', { class: 'bubble' }, [], 'nested user followup fixture K here')]),
+    ]),
+  ]), composer()], '/');
+  const n = normalizeExtraction(raw);
+  const p = n.parity;
+  ok('shape K nested/virtualized extracted once each',
+    n.connected && n.messages.length === 3
+    && n.messages.map(m => m.role).join(',') === 'user,assistant,user'
+    && n.messages[1].text.length <= 4001 && n.messages[1].text.includes('long assistant fixture K'),
+    n.strategy + ' ' + formatParity(p, 'Muse 2'));
+  ok('shape K parity duplicate/tooShort counted',
+    p.excluded.duplicate === 1 && p.excluded.tooShort === 1 && p.extracted === 3
+    && p.visibleBlocks === 5, formatParity(p, 'Muse 2'));
+}
+// Shape L: prose alone is unknown, not guessed assistant (v1.0.42).
+{
+  const raw = runExtractor([mainWrap([
+    el('div', { class: 'scroll-area', 'data-scroll-h': '2000', 'data-client-h': '600' }, [
+      el('div', { class: 'prose' }, [el('p', {}, [], 'unsignalled prose block one with plenty of fixture text')]),
+      el('div', { class: 'prose' }, [el('p', {}, [], 'unsignalled prose block two with plenty of fixture text')]),
+    ]),
+  ]), composer()], '/');
+  const n = normalizeExtraction(raw);
+  ok('prose no-signal -> unknown/noAnchor, not served',
+    !n.connected && n.messages.length === 0 && n.parity.roles.unknown === 2
+    && n.parity.excluded.noAnchor === 2 && n.parity.extracted === 0,
+    formatParity(n.parity, 'Muse 2'));
+  const craftedUnknown = normalizeExtraction({ strategy: 'data-role', counts: {},
+    threadKey: 'main', hasComposer: true, hasMain: true,
+    messages: [{ role: 'unknown', text: 'Canary unknown text', at: null },
+      { role: 'user', text: 'known fixture', at: null }] });
+  ok('host unknown role counted, never served',
+    craftedUnknown.messages.length === 1 && craftedUnknown.parity.roles.unknown === 1
+    && craftedUnknown.parity.excluded.noAnchor === 1
+    && !JSON.stringify(craftedUnknown).includes('Canary'),
+    formatParity(craftedUnknown.parity, 'Muse 2'));
+}
+// Shape M: PARITY CANARY (v1.0.42) — canary in aria/class/role/tag/id/
+// data-*/alt/title and in excluded-block text must not appear in the
+// parity line, raw parity, normalised extraction, state or thread.
+{
+  const raw = runExtractor([el('main', { 'data-rect': '0,1000,0,800' }, [
+    el('div', { class: 'scroll-area', 'data-rect': '0,1000,0,700', 'data-scroll-h': '2400', 'data-client-h': '700' }, [
+      el('div', { class: 'row', 'data-rect': '600,950,0,60' }, [], 'user question fixture M with enough text'),
+      el('div', { class: 'row', 'data-rect': '50,700,70,200' }, [], 'assistant answer fixture M with enough text'),
+      el('canarytag', { role: 'canaryrole', id: 'CanaryId', 'data-canary': 'CanaryData',
+        title: 'Canary Title', 'aria-label': 'Canary Person private', class: 'CanaryAccount toolbar' },
+        [el('img', { alt: 'Canary Alt Person', 'aria-label': 'Canary Image' }, [], ''),
+         el('button', {}, [], 'Canary Button Text')], 'Canary excluded block text'),
+    ]),
+  ]), composer()], '/');
+  const n = normalizeExtraction(raw);
+  const line = formatParity(n.parity, 'Muse 2');
+  const store = new HistoryStore();
+  const snap = store.update('muse-2', n);
+  const surfaces = JSON.stringify(raw.parity) + line + JSON.stringify(snap)
+    + JSON.stringify(store.thread('muse-2'));
+  ok('parity canary absent from raw parity/line/state/thread',
+    !/canary/i.test(surfaces) && n.messages.length === 2, line);
+  ok('parity not in state/thread surfaces',
+    !('parity' in snap) && !JSON.stringify(store.thread('muse-2')).includes('visibleBlocks'));
+  const crafted = normalizeParity({ visibleBlocks: 'Canary', extracted: 2,
+    excluded: { controls: 1, CanaryKey: 9, nav: 'Canary' },
+    roles: { user: 1, assistant: 1, unknown: 0, CanaryRole: 5 },
+    candidateDepths: { 2: 3, CanaryDepth: 7, '3x': 1 },
+    scrollContainers: 1, heightBuckets: { h1: 2, CanaryHeight: 4 } });
+  const craftedLine = formatParity({ extracted: 1, excluded: { CanaryKey: 3 },
+    roles: { user: 1 }, candidateDepths: { Canary: 2 }, heightBuckets: {} },
+    'Canary Label');
+  ok('crafted parity canary dropped, identity recomputed',
+    !/canary/i.test(JSON.stringify(crafted) + craftedLine)
+    && crafted.visibleBlocks === 3 && crafted.candidateDepths['2'] === 3
+    && craftedLine.startsWith('[mirror-parity] Muse ? '), craftedLine);
+}
 
 // ------------------------------------------------------------ store
 {

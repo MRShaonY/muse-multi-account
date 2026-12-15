@@ -1,4 +1,4 @@
-// Muse Multi — real chat history extraction + host-side store (v1.0.41).
+// Muse Multi — real chat history extraction + host-side store (v1.0.42).
 //
 // The Surface laptop is the ONLY engine and login point. History is read
 // from the account's own tile DOM on the laptop (executeJavaScript) with a
@@ -25,6 +25,15 @@
 // the allowlist is counted as other=N with the value dropped. Hermes
 // canary (aria-label="Canary Person private", class="CanaryAccount")
 // proved the old prefix/token echo was unsafe to share.
+//
+// v1.0.42 PARITY: count-only [mirror-parity] diagnostic (visibleBlocks /
+// extracted / excluded-by-fixed-category / roles incl. unknown /
+// candidateDepths / scrollContainers / heightBuckets). Numbers and
+// allowlisted keys ONLY — no text, names, URLs or credentials, enforced
+// in the tile AND host normaliser/format (canary-tested). Extractor:
+// UI controls/action cards excluded, nested wrappers counted once,
+// virtualized items + long messages included, prose alone is NOT a role
+// signal (unknown instead of guessing; alternation only from an anchor).
 'use strict';
 const crypto = require('crypto');
 
@@ -33,6 +42,9 @@ const MAX_TEXT = 4000;        // per-message character cap
 const MAX_PREVIEW = 160;
 const REASONS = ['tile-asleep', 'logged-out', 'history-not-loaded', 'extraction-empty', 'not-shared', 'tile-failed'];
 const STRATEGIES = ['data-role', 'semantic-article', 'class-bubble', 'aria-message', 'prose', 'repeated-siblings'];
+// Parity allowlists: the ONLY keys that may appear in [mirror-parity].
+const PARITY_EXCLUDED = ['nav', 'composer', 'controls', 'tooShort', 'duplicate', 'noAnchor', 'actionLine', 'capped'];
+const PARITY_HEIGHTS = ['h0', 'h1', 'h2', 'h3', 'h4', 'h5'];
 // Diagnostic allowlists: the ONLY tokens that may appear in [mirror-dom].
 const DOM_TAGS = ['html','body','main','div','span','p','a','button','textarea','input','form','section','article','aside','nav','header','footer','ul','ol','li','img','svg','path','pre','code','blockquote','table','thead','tbody','tr','td','th','h1','h2','h3','h4','h5','h6','label','select','option','video','audio','iframe','time','br','hr','strong','em'];
 const DOM_ROLES = ['main','navigation','banner','complementary','contentinfo','article','log','list','listitem','button','textbox','searchbox','combobox','listbox','option','menu','menuitem','menubar','toolbar','dialog','alert','status','img','link','heading','region','form','group','tab','tablist','tabpanel','switch','checkbox','radio','slider','progressbar','separator','presentation','none','document','application'];
@@ -80,9 +92,57 @@ function extractorScript() {
     if (/(assistant|muse|bot|ai|model|reply)/.test(s)) return 'assistant';
     return null;
   }
+  var ACTION_WORDS = 'copy|retry|edit|share|delete|regenerate|like|dislike|download|upload|attach|send|stop|continue|more|options|allow|decline|approve|deny|review|always allow';
+  var ACTION_LINE = new RegExp('^(' + ACTION_WORDS + ')(\\\\s*[·|•/\\\\-]\\\\s*(' + ACTION_WORDS + '))*$', 'i');
+  function isActionLine(line) { return ACTION_LINE.test(String(line || '').trim()); }
+  function cleanText(el) {
+    var text = rawText(el).split('\\n')
+      .filter(function (l) { return !isActionLine(l); }).join('\\n').trim();
+    // Button labels may arrive inline (no newline): strip a trailing
+    // run that exactly matches this block's own action-button labels.
+    var btns = buttonTexts(el).filter(isActionLine);
+    if (btns.length) {
+      var suffix = btns.join(' ');
+      if (text.length > suffix.length && text.slice(-suffix.length) === suffix) {
+        text = text.slice(0, -suffix.length).trim();
+      }
+    }
+    return text;
+  }
+  function isActionOnly(el) {
+    var lines = rawText(el).split('\\n').map(function (l) { return l.trim(); }).filter(Boolean);
+    return lines.length > 0 && lines.every(isActionLine);
+  }
+  function buttonTexts(el) {
+    return all(el, 'button, [role="button"]').map(function (b) { return rawText(b); }).filter(Boolean);
+  }
+  // UI control / toolbar / action-or-approval card, not a message bubble.
+  // A bubble that merely CONTAINS a small Copy/Retry toolbar stays a
+  // message (action lines are stripped); a block whose substance is its
+  // buttons, or an approval card, is a control.
+  function isControlEl(el) {
+    var t = String(el.tagName || '').toLowerCase();
+    var role = String(attr(el, 'role') || '').toLowerCase();
+    var c = cls(el).toLowerCase();
+    if (/^(button|input|select)$/.test(t)) return true;
+    if (/^(main|body|html)$/.test(t)) return false;
+    // A scroll container holding bubbles + an approval card is a
+    // container, not a control (its kids are classified individually).
+    try { if (typeof isScrollContainer === 'function' && isScrollContainer(el)) return false; } catch (e) {}
+    if (/^(toolbar|menubar|menu|tablist)$/.test(role)) return true;
+    if (/(toolbar|action-bar|actions-bar|message-actions|control-bar|action-card|approval-card|permission-card|tool-card|button-row|button-group)/.test(c)) return true;
+    var btns = buttonTexts(el);
+    if (!btns.length) return false;
+    var text = rawText(el), btnChars = btns.join(' ').length;
+    var approval = btns.some(function (b) { return /^(allow|decline|approve|deny|always allow|review)$/i.test(b.trim()); });
+    if (approval && text.length <= 240) return true;
+    if (btns.length >= 2 && btnChars >= text.length * 0.5) return true;
+    if (btns.length >= 1 && btnChars >= text.length * 0.8 && text.length <= 80) return true;
+    return false;
+  }
   function toMessage(el, role) {
     if (!role) return null;
-    var text = rawText(el);
+    var text = cleanText(el);
     // Strip a leading speaker label the page may render ("You said:" etc.)
     text = text.replace(/^(you|user|muse|assistant)( said)?:\\s*/i, '');
     var att = hasAttachment(el);
@@ -96,10 +156,16 @@ function extractorScript() {
     var out = [], seen = [];
     for (var i = 0; i < els.length; i++) {
       var el = els[i];
-      // Skip nested duplicates: an element inside an already-taken one.
+      if (isControlEl(el)) continue;
+      // Nested duplicates count once, whichever order they arrive in:
+      // a child of a taken block is skipped; a parent of a taken block
+      // replaces it (the wrapper is the fuller bubble).
       var nested = false;
-      for (var j = 0; j < seen.length; j++) {
-        try { if (seen[j] !== el && seen[j].contains && seen[j].contains(el)) { nested = true; break; } } catch (e) {}
+      for (var j = seen.length - 1; j >= 0; j--) {
+        try {
+          if (seen[j] !== el && seen[j].contains && seen[j].contains(el)) { nested = true; break; }
+          if (seen[j] !== el && el.contains && el.contains(seen[j])) { seen.splice(j, 1); out.splice(j, 1); }
+        } catch (e) {}
       }
       if (nested) continue;
       var m = toMessage(el, roleOf(el));
@@ -132,17 +198,20 @@ function extractorScript() {
   function styleOf(el) {
     try { return (typeof getComputedStyle === 'function') ? getComputedStyle(el) : null; } catch (e) { return null; }
   }
-  function excluded(el) {
+  function excludedReason(el) {
     var n = el, hops = 0;
     while (n && hops++ < 12) {
       var t = tagOf(n), role = String(attr(n, 'role') || ''), c = cls(n).toLowerCase();
-      if (t === 'nav' || t === 'aside' || t === 'header' || t === 'footer') return true;
-      if (/^(navigation|banner|complementary|menubar|toolbar)$/.test(role)) return true;
-      if (/(sidebar|side-nav|sidenav|topbar|app-header)/.test(c)) return true;
+      if (t === 'nav' || t === 'aside' || t === 'header' || t === 'footer') return 'nav';
+      if (/^(navigation|banner|complementary)$/.test(role)) return 'nav';
+      if (/^(menubar|toolbar)$/.test(role)) return 'controls';
+      if (/(sidebar|side-nav|sidenav|topbar|app-header)/.test(c)) return 'nav';
+      if (/(^|[\\s_-])composer([\\s_-]|$)/.test(c)) return 'composer';
       n = parentOf(n);
     }
-    return false;
+    return null;
   }
+  function excluded(el) { return !!excludedReason(el); }
   function hasComposerInside(el) { return all(el, 'textarea, [contenteditable="true"]').length > 0; }
   function signalRole(el) {
     var r = roleFrom(attr(el, 'data-message-author-role') || attr(el, 'data-role')
@@ -173,82 +242,194 @@ function extractorScript() {
   }
   // Strategy 4: aria-labelled messages + role=log/listitem entries.
   var s4 = collect(allEls.filter(function (el) {
-    if (excluded(el) || !inMain(el) || hasComposerInside(el)) return false;
+    if (excluded(el) || !inMain(el) || hasComposerInside(el) || isControlEl(el)) return false;
     var label = String(attr(el, 'aria-label') || '');
     var role = String(attr(el, 'role') || '');
     if (/message|said|reply|response/i.test(label) && signalRole(el)) return true;
     if ((role === 'listitem' || role === 'log') && signalRole(el)) return true;
     return false;
   }), signalRole);
-  // Strategy 5: markdown/prose containers (assistant unless signalled user).
+  // Strategy 5: markdown/prose containers. Prose alone is NOT a role
+  // signal (v1.0.42): no signal = unknown, never guessed assistant.
+  // Unsignalled prose can still be extracted by the candidate pipeline
+  // below via alternation from a known anchor.
   var s5 = collect(allEls.filter(function (el) {
-    if (excluded(el) || !inMain(el) || hasComposerInside(el)) return false;
+    if (excluded(el) || !inMain(el) || hasComposerInside(el) || isControlEl(el)) return false;
     if (!/(^|[\\s_-])(prose|markdown|md-content|rendered-markdown)([\\s_-]|$)/i.test(cls(el))) return false;
-    return rawText(el).length >= 2;
-  }), function (el) { return signalRole(el) || 'assistant'; });
-  // Strategy 6: repeated sibling text blocks in the main scroll area.
-  // Roles from signal / alignment / prose, then alternation from anchors.
+    return cleanText(el).length >= 2 && !!signalRole(el);
+  }), signalRole);
+  // Strategy 6 + parity (v1.0.42): candidate-block pipeline over ALL
+  // repeated-sibling groups in main (not just the single best parent),
+  // merged without overlap so nested wrappers / virtualized items /
+  // long messages count once and missed bubbles in a second group are
+  // included. Every classified candidate block lands in exactly one
+  // parity bucket: extracted, or excluded{nav,composer,controls,
+  // tooShort,duplicate,noAnchor,actionLine}. Roles: signal/alignment,
+  // then alternation only from a known anchor; no anchor = unknown
+  // (counted noAnchor, never guessed, never served).
   var candidateBlocks = 0, candidateTextChars = 0;
-  function repeatedSiblings() {
+  var parityPartial = null;
+  function depthOf(el) {
+    var d = 0, n = el;
+    while (n && n !== mainEl && d < 30) { d++; n = parentOf(n); }
+    return d;
+  }
+  function heightBucket(el) {
+    var r = rectOf(el), h = r ? r.height : 0;
+    if (!h || h < 1) return 'h0';
+    if (h < 40) return 'h1';
+    if (h < 100) return 'h2';
+    if (h < 250) return 'h3';
+    if (h < 600) return 'h4';
+    return 'h5';
+  }
+  function isScrollContainer(el) {
+    return (el.scrollHeight || 0) > (el.clientHeight || 0) + 50
+      && (el.children || []).length >= 2;
+  }
+  function alignmentRole(el, par) {
+    var st = styleOf(el), c = cls(el).toLowerCase();
+    if (st && (st.marginLeft === 'auto' || st.alignSelf === 'flex-end'
+      || st.justifyContent === 'flex-end' || st.textAlign === 'right')) return 'user';
+    if (/(justify-end|items-end|self-end|ml-auto|text-right)/.test(c)) return 'user';
+    if (/(self-start|text-left)/.test(c)) return 'assistant';
+    var kr = rectOf(el), pr = par ? rectOf(par) : null;
+    if (kr && pr && pr.width > 0 && kr.width > 0 && kr.width < pr.width * 0.92) {
+      var center = (kr.left + kr.right) / 2, pc = (pr.left + pr.right) / 2;
+      if (center > pc + pr.width * 0.08) return 'user';
+      if (center < pc - pr.width * 0.08) return 'assistant';
+    }
+    return null;
+  }
+  function classifyKid(k) {
+    var reason = excludedReason(k);
+    if (reason) return { el: k, cat: reason };
+    if (hasComposerInside(k)) return { el: k, cat: 'composer' };
+    if (isControlEl(k)) return { el: k, cat: 'controls' };
+    if (isActionOnly(k)) return { el: k, cat: 'actionLine' };
+    var text = cleanText(k);
+    if (text.length < 2 && !hasAttachment(k) && !(text.length === 1 && signalRole(k))) {
+      return { el: k, cat: 'tooShort' };
+    }
+    // Containers are not blocks: a scroll area (or a wrapper holding
+    // one) is descended into via its own group, never counted itself.
+    if (isScrollContainer(k)) return { el: k, cat: 'container' };
+    var inner = all(k, '*');
+    for (var i = 0; i < inner.length; i++) {
+      if (isScrollContainer(inner[i])) return { el: k, cat: 'container' };
+    }
+    return { el: k, cat: 'plausible', text: text };
+  }
+  function overlaps(a, b) {
+    try {
+      return a === b || (a.contains && a.contains(b)) || (b.contains && b.contains(a));
+    } catch (e) { return a === b; }
+  }
+  function candidatePipeline() {
+    var excludedCounts = { nav: 0, composer: 0, controls: 0, tooShort: 0,
+      duplicate: 0, noAnchor: 0, actionLine: 0, capped: 0 };
+    var depths = {}, heights = { h0: 0, h1: 0, h2: 0, h3: 0, h4: 0, h5: 0 };
+    var scrollContainers = 0;
+    allEls.forEach(function (el) {
+      if (inMain(el) && isScrollContainer(el)) scrollContainers++;
+    });
     var parents = [], seenP = [];
     allEls.forEach(function (el) {
       var par = parentOf(el);
       if (par && seenP.indexOf(par) < 0) { seenP.push(par); parents.push(par); }
     });
-    var best = null;
+    var groups = [];
     parents.forEach(function (par) {
-      if (excluded(par) || !inMain(par)) return;
+      if (!inMain(par) || excluded(par) || isControlEl(par)) return;
       var kids = Array.prototype.slice.call(par.children || []).filter(function (k) {
-        var t = tagOf(k);
-        if (/^(script|style|nav|aside|header|footer|button|form)$/.test(t)) return false;
-        if (excluded(k) || hasComposerInside(k)) return false;
-        if (all(k, 'button, [role="button"]').length > 3) return false;
-        return rawText(k).length >= 2;
+        return !/^(script|style|link|meta|title)$/.test(tagOf(k));
       });
       if (kids.length < 2) return;
-      var total = kids.reduce(function (a, k) { return a + rawText(k).length; }, 0);
-      if (total < 40) return;
-      var known = kids.filter(function (k) { return signalRole(k) || isProse(k); }).length;
-      var pr = rectOf(par), aligned = 0;
-      kids.forEach(function (k) {
-        var r = rectOf(k);
-        if (r && pr && pr.width > 0 && r.width > 0 && r.width < pr.width * 0.92) aligned++;
+      var classified = kids.map(classifyKid);
+      var plausible = classified.filter(function (x) { return x.cat === 'plausible'; });
+      if (plausible.length < 2) return;
+      var total = plausible.reduce(function (a, x) { return a + x.text.length; }, 0);
+      var known = plausible.filter(function (x) {
+        return signalRole(x.el) || alignmentRole(x.el, par);
+      }).length;
+      if (total < 40 && !(known >= 2 && total >= 4)) return;
+      var virtual = plausible.filter(function (x) {
+        return attr(x.el, 'data-index') != null || attr(x.el, 'aria-posinset') != null
+          || String(attr(x.el, 'role') || '') === 'listitem';
+      }).length;
+      var cappedChars = plausible.reduce(function (a, x) {
+        return a + Math.min(x.text.length, 1000);
+      }, 0);
+      var score = cappedChars + known * 500 + virtual * 200
+        + (isScrollContainer(par) ? 300 : 0) - depthOf(par) * 10;
+      groups.push({ par: par, classified: classified, plausible: plausible,
+        total: total, known: known, score: score });
+    });
+    groups.sort(function (a, b) { return b.score - a.score; });
+    var accepted = [], acceptedEls = [];
+    groups.forEach(function (g) {
+      if (accepted.length >= 5 || acceptedEls.length >= 250) return;
+      var clash = g.classified.some(function (x) {
+        return x.cat !== 'container' && acceptedEls.some(function (e) { return overlaps(e, x.el); });
       });
-      var score = total + known * 500 + aligned * 100;
-      if (!best || score > best.score) best = { par: par, kids: kids, total: total, known: known, aligned: aligned, score: score };
+      if (clash) return;
+      accepted.push(g);
+      g.classified.forEach(function (x) {
+        if (x.cat !== 'container') acceptedEls.push(x.el);
+      });
     });
-    if (!best) return [];
-    candidateBlocks = best.kids.length; candidateTextChars = best.total;
-    var pr2 = rectOf(best.par);
-    var roles = best.kids.map(function (k) {
-      var r = signalRole(k);
-      if (r) return r;
-      if (isProse(k)) return 'assistant';
-      var kr = rectOf(k), st = styleOf(k);
-      if (st && (st.marginLeft === 'auto' || st.alignSelf === 'flex-end' || st.justifyContent === 'flex-end')) return 'user';
-      if (kr && pr2 && pr2.width > 0 && kr.width > 0) {
-        var center = (kr.left + kr.right) / 2, pc = (pr2.left + pr2.right) / 2;
-        if (kr.width < pr2.width * 0.92 && center > pc + pr2.width * 0.08) return 'user';
-        if (kr.width < pr2.width * 0.92 && center < pc - pr2.width * 0.08) return 'assistant';
+    var messages = [], unknown = 0, seenIdentity = [];
+    accepted.forEach(function (g) {
+      // Duplicate virtualized renders: same identity, or same
+      // role+text+timestamp, counted once.
+      var seq = [];
+      g.plausible.forEach(function (x) {
+        var idv = attr(x.el, 'data-message-id') || attr(x.el, 'data-id')
+          || attr(x.el, 'aria-posinset') || attr(x.el, 'data-index');
+        var ts = timestampOf(x.el);
+        var key = idv != null && String(idv) !== '' ? 'id:' + String(idv)
+          : (ts ? 'ts:' + ts + ':' + x.text.slice(0, 200) : null);
+        if (key && seenIdentity.indexOf(key) >= 0) { x.cat = 'duplicate'; return; }
+        if (key) seenIdentity.push(key);
+        seq.push(x);
+      });
+      var roles = seq.map(function (x) {
+        return signalRole(x.el) || alignmentRole(x.el, g.par);
+      });
+      var anchor = -1;
+      for (var i = 0; i < roles.length; i++) if (roles[i]) { anchor = i; break; }
+      if (anchor < 0) {
+        seq.forEach(function (x) { x.cat = 'noAnchor'; unknown++; });
+        return;
       }
-      return null;
+      seq.forEach(function (x, idx) {
+        var role = roles[idx] || (((idx - anchor) % 2 === 0) ? roles[anchor]
+          : (roles[anchor] === 'user' ? 'assistant' : 'user'));
+        var m = toMessage(x.el, role);
+        if (m) { x.cat = 'extracted'; messages.push({ el: x.el, m: m }); }
+        else { x.cat = 'tooShort'; }
+      });
     });
-    // Alternation from any known anchor; no anchor at all = do not guess.
-    var anchor = -1;
-    for (var i = 0; i < roles.length; i++) if (roles[i]) { anchor = i; break; }
-    if (anchor < 0) return [];
-    for (var j = 0; j < roles.length; j++) {
-      if (!roles[j]) roles[j] = ((j - anchor) % 2 === 0) ? roles[anchor]
-        : (roles[anchor] === 'user' ? 'assistant' : 'user');
-    }
-    var out = [];
-    best.kids.forEach(function (k, idx) {
-      var m = toMessage(k, roles[idx]);
-      if (m) out.push(m);
+    var visible = 0;
+    accepted.forEach(function (g) {
+      candidateBlocks += g.plausible.length;
+      candidateTextChars += g.total;
+      g.classified.forEach(function (x) {
+        if (x.cat === 'container') return;
+        visible++;
+        var d = String(Math.min(depthOf(x.el), 20));
+        depths[d] = (depths[d] || 0) + 1;
+        heights[heightBucket(x.el)]++;
+        if (x.cat !== 'extracted' && excludedCounts[x.cat] != null) excludedCounts[x.cat]++;
+      });
     });
-    return out;
+    messages.sort(function (a, b) { return allEls.indexOf(a.el) - allEls.indexOf(b.el); });
+    parityPartial = { visibleBlocks: visible, excluded: excludedCounts,
+      unknown: unknown, candidateDepths: depths, heightBuckets: heights,
+      scrollContainers: Math.min(scrollContainers, 999) };
+    return messages.map(function (x) { return x.m; });
   }
-  var s6 = repeatedSiblings();
+  var s6 = candidatePipeline();
   // DOM shape diagnostic: allowlisted structural tokens ONLY (v1.0.41).
   // Free-form aria/class/role/tag values are never emitted; anything not
   // allowlisted counts as other=N and the value is dropped in the tile.
@@ -324,6 +505,19 @@ function extractorScript() {
   var hasPassword = all(document, 'input[type="password"]').length > 0;
   var loginPage = hasPassword || /\\/(login|signin|sign-in|auth)(\\/|$)/i.test(path);
   var messages = best ? best.messages.slice(-MAXM) : [];
+  // Parity: counts only. extracted/roles describe the FINAL served
+  // messages; excluded/depths/heights describe classified candidates.
+  // visibleBlocks is recomputed host-side as extracted + sum(excluded).
+  var parity = parityPartial || { excluded: {}, unknown: 0,
+    candidateDepths: {}, heightBuckets: {}, scrollContainers: 0 };
+  parity.extracted = messages.length;
+  parity.roles = {
+    user: messages.filter(function (m) { return m.role === 'user'; }).length,
+    assistant: messages.filter(function (m) { return m.role === 'assistant'; }).length,
+    unknown: parity.unknown || 0,
+  };
+  parity.excluded = parity.excluded || {};
+  parity.excluded.capped = best ? Math.max(0, best.messages.length - messages.length) : 0;
   var shape = domShape();
   var populatedLooking = !loginPage && candidateBlocks >= 2 && candidateTextChars >= 80;
   return {
@@ -342,6 +536,7 @@ function extractorScript() {
     emptySurface: !best && !loginPage && conversationPath && hasComposer && hasMain && !populatedLooking,
     populatedLooking: populatedLooking,
     domShape: shape,
+    parity: parity,
   };
 })()`;
 }
@@ -357,10 +552,11 @@ function normalizeExtraction(raw) {
     }
   }
   const messages = [];
+  let droppedUnknown = 0;
   for (const m of (Array.isArray(r.messages) ? r.messages : [])) {
     if (!m || typeof m !== 'object') continue;
     const role = m.role === 'user' ? 'user' : m.role === 'assistant' ? 'assistant' : null;
-    if (!role) continue;
+    if (!role) { droppedUnknown++; continue; } // unknown role: counted, never served/guessed
     let text = String(m.text == null ? '' : m.text)
       .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
       .trim();
@@ -387,6 +583,8 @@ function normalizeExtraction(raw) {
     hasChatContainer: !!r.hasChatContainer, loginPage: !!r.loginPage,
     populatedLooking: !!r.populatedLooking,
     domShape: normalizeDomShape(r.domShape),
+    parity: normalizeParity(r.parity, capped, droppedUnknown,
+      messages.length - capped.length),
   };
   if (base.loginPage && !capped.length) return { ...base, connected: false, reason: 'logged-out', messages: [] };
   if (capped.length) return { ...base, connected: true, reason: null, messages: capped };
@@ -404,6 +602,73 @@ function normalizeExtraction(raw) {
   return { ...base, connected: false, reason, messages: [] };
 }
 
+
+// Whitelist the parity diagnostic (v1.0.42): fixed category/role/height
+// keys, numeric depth keys, numbers only. Any free-form key or value
+// (canary in aria/class/role/tag/id/data-*/alt/title/text included) is
+// dropped. extracted/roles are recomputed from the final served
+// messages when given; visibleBlocks = extracted + sum(excluded), so
+// the accounting identity always holds. Parity is log-only: it is
+// never put in mirror state/thread.
+function normalizeParity(raw, finalMessages, droppedUnknown = 0, cappedExtra = 0) {
+  const r = (raw && typeof raw === 'object') ? raw : {};
+  const num = v => Math.max(0, Math.min(99999, Math.floor(Number(v) || 0)));
+  const excluded = {};
+  for (const k of PARITY_EXCLUDED) {
+    excluded[k] = num(r.excluded && typeof r.excluded === 'object' ? r.excluded[k] : 0);
+  }
+  excluded.capped += num(cappedExtra);
+  excluded.noAnchor += num(droppedUnknown);
+  let extracted, roles;
+  if (Array.isArray(finalMessages)) {
+    extracted = finalMessages.length;
+    roles = {
+      user: finalMessages.filter(m => m.role === 'user').length,
+      assistant: finalMessages.filter(m => m.role === 'assistant').length,
+      unknown: num(r.roles && typeof r.roles === 'object' ? r.roles.unknown : r.unknown)
+        + num(droppedUnknown),
+    };
+  } else {
+    extracted = num(r.extracted);
+    const rr = (r.roles && typeof r.roles === 'object') ? r.roles : {};
+    roles = { user: num(rr.user), assistant: num(rr.assistant),
+      unknown: num(rr.unknown != null ? rr.unknown : r.unknown) };
+  }
+  const candidateDepths = {};
+  if (r.candidateDepths && typeof r.candidateDepths === 'object') {
+    for (const k of Object.keys(r.candidateDepths).slice(0, 64)) {
+      if (/^(?:[0-9]|[12][0-9]|30)$/.test(k)) candidateDepths[k] = num(r.candidateDepths[k]);
+    }
+  }
+  const heightBuckets = {};
+  for (const k of PARITY_HEIGHTS) {
+    heightBuckets[k] = num(r.heightBuckets && typeof r.heightBuckets === 'object'
+      ? r.heightBuckets[k] : 0);
+  }
+  const visibleBlocks = extracted
+    + PARITY_EXCLUDED.reduce((a, k) => a + excluded[k], 0);
+  return { visibleBlocks, extracted, excluded, roles, candidateDepths,
+    scrollContainers: num(r.scrollContainers), heightBuckets };
+}
+function formatParity(parity, label) {
+  // Re-normalise even here: a raw/untrusted parity can never leak.
+  const p = normalizeParity(parity);
+  const safeLabel = /^Muse [0-9]{1,3}$/.test(String(label || ''))
+    ? String(label) : 'Muse ?';
+  const kv = o => '{' + Object.keys(o).map(k => k + ':' + o[k]).join(',') + '}';
+  const depths = {};
+  for (const k of Object.keys(p.candidateDepths).sort((a, b) => Number(a) - Number(b))) {
+    depths[k] = p.candidateDepths[k];
+  }
+  return '[mirror-parity] ' + safeLabel
+    + ' visibleBlocks=' + p.visibleBlocks
+    + ' extracted=' + p.extracted
+    + ' excluded=' + kv(p.excluded)
+    + ' roles=' + kv(p.roles)
+    + ' candidateDepths=' + kv(depths)
+    + ' scrollContainers=' + p.scrollContainers
+    + ' heightBuckets=' + kv(p.heightBuckets);
+}
 
 // Whitelist the DOM shape diagnostic (v1.0.41): allowlisted structural
 // tokens ONLY. Any free-form value (aria/class/role/tag/id/data/alt/title
@@ -588,4 +853,4 @@ class HistoryStore {
   }
 }
 
-module.exports = { extractorScript, normalizeExtraction, normalizeDomShape, formatDomShape, HistoryStore, messageKey, MAX_MESSAGES, MAX_TEXT, REASONS, STRATEGIES, DOM_TAGS, DOM_ROLES, DOM_ARIA_WORDS, DOM_CLASS_WORDS };
+module.exports = { extractorScript, normalizeExtraction, normalizeDomShape, formatDomShape, normalizeParity, formatParity, HistoryStore, messageKey, MAX_MESSAGES, MAX_TEXT, REASONS, STRATEGIES, DOM_TAGS, DOM_ROLES, DOM_ARIA_WORDS, DOM_CLASS_WORDS, PARITY_EXCLUDED, PARITY_HEIGHTS };

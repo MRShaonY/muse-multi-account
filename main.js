@@ -7719,13 +7719,17 @@ async function extractHistory(id, { wake = false } = {}) {
     const raw = await view.webContents.executeJavaScript(mirrorHistory.extractorScript());
     const norm = mirrorHistory.normalizeExtraction(raw);
     const snap = historyStore.update(pid, norm);
-    const sig = `${norm.strategy}|${JSON.stringify(norm.counts)}|${snap.messageCount}|${snap.historyConnected}|${snap.historyReason || ''}`;
+    const sig = `${norm.strategy}|${JSON.stringify(norm.counts)}|${snap.messageCount}|${snap.historyConnected}|${snap.historyReason || ''}|${JSON.stringify(norm.parity || {})}`;
     if (mirrorHistoryLogSig[id] !== sig) {
       mirrorHistoryLogSig[id] = sig;
       logEvent('mirror-history', id,
         `Muse ${id} history strategy=${norm.strategy} counts=${JSON.stringify(norm.counts)} `
         + `messages=${snap.messageCount} connected=${snap.historyConnected}`
         + `${snap.historyReason ? ' reason=' + snap.historyReason : ''} thread=${snap.threadKey === 'main' ? 'main' : 'custom'}`);
+      // Count-only parity (v1.0.42): visibleBlocks/extracted/excluded/
+      // roles/depths/heights, allowlisted keys + numbers ONLY (no text,
+      // names, URLs), safe to send for owner count comparison.
+      logEvent('mirror-parity', id, mirrorHistory.formatParity(norm.parity, `Muse ${id}`));
       // Structure-only diagnostic when no strategy matched: allowlisted
       // structural tokens ONLY (v1.0.41; free-form aria/class/role/tag
       // values collapse to other=N, never message text), so the
