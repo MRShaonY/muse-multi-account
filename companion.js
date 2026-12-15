@@ -143,13 +143,15 @@ label{font-size:13px;color:#9ca3af}.hint{font-size:13px;color:#9ca3af}.err{color
    <p class="hint" data-t="controlsHint"></p>
    <div id="controlsList"></div>
    <div class="card" style="margin:0"><b data-t="results"></b><div id="results"></div>
-   <button class="ghost small" onclick="unpair()" data-t="unpair"></button></div>
+   <button class="ghost small" onclick="unpair()" data-t="unpair"></button>
+   <button class="ghost small" id="updateAppBtn" onclick="checkAppUpdate()" data-t="updateApp"></button>
+   <span id="updateNote" class="hint"></span></div>
   </div>
  </section>
 </div>
 <script>
-var L={en:{pairHint:'Pair this device once with the code shown in Muse Multi on your laptop. After that, reopening this link reconnects — no password here, no Muse login copied. The laptop can revoke this device any time in Settings.',userId:'Muse Multi ID',code:'Pairing code (from laptop)',pair:'Pair',chats:'Chats',controls:'Controls',controlsHint:'Auto Allow lives here only — never inside a chat. A change applies only after the laptop confirms it.',comment:'Fill comment',sendToName:'Send to ',selectAccount:'Select an account',results:'Results',unpair:'Unpair this device',allow:'Allow',allowNeeded:'Allow needed!',aaOn:'Always Allow ON',aaOff:'Always Allow OFF',turnOn:'Turn ON',turnOff:'Turn OFF',connected:'Connected to laptop',offline:'Offline — will retry',priority:'Priority',search:'Search accounts',noHistory:'Chat history not connected yet. Sending from here still runs on the laptop tile; past Muse messages are not shown until that integration exists.',testHistory:'TEST sample conversation (inert fixture — not real Muse history).',pickChat:'Pick a chat on the left.',waitingHost:'Waiting for laptop…',pending:'… pending (not confirmed by laptop yet)',hostOk:'✓ host confirmed',done:'✓✓ done on laptop',failed:'! failed',filled:'✓ filled in laptop composer (not sent)',refresh:'Refresh',emptyChat:'No messages yet in this chat.',stalePreview:'last known preview',reasonTileAsleep:'Tile is asleep on the laptop — open the chat to wake it and load history.',reasonLoggedOut:'This Muse is logged out on the laptop — sign in there to load history.',reasonNotLoaded:'Chat history not loaded yet on the laptop tile.',reasonExtraction:'Chat history could not be read from the laptop tile yet.'},
-bn:{pairHint:'ল্যাপটপের Muse Multi-তে দেখানো কোড দিয়ে এই ডিভাইসটি একবার পেয়ার করুন। তারপর এই লিংক খুললেই আবার সংযুক্ত হবে — এখানে পাসওয়ার্ড লাগে না, Muse লগইন কপি হয় না। ল্যাপটপ থেকে Settings-এ যেকোনো সময় এই ডিভাইস বাতিল করা যাবে।',userId:'Muse Multi ID',code:'পেয়ারিং কোড (ল্যাপটপ থেকে)',pair:'পেয়ার করুন',chats:'চ্যাট',controls:'কন্ট্রোল',controlsHint:'Auto Allow শুধু এখানেই — চ্যাটের ভেতরে কখনো নয়। ল্যাপটপ নিশ্চিত করলেই পরিবর্তন কার্যকর হবে।',comment:'কমেন্ট বসান',sendToName:'পাঠান: ',selectAccount:'একটি অ্যাকাউন্ট বাছুন',results:'ফলাফল',unpair:'এই ডিভাইস আনপেয়ার করুন',allow:'Allow',allowNeeded:'Allow দরকার!',aaOn:'Always Allow চালু',aaOff:'Always Allow বন্ধ',turnOn:'চালু করুন',turnOff:'বন্ধ করুন',connected:'ল্যাপটপে সংযুক্ত',offline:'অফলাইন — আবার চেষ্টা হবে',priority:'Priority',search:'অ্যাকাউন্ট খুঁজুন',noHistory:'চ্যাটের পুরোনো মেসেজ এখনো সংযুক্ত হয়নি। এখান থেকে পাঠালে ল্যাপটপের টাইলেই চলবে; আগের Muse মেসেজ দেখানো হবে না যতক্ষণ না সেই সংযোগ তৈরি হয়।',testHistory:'TEST নমুনা কথোপকথন (নিষ্ক্রিয় ফিক্সচার — আসল Muse ইতিহাস নয়)।',pickChat:'বাম থেকে একটি চ্যাট বাছুন।',waitingHost:'ল্যাপটপের অপেক্ষায়…',pending:'… অপেক্ষমাণ (ল্যাপটপ এখনো নিশ্চিত করেনি)',hostOk:'✓ ল্যাপটপ নিশ্চিত করেছে',done:'✓✓ ল্যাপটপে সম্পন্ন',failed:'! ব্যর্থ',filled:'✓ ল্যাপটপের কম্পোজারে বসানো হয়েছে (পাঠানো হয়নি)',refresh:'রিফ্রেশ',emptyChat:'এই চ্যাটে এখনো কোনো মেসেজ নেই।',stalePreview:'সর্বশেষ জানা প্রিভিউ',reasonTileAsleep:'ল্যাপটপে টাইলটি ঘুমন্ত — চ্যাট খুললে জাগবে ও ইতিহাস আসবে।',reasonLoggedOut:'ল্যাপটপে এই Muse লগআউট — সেখানে সাইন ইন করলে ইতিহাস আসবে।',reasonNotLoaded:'ল্যাপটপের টাইলে চ্যাটের ইতিহাস এখনো লোড হয়নি।',reasonExtraction:'ল্যাপটপের টাইল থেকে চ্যাটের ইতিহাস এখনো পড়া যায়নি।'}};
+var L={en:{pairHint:'Pair this device once with the code shown in Muse Multi on your laptop. After that, reopening this link reconnects — no password here, no Muse login copied. The laptop can revoke this device any time in Settings.',userId:'Muse Multi ID',code:'Pairing code (from laptop)',pair:'Pair',chats:'Chats',controls:'Controls',controlsHint:'Auto Allow lives here only — never inside a chat. A change applies only after the laptop confirms it.',comment:'Fill comment',sendToName:'Send to ',selectAccount:'Select an account',results:'Results',unpair:'Unpair this device',allow:'Allow',allowNeeded:'Allow needed!',aaOn:'Always Allow ON',aaOff:'Always Allow OFF',turnOn:'Turn ON',turnOff:'Turn OFF',connected:'Connected to laptop',offline:'Offline — will retry',priority:'Priority',search:'Search accounts',noHistory:'Chat history not connected yet. Sending from here still runs on the laptop tile; past Muse messages are not shown until that integration exists.',testHistory:'TEST sample conversation (inert fixture — not real Muse history).',pickChat:'Pick a chat on the left.',waitingHost:'Waiting for laptop…',pending:'… pending (not confirmed by laptop yet)',hostOk:'✓ host confirmed',done:'✓✓ done on laptop',failed:'! failed',filled:'✓ filled in laptop composer (not sent)',refresh:'Refresh',emptyChat:'No messages yet in this chat.',stalePreview:'last known preview',reasonTileAsleep:'Tile is asleep on the laptop — open the chat to wake it and load history.',reasonLoggedOut:'This Muse is logged out on the laptop — sign in there to load history.',reasonNotLoaded:'Chat history not loaded yet on the laptop tile.',reasonExtraction:'Chat history could not be read from the laptop tile yet.',updateApp:'Update app',updateChecking:'Checking for app update…',updateInAppOnly:'Open this page inside the Muse Multi Mirror app to update the app.'},
+bn:{pairHint:'ল্যাপটপের Muse Multi-তে দেখানো কোড দিয়ে এই ডিভাইসটি একবার পেয়ার করুন। তারপর এই লিংক খুললেই আবার সংযুক্ত হবে — এখানে পাসওয়ার্ড লাগে না, Muse লগইন কপি হয় না। ল্যাপটপ থেকে Settings-এ যেকোনো সময় এই ডিভাইস বাতিল করা যাবে।',userId:'Muse Multi ID',code:'পেয়ারিং কোড (ল্যাপটপ থেকে)',pair:'পেয়ার করুন',chats:'চ্যাট',controls:'কন্ট্রোল',controlsHint:'Auto Allow শুধু এখানেই — চ্যাটের ভেতরে কখনো নয়। ল্যাপটপ নিশ্চিত করলেই পরিবর্তন কার্যকর হবে।',comment:'কমেন্ট বসান',sendToName:'পাঠান: ',selectAccount:'একটি অ্যাকাউন্ট বাছুন',results:'ফলাফল',unpair:'এই ডিভাইস আনপেয়ার করুন',allow:'Allow',allowNeeded:'Allow দরকার!',aaOn:'Always Allow চালু',aaOff:'Always Allow বন্ধ',turnOn:'চালু করুন',turnOff:'বন্ধ করুন',connected:'ল্যাপটপে সংযুক্ত',offline:'অফলাইন — আবার চেষ্টা হবে',priority:'Priority',search:'অ্যাকাউন্ট খুঁজুন',noHistory:'চ্যাটের পুরোনো মেসেজ এখনো সংযুক্ত হয়নি। এখান থেকে পাঠালে ল্যাপটপের টাইলেই চলবে; আগের Muse মেসেজ দেখানো হবে না যতক্ষণ না সেই সংযোগ তৈরি হয়।',testHistory:'TEST নমুনা কথোপকথন (নিষ্ক্রিয় ফিক্সচার — আসল Muse ইতিহাস নয়)।',pickChat:'বাম থেকে একটি চ্যাট বাছুন।',waitingHost:'ল্যাপটপের অপেক্ষায়…',pending:'… অপেক্ষমাণ (ল্যাপটপ এখনো নিশ্চিত করেনি)',hostOk:'✓ ল্যাপটপ নিশ্চিত করেছে',done:'✓✓ ল্যাপটপে সম্পন্ন',failed:'! ব্যর্থ',filled:'✓ ল্যাপটপের কম্পোজারে বসানো হয়েছে (পাঠানো হয়নি)',refresh:'রিফ্রেশ',emptyChat:'এই চ্যাটে এখনো কোনো মেসেজ নেই।',stalePreview:'সর্বশেষ জানা প্রিভিউ',reasonTileAsleep:'ল্যাপটপে টাইলটি ঘুমন্ত — চ্যাট খুললে জাগবে ও ইতিহাস আসবে।',reasonLoggedOut:'ল্যাপটপে এই Muse লগআউট — সেখানে সাইন ইন করলে ইতিহাস আসবে।',reasonNotLoaded:'ল্যাপটপের টাইলে চ্যাটের ইতিহাস এখনো লোড হয়নি।',reasonExtraction:'ল্যাপটপের টাইল থেকে চ্যাটের ইতিহাস এখনো পড়া যায়নি।',updateApp:'অ্যাপ আপডেট',updateChecking:'অ্যাপ আপডেট যাচাই হচ্ছে…',updateInAppOnly:'অ্যাপ আপডেট করতে এই পেজটি Muse Multi Mirror অ্যাপের ভেতরে খুলুন।'}};
 var lang=localStorage.getItem('mm-lang')||'en';
 function t(k){return (L[lang]&&L[lang][k])||L.en[k]||k;}
 function escHtml(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
@@ -227,6 +229,11 @@ function loadThread(pid,markSeen){api('/api/mirror/thread?profileId='+encodeURIC
    .then(function(ack){if(ack&&ack.ok){stateHash='';refresh();}}).catch(function(){});
  }).catch(function(){});}
 function refreshThread(){if(selectedProfile)loadThread(selectedProfile,true);}
+// v1.0.43 Android self-update: bridge exists only inside the APK.
+function checkAppUpdate(){var n=document.getElementById('updateNote');
+ if(window.MuseMultiAndroid&&window.MuseMultiAndroid.checkForUpdate){
+  if(n)n.textContent=t('updateChecking');window.MuseMultiAndroid.checkForUpdate();}
+ else if(n)n.textContent=t('updateInAppOnly');}
 function render(s){lastState=s;renderList(s);renderChat(s);renderControls(s);}
 function renderList(s){var g=document.getElementById('chatList');var html='';
  (s.accounts||[]).forEach(function(a){var pid=profileIdOf(a);
@@ -611,8 +618,18 @@ function createMirror(actions, version, opts = {}) {
       receiptId: 'rcpt-' + crypto.randomBytes(6).toString('hex'), hostAckAt: now() } };
   }
 
+  // v1.0.43: state FETCH re-extracts first (host throttles per profile,
+  // ~2s; live shared tiles only, never wakes sleeping tiles for a poll)
+  // so a cached-empty snapshot is never served without an attempt.
+  async function sanitizedStateFresh(sess) {
+    if (!testMode && typeof actions.refreshState === 'function') {
+      try { await actions.refreshState(); } catch {}
+    }
+    return sanitizedState(sess);
+  }
+
   return {
-    laptopId, pair, auth, sanitizedState, command, thread, markSeen,
+    laptopId, pair, auth, sanitizedState, sanitizedStateFresh, command, thread, markSeen,
     pairingCode: () => currentCode,
     newPairingCode: () => { currentCode = newPairingCode(); return currentCode; },
     revoke: token => sessions.delete(sha256(token)),
@@ -665,7 +682,7 @@ function start(port, token, actions, version, opts = {}) {
         const sess = mirror.auth(req);
         if (!sess) return json(res, 401, { error: 'not paired with this laptop — pair again with a fresh code' });
         if (url.pathname === '/api/mirror/state' && req.method === 'GET') {
-          const st = mirror.sanitizedState(sess);
+          const st = await mirror.sanitizedStateFresh(sess);
           if (req.headers['x-state-hash'] && req.headers['x-state-hash'] === st.stateHash) {
             return json(res, 200, { notModified: true, stateHash: st.stateHash, serverTime: st.serverTime });
           }

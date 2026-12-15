@@ -1,4 +1,4 @@
-// Muse Multi — real chat history extraction + host-side store (v1.0.42).
+// Muse Multi — real chat history extraction + host-side store (v1.0.43).
 //
 // The Surface laptop is the ONLY engine and login point. History is read
 // from the account's own tile DOM on the laptop (executeJavaScript) with a
@@ -120,6 +120,10 @@ function extractorScript() {
   // A bubble that merely CONTAINS a small Copy/Retry toolbar stays a
   // message (action lines are stripped); a block whose substance is its
   // buttons, or an approval card, is a control.
+  function isScrollContainer(el) {
+    return (el.scrollHeight || 0) > (el.clientHeight || 0) + 50
+      && (el.children || []).length >= 2;
+  }
   function isControlEl(el) {
     var t = String(el.tagName || '').toLowerCase();
     var role = String(attr(el, 'role') || '').toLowerCase();
@@ -234,13 +238,22 @@ function extractorScript() {
   var allEls = all(document, '*');
   if (!allEls.length) allEls = all(document, 'div, section, article, li, p, main');
   var mainEl = all(document, 'main, [role="main"]')[0] || all(document, 'body')[0] || document;
+  var bodyEl = all(document, 'body')[0] || document;
+  // v1.0.43: muse.ai renders the conversation at the SPA root and it
+  // may sit OUTSIDE the first <main> (Hermes MD 02: tile paint ok, 24
+  // visible blocks, extraction visibleBlocks=0). Scope starts at main;
+  // if the broad strategies find nothing there, re-run scoped to body
+  // (nav/aside/composer/controls still excluded by classify/excluded).
+  var scopeEl = mainEl;
   function inMain(el) {
-    if (mainEl === document) return true;
+    if (scopeEl === document) return true;
     var n = el, hops = 0;
-    while (n && hops++ < 20) { if (n === mainEl) return true; n = parentOf(n); }
+    while (n && hops++ < 30) { if (n === scopeEl) return true; n = parentOf(n); }
     return false;
   }
   // Strategy 4: aria-labelled messages + role=log/listitem entries.
+  var candidateBlocks = 0, candidateTextChars = 0, parityPartial = null;
+  function broadStrategies() {
   var s4 = collect(allEls.filter(function (el) {
     if (excluded(el) || !inMain(el) || hasComposerInside(el) || isControlEl(el)) return false;
     var label = String(attr(el, 'aria-label') || '');
@@ -267,11 +280,9 @@ function extractorScript() {
   // tooShort,duplicate,noAnchor,actionLine}. Roles: signal/alignment,
   // then alternation only from a known anchor; no anchor = unknown
   // (counted noAnchor, never guessed, never served).
-  var candidateBlocks = 0, candidateTextChars = 0;
-  var parityPartial = null;
   function depthOf(el) {
     var d = 0, n = el;
-    while (n && n !== mainEl && d < 30) { d++; n = parentOf(n); }
+    while (n && n !== scopeEl && d < 30) { d++; n = parentOf(n); }
     return d;
   }
   function heightBucket(el) {
@@ -282,10 +293,6 @@ function extractorScript() {
     if (h < 250) return 'h3';
     if (h < 600) return 'h4';
     return 'h5';
-  }
-  function isScrollContainer(el) {
-    return (el.scrollHeight || 0) > (el.clientHeight || 0) + 50
-      && (el.children || []).length >= 2;
   }
   function alignmentRole(el, par) {
     var st = styleOf(el), c = cls(el).toLowerCase();
@@ -326,6 +333,7 @@ function extractorScript() {
     } catch (e) { return a === b; }
   }
   function candidatePipeline() {
+    candidateBlocks = 0; candidateTextChars = 0; parityPartial = null;
     var excludedCounts = { nav: 0, composer: 0, controls: 0, tooShort: 0,
       duplicate: 0, noAnchor: 0, actionLine: 0, capped: 0 };
     var depths = {}, heights = { h0: 0, h1: 0, h2: 0, h3: 0, h4: 0, h5: 0 };
@@ -378,6 +386,53 @@ function extractorScript() {
         if (x.cat !== 'container') acceptedEls.push(x.el);
       });
     });
+    // v1.0.43 signature fallback: blocks each in their own wrapper (no
+    // repeated-sibling parent) but sharing a tag+class signature, with
+    // >=2 known role anchors. Only when no sibling group was accepted,
+    // so landing/sidebar repeats without anchors never count.
+    if (!accepted.length || accepted.every(function (g) { return !g.known; })) {
+      var sigMap = {};
+      allEls.forEach(function (el) {
+        if (!inMain(el)) return;
+        var sig = tagOf(el) + '|' + cls(el);
+        if (!cls(el)) return;
+        (sigMap[sig] = sigMap[sig] || []).push(el);
+      });
+      var sigGroups = [];
+      Object.keys(sigMap).forEach(function (sig) {
+        var els = sigMap[sig];
+        if (els.length < 4) return;
+        var classified = els.map(classifyKid)
+          .filter(function (x) { return x.cat === 'plausible'; });
+        // outermost only: drop nested duplicates of a kept block
+        var kept = [];
+        classified.forEach(function (x) {
+          if (kept.some(function (k) { return overlaps(k.el, x.el); })) return;
+          kept.push(x);
+        });
+        if (kept.length < 4) return;
+        var known = kept.filter(function (x) {
+          return signalRole(x.el) || alignmentRole(x.el, parentOf(x.el));
+        }).length;
+        var total = kept.reduce(function (a, x) { return a + x.text.length; }, 0);
+        if (known < 2 || total < 80) return;
+        sigGroups.push({ par: parentOf(kept[0].el), classified: kept,
+          plausible: kept, total: total, known: known, score: total + known * 500 });
+      });
+      sigGroups.sort(function (a, b) { return b.score - a.score; });
+      if (sigGroups.length) {
+        accepted = [];
+        sigGroups.forEach(function (g) {
+          if (accepted.length >= 3) return;
+          var clash = g.classified.some(function (x) {
+            return accepted.some(function (a) {
+              return a.classified.some(function (y) { return overlaps(y.el, x.el); });
+            });
+          });
+          if (!clash) accepted.push(g);
+        });
+      }
+    }
     var messages = [], unknown = 0, seenIdentity = [];
     accepted.forEach(function (g) {
       // Duplicate virtualized renders: same identity, or same
@@ -394,7 +449,8 @@ function extractorScript() {
         seq.push(x);
       });
       var roles = seq.map(function (x) {
-        return signalRole(x.el) || alignmentRole(x.el, g.par);
+        return signalRole(x.el) || alignmentRole(x.el, g.par)
+          || alignmentRole(x.el, parentOf(x.el));
       });
       var anchor = -1;
       for (var i = 0; i < roles.length; i++) if (roles[i]) { anchor = i; break; }
@@ -430,6 +486,15 @@ function extractorScript() {
     return messages.map(function (x) { return x.m; });
   }
   var s6 = candidatePipeline();
+  return { s4: s4, s5: s5, s6: s6 };
+  }
+  var broad = broadStrategies();
+  if (!broad.s4.length && !broad.s5.length && !broad.s6.length
+      && bodyEl !== scopeEl && bodyEl !== document) {
+    scopeEl = bodyEl; // conversation rendered outside <main> at SPA root
+    broad = broadStrategies();
+  }
+  var s4 = broad.s4, s5 = broad.s5, s6 = broad.s6;
   // DOM shape diagnostic: allowlisted structural tokens ONLY (v1.0.41).
   // Free-form aria/class/role/tag values are never emitted; anything not
   // allowlisted counts as other=N and the value is dropped in the tile.
@@ -474,7 +539,7 @@ function extractorScript() {
     }
     return { tags: top(tags, 12), roles: top(roles, 10), aria: top(aria, 10),
       classes: top(classes, 20), scroll: scroll, maxDepth: maxDepth,
-      mainChars: rawText(mainEl).length, blocks: candidateBlocks, blockChars: candidateTextChars };
+      mainChars: rawText(scopeEl).length, blocks: candidateBlocks, blockChars: candidateTextChars };
   }
   var strategies = [
     { name: 'data-role', messages: s1 },
@@ -533,7 +598,15 @@ function extractorScript() {
     loginPage: loginPage,
     // Truly empty ONLY on a conversation surface. Root/landing with a
     // composer is no conversation loaded, not an empty chat.
-    emptySurface: !best && !loginPage && conversationPath && hasComposer && hasMain && !populatedLooking,
+    // v1.0.43 DOM-content readiness: a rendered chat container +
+    // composer is a conversation surface even at the SPA root (no
+    // /thread/ path). Bare root landing (composer+main, no chat
+    // container, no blocks) stays history-not-loaded host-side.
+    conversationSurface: !loginPage && hasComposer
+      && (conversationPath || hasChatContainer) && hasMain,
+    messageBlocks: candidateBlocks,
+    emptySurface: !best && !loginPage && hasComposer && hasMain
+      && (conversationPath || hasChatContainer) && !populatedLooking,
     populatedLooking: populatedLooking,
     domShape: shape,
     parity: parity,
@@ -581,7 +654,11 @@ function normalizeExtraction(raw) {
     counts, threadKey, path, conversationPath,
     hasComposer: !!r.hasComposer, hasMain: !!r.hasMain,
     hasChatContainer: !!r.hasChatContainer, loginPage: !!r.loginPage,
-    populatedLooking: !!r.populatedLooking,
+    conversationSurface: !!r.conversationSurface
+      || (!!r.hasComposer && !!r.hasMain && !!r.hasChatContainer),
+    messageBlocks: Math.max(0, Math.min(99999, Number(r.messageBlocks) || 0)),
+    populatedLooking: !!r.populatedLooking
+      || (Number(r.messageBlocks) >= 2 && !capped.length && !!r.hasComposer),
     domShape: normalizeDomShape(r.domShape),
     parity: normalizeParity(r.parity, capped, droppedUnknown,
       messages.length - capped.length),
@@ -591,7 +668,12 @@ function normalizeExtraction(raw) {
   // Populated-looking surface but extraction found nothing: that is a
   // selector failure, NEVER connected-empty (Hermes MD 02 populated gate).
   if (base.populatedLooking) return { ...base, connected: false, reason: 'extraction-empty', messages: [] };
-  if (base.conversationPath && base.hasComposer && base.hasMain && !base.loginPage) {
+  // DOM-content readiness (v1.0.43): conversation path is only ONE
+  // signal; a rendered chat container + composer at the SPA root is
+  // also a connected (possibly empty) conversation. Bare landing
+  // (composer+main only) falls through to history-not-loaded.
+  if ((base.conversationPath || base.conversationSurface || base.hasChatContainer)
+      && base.hasComposer && base.hasMain && !base.loginPage) {
     return { ...base, connected: true, reason: null, messages: [] }; // conversation open, truly empty
   }
   // No conversation loaded (root/landing/non-chat surface, or conversation
@@ -853,4 +935,20 @@ class HistoryStore {
   }
 }
 
-module.exports = { extractorScript, normalizeExtraction, normalizeDomShape, formatDomShape, normalizeParity, formatParity, HistoryStore, messageKey, MAX_MESSAGES, MAX_TEXT, REASONS, STRATEGIES, DOM_TAGS, DOM_ROLES, DOM_ARIA_WORDS, DOM_CLASS_WORDS, PARITY_EXCLUDED, PARITY_HEIGHTS };
+// Per-profile fetch throttle (v1.0.43): state fetches re-extract shared
+// live profiles at most once per minMs; thread fetches bypass (always
+// re-extract) but still stamp the gate so a following state poll does
+// not immediately re-run. Cached empty is never served on a fetch
+// without an extraction attempt (host wiring in main.js).
+class FetchThrottle {
+  constructor(minMs = 2000) { this.minMs = minMs; this.lastAt = new Map(); }
+  tryAcquire(id, now = Date.now()) {
+    const last = this.lastAt.get(id) || 0;
+    if (now - last < this.minMs) return false;
+    this.lastAt.set(id, now);
+    return true;
+  }
+  stamp(id, now = Date.now()) { this.lastAt.set(id, now); }
+}
+
+module.exports = { FetchThrottle, extractorScript, normalizeExtraction, normalizeDomShape, formatDomShape, normalizeParity, formatParity, HistoryStore, messageKey, MAX_MESSAGES, MAX_TEXT, REASONS, STRATEGIES, DOM_TAGS, DOM_ROLES, DOM_ARIA_WORDS, DOM_CLASS_WORDS, PARITY_EXCLUDED, PARITY_HEIGHTS };

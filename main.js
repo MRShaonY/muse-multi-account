@@ -193,6 +193,8 @@ let engineStartHideDone = false;
 const historyStore = new mirrorHistory.HistoryStore();
 let mirrorHistoryTimer = null;
 const mirrorHistoryLogSig = {}; // id -> last logged strategy/count signature
+const mirrorHistoryFetchGate = new mirrorHistory.FetchThrottle(2000); // state-fetch re-extract throttle
+const mirrorHistoryInFlight = new Map(); // id -> extraction promise (coalesce concurrent fetches)
 // v1.0.22 UI bundle state: bundled renderer counts as UI = app version;
 // a cached bundle in userData/ui-bundle/<uiVersion> wins when valid.
 let activeUiVersion = null; // null until resolved at window creation
@@ -7698,7 +7700,16 @@ async function sendMessageInTileInner(id, text) {
 // muse.ai. Unavailable (asleep/logged-out/not-loaded/nothing found)
 // is reported plainly; messages are never faked.
 function mirrorProfileId(id) { return 'muse-' + id; }
-async function extractHistory(id, { wake = false } = {}) {
+async function extractHistory(id, { wake = false, source = 'timer' } = {}) {
+  // Coalesce concurrent extractions for the same profile; sequential
+  // fetches each re-extract (v1.0.43: never serve cached empty).
+  if (mirrorHistoryInFlight.has(id)) return mirrorHistoryInFlight.get(id);
+  const run = extractHistoryInner(id, { wake, source });
+  mirrorHistoryInFlight.set(id, run);
+  try { return await run; } finally { mirrorHistoryInFlight.delete(id); }
+}
+async function extractHistoryInner(id, { wake = false, source = 'timer' } = {}) {
+  mirrorHistoryFetchGate.stamp(id);
   const pid = mirrorProfileId(id);
   if (mirrorShareOff.has(id)) return historyStore.markUnavailable(pid, 'not-shared');
   const wasHidden = !visibleIds().includes(id);
@@ -7720,12 +7731,16 @@ async function extractHistory(id, { wake = false } = {}) {
     const norm = mirrorHistory.normalizeExtraction(raw);
     const snap = historyStore.update(pid, norm);
     const sig = `${norm.strategy}|${JSON.stringify(norm.counts)}|${snap.messageCount}|${snap.historyConnected}|${snap.historyReason || ''}|${JSON.stringify(norm.parity || {})}`;
-    if (mirrorHistoryLogSig[id] !== sig) {
+    // v1.0.43: every fetch (thread/state) logs [mirror-history] +
+    // [mirror-parity] at fetch time, even when unchanged — Hermes saw
+    // no new parity line on thread fetches because logging was deduped.
+    const isFetch = source === 'thread' || source === 'state';
+    if (isFetch || mirrorHistoryLogSig[id] !== sig) {
       mirrorHistoryLogSig[id] = sig;
       logEvent('mirror-history', id,
         `Muse ${id} history strategy=${norm.strategy} counts=${JSON.stringify(norm.counts)} `
         + `messages=${snap.messageCount} connected=${snap.historyConnected}`
-        + `${snap.historyReason ? ' reason=' + snap.historyReason : ''} thread=${snap.threadKey === 'main' ? 'main' : 'custom'}`);
+        + `${snap.historyReason ? ' reason=' + snap.historyReason : ''} thread=${snap.threadKey === 'main' ? 'main' : 'custom'} fetch=${source}`);
       // Count-only parity (v1.0.42): visibleBlocks/extracted/excluded/
       // roles/depths/heights, allowlisted keys + numbers ONLY (no text,
       // names, URLs), safe to send for owner count comparison.
@@ -7765,6 +7780,21 @@ async function refreshMirrorHistory() {
         viewLoadState(acc.id).status === 'failed' ? 'tile-failed' : 'tile-asleep');
     }
   }
+}
+// v1.0.43 state fetch: re-extract shared LIVE tiles (throttled ~2s per
+// profile) before serving state, so cached-empty is never returned
+// without an extraction attempt. Sleeping tiles are not woken for a
+// poll (tray/RAM caps); they stay honestly tile-asleep, thread fetch wakes.
+async function refreshMirrorHistoryForStateFetch() {
+  if (!loggedIn || companionTestMode) return;
+  const jobs = [];
+  for (const acc of ACCOUNTS) {
+    if (mirrorShareOff.has(acc.id)) continue;
+    if (!views.has(acc.id) || viewLoadState(acc.id).status !== 'loaded') continue;
+    if (!mirrorHistoryFetchGate.tryAcquire(acc.id)) continue;
+    jobs.push(extractHistory(acc.id, { wake: false, source: 'state' }).catch(() => {}));
+  }
+  await Promise.all(jobs);
 }
 function startMirrorHistoryTimer() {
   if (mirrorHistoryTimer) return;
@@ -7818,6 +7848,7 @@ function startCompanion(portTry) {
     const mod = require('./companion');
     const server = mod.start(port, companionToken, {
       getState: () => mirrorStatePayload(),
+      refreshState: () => refreshMirrorHistoryForStateFetch(),
       identity: () => ({ userId: companionTestMode ? 'test' : mirrorUserId() }),
       testMode: companionTestMode,
       allow: async (id) => manualApprove(id),
@@ -7869,7 +7900,9 @@ function startCompanion(portTry) {
       // tile if needed and returns whitelisted history (or a plain
       // unavailable reason). Mark-seen is the explicit host ack.
       thread: async (id) => {
-        await extractHistory(id, { wake: true });
+        // Every thread fetch re-extracts (wakes tile if needed) and logs
+        // [mirror-history]+[mirror-parity]; cached empty never served.
+        await extractHistory(id, { wake: true, source: 'thread' });
         return historyStore.thread(mirrorProfileId(id));
       },
       markSeen: async (id) => {

@@ -1,11 +1,11 @@
-// v1.0.42 history tests (parity + controls/nested/virtualized + canary;
+// v1.0.43 history tests (SPA-root fetch re-extract + DOM readiness; incl. v1.0.42 (parity + controls/nested/virtualized + canary;
 // incl. v1.0.41 allowlist + v1.0.35 fixtures): inert fixture Muse pages,
 // extractor + store + companion integration. No live messages, no real
 // accounts. Run: node mirror/test-history.js
 'use strict';
 const crypto = require('crypto');
 const vm = require('vm');
-const { extractorScript, normalizeExtraction, formatDomShape, formatParity, normalizeParity, HistoryStore } = require('../history');
+const { extractorScript, normalizeExtraction, formatDomShape, formatParity, normalizeParity, HistoryStore, FetchThrottle } = require('../history');
 const { start } = require('../companion');
 
 let pass = 0, fail = 0;
@@ -393,6 +393,84 @@ const mainWrap = kids => el('main', {}, kids);
     && craftedLine.startsWith('[mirror-parity] Muse ? '), craftedLine);
 }
 
+
+// Shape N: SPA-root populated OUTSIDE <main> (v1.0.43 Hermes MD 02:
+// tile paint ok at muse.ai/ root, 24 visible blocks 18 assistant /
+// 6 user, extraction visibleBlocks=0, history-not-loaded). Empty main
+// + chat container sibling with 24 repeated-sibling rows at root.
+{
+  const rows = [];
+  for (let i = 0; i < 24; i++) {
+    const user = i % 4 === 3; // 6 user, 18 assistant
+    rows.push(el('div', { class: user ? 'row justify-end' : 'row',
+      'data-rect': user ? '600,950,0,60' : '50,700,0,120' },
+      user ? [] : [el('div', { class: 'prose' }, [el('p', {}, [], 'assistant fixture N reply ' + i + ' with enough text')])],
+      user ? 'user fixture N question ' + i + ' with enough text' : ''));
+  }
+  const raw = runExtractor([
+    mainWrap([]),
+    el('div', { class: 'chat-container' }, [
+      el('div', { class: 'scroll-area', 'data-rect': '0,1000,0,700', 'data-scroll-h': '4000', 'data-client-h': '700' }, rows),
+      composer(),
+    ]),
+  ], '/');
+  const n = normalizeExtraction(raw);
+  const line = formatParity(n.parity, 'Muse 2');
+  ok('SPA-root 24 blocks outside main extracted 18A/6U connected',
+    n.connected && n.messages.length === 24
+    && n.messages.filter(m => m.role === 'assistant').length === 18
+    && n.messages.filter(m => m.role === 'user').length === 6
+    && n.parity.extracted === 24 && n.parity.visibleBlocks >= 24,
+    n.strategy + ' ' + line);
+  ok('SPA-root parity counts only, no fixture text',
+    !line.includes('fixture') && n.conversationSurface === true, line);
+}
+// Shape O: SPA-root empty chat container = connected-empty (DOM
+// readiness, no /thread/ path); bare root landing stays not-loaded.
+{
+  const emptyChat = normalizeExtraction(runExtractor([
+    mainWrap([el('div', { class: 'chat-container' }, [])]), composer()], '/'));
+  ok('SPA-root empty chat-container+composer -> connected empty',
+    emptyChat.connected && emptyChat.messages.length === 0
+    && emptyChat.conversationSurface === true);
+  const landing = normalizeExtraction(runExtractor([mainWrap([]), composer()], '/'));
+  ok('SPA-root bare landing -> history-not-loaded (unchanged)',
+    !landing.connected && landing.reason === 'history-not-loaded');
+  const populatedNoExtract = normalizeExtraction({ strategy: 'none', counts: {},
+    path: '/', threadKey: 'main', hasComposer: true, hasMain: true,
+    hasChatContainer: true, messageBlocks: 24, messages: [] });
+  ok('populated root blocks but zero extraction -> extraction-empty',
+    !populatedNoExtract.connected && populatedNoExtract.reason === 'extraction-empty');
+}
+// Shape P: blocks each in own wrapper, shared class signature (v1.0.43).
+{
+  const wraps = [];
+  for (let i = 0; i < 8; i++) {
+    const user = i % 2 === 0;
+    wraps.push(el('div', { class: 'wrap-' + i, 'data-rect': '0,1000,0,120' }, [
+      el('div', { class: user ? 'blk justify-end' : 'blk',
+        'data-rect': user ? '600,950,0,60' : '50,700,0,120' }, [],
+        (user ? 'user' : 'assistant') + ' fixture P message ' + i + ' with enough text'),
+    ]));
+  }
+  const n = normalizeExtraction(runExtractor([
+    mainWrap([el('div', { class: 'chat-container' }, wraps)]), composer()], '/'));
+  ok('signature-wrapper blocks extracted with roles',
+    n.connected && n.messages.length === 8
+    && n.messages.filter(m => m.role === 'user').length === 4,
+    n.strategy + ' ' + formatParity(n.parity, 'Muse 2'));
+}
+// FetchThrottle: state-fetch gate ~2s per profile, thread stamp blocks
+// immediate state re-run, other profiles unaffected.
+{
+  const gate = new FetchThrottle(2000);
+  ok('fetch throttle first acquire + block within 2s + allow after',
+    gate.tryAcquire(2, 10000) === true && gate.tryAcquire(2, 11000) === false
+    && gate.tryAcquire(2, 12001) === true && gate.tryAcquire(3, 11000) === true);
+  gate.stamp(2, 20000);
+  ok('thread stamp throttles following state fetch', gate.tryAcquire(2, 21000) === false);
+}
+
 // ------------------------------------------------------------ store
 {
   const store = new HistoryStore();
@@ -448,7 +526,7 @@ const mainWrap = kids => el('main', {}, kids);
   store.update('muse-1', ext([{ role: 'user', text: 'q', at: 1000 }, { role: 'assistant', text: 'a', at: 2000 }]));
   store.update('muse-1', ext([{ role: 'user', text: 'q', at: 1000 }, { role: 'assistant', text: 'a', at: 2000 },
     { role: 'assistant', text: 'new reply', at: 3000 }]));
-  let messageCalls = 0;
+  let messageCalls = 0, refreshCalls = 0, threadCalls = 0, cachedEmpty = true;
   const state = {
     accounts: [
       { id: 1, name: 'Shared', color: '#111', mirrorShare: true },
@@ -472,7 +550,13 @@ const mainWrap = kids => el('main', {}, kids);
     comment: async () => true,
     message: async () => { messageCalls++; return true; },
     priority: async () => true,
-    thread: async id => store.thread('muse-' + id),
+    refreshState: async () => { refreshCalls++; },
+    thread: async id => { threadCalls++;
+      // Cached-empty first, populated on re-extract: fetch must not
+      // serve the cached empty without a fresh extraction attempt.
+      if (id === 3 && cachedEmpty) { cachedEmpty = false;
+        store.update('muse-3', ext([{ role: 'assistant', text: 'late reply', at: 4000 }])); }
+      return store.thread('muse-' + id); },
     markSeen: async id => store.markSeen('muse-' + id),
     onEvent: () => {},
   };
@@ -542,9 +626,34 @@ const mainWrap = kids => el('main', {}, kids);
   ok('page mark-seen on open + refresh + reasons + empty',
     page.includes('/api/mirror/seen') && page.includes('loadThread(selectedProfile,true)')
     && page.includes('refreshThread') && page.includes('reasonTileAsleep') && page.includes('emptyChat'));
+  ok('page Update app button + Android bridge + browser note',
+    page.includes('updateAppBtn') && page.includes('checkAppUpdate')
+    && page.includes('MuseMultiAndroid') && page.includes('updateInAppOnly'));
   ok('page draft/recipient/thread preservation intact',
     page.includes('mm-drafts') && page.includes('mm-target-profile') && page.includes('threadId'));
 
+  // v1.0.43 fetch re-extraction: every thread fetch re-extracts (count
+  // rises per fetch, parity logged host-side per fetch in main.js);
+  // cached-empty profile becomes populated after its fetch attempt.
+  const th3a = await req('/api/mirror/thread?profileId=muse-3', { session: sess });
+  const callsAfterFirst = threadCalls;
+  const th3b = await req('/api/mirror/thread?profileId=muse-3', { session: sess });
+  ok('cached-empty thread fetch re-extracts -> populated, per-fetch count',
+    th3a.j.historyConnected === true && th3a.j.messages.length === 1
+    && th3b.j.messages.length === 1 && threadCalls === callsAfterFirst + 1,
+    'threadCalls=' + threadCalls);
+  const refreshBefore = refreshCalls;
+  await req('/api/mirror/state', { session: sess });
+  await req('/api/mirror/state', { session: sess });
+  ok('state fetch triggers host refresh each time (host throttles 2s/profile)',
+    refreshCalls === refreshBefore + 2, 'refreshCalls=' + refreshCalls);
+  // Parity line per fetch is a main.js log contract: static markers.
+  const mainSrc = require('fs').readFileSync(require('path').join(__dirname, '..', 'main.js'), 'utf8');
+  ok('main logs history+parity per fetch, thread/state sources wired',
+    mainSrc.includes("source: 'thread'") && mainSrc.includes("source: 'state'")
+    && mainSrc.includes('refreshMirrorHistoryForStateFetch')
+    && mainSrc.includes('FetchThrottle(2000)')
+    && mainSrc.includes("logEvent('mirror-parity'"));
   srv.close();
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);

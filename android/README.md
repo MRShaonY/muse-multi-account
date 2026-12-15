@@ -36,7 +36,7 @@ VM note: Gradle daemon died under VM RAM pressure, so the delivered APK was buil
 
 versionName = desktop version, versionCode = 1000 + patch (1.0.32 -> 1032).
 minSdk 26 / targetSdk 34 are in the manifest `<uses-sdk>` AND the manual
-build's aapt2 link flags; only permission is INTERNET. QA APKs are signed
+build's aapt2 link flags; permissions are INTERNET + (v1.0.43+) REQUEST_INSTALL_PACKAGES for in-app self-update (below). QA APKs are signed
 with one stable QA key (keystore outside the repo, never committed), cert
 SHA-256 `017f8d3db04aebf5ff167e97dacb529ad22aa948445a6a969973a05c07f6fa06` — verify with `apksigner verify --print-certs`. First
 install over a differently-signed local build needs that test build
@@ -57,3 +57,25 @@ URL; turn LAN ON in Settings, same Wi-Fi, allow Private networks if
 Windows Firewall asks, enter the Wi-Fi URL shown in Settings.
 versionName 1.0.33 / versionCode 1033 (1000+patch), same QA signer —
 `adb install -r` upgrades in place.
+
+## In-app self-update (v1.0.43+)
+
+On launch/resume the app checks GitHub releases
+(`MRShaonY/muse-multi-account`, latest release) for a
+`Muse-Multi-Mirror-<version>-qa.apk` asset plus its `.sha256` asset —
+future releases must attach both. It shows current vs available version,
+downloads in-app with progress, verifies the published SHA-256 AND the
+pinned QA signer cert AND package AND a strictly greater versionCode
+(any mismatch/downgrade is refused and the candidate deleted), keeps the
+previous APK in app `updates/` storage for rollback, then installs via
+PackageInstaller. Pairing token, drafts and cache are preserved (same
+package + signer upgrade). The mirror page Controls tab has an
+'Update app' button (JS bridge inside the APK; plain note in a browser).
+
+Permission note: this adds `REQUEST_INSTALL_PACKAGES` (INTERNET already
+present). Android still asks once to allow unknown-app installs for this
+app (in-app guidance EN/বাংলা) and confirms every install — no silent
+install. Zero-tap alternatives: Play internal testing ($25 one-time dev
+account, policy/review, Play App Signing, tester opt-in once, then
+auto-update) or MDM/device-owner (silent install, but full provisioning
++ per-device cost/complexity). In-app update is 1–2 taps per update.
