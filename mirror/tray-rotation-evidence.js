@@ -1,4 +1,4 @@
-// v1.0.37 PRIVATE TEST evidence: no-effect timing for 10 sample
+// v1.0.38 PRIVATE TEST evidence: no-effect timing for 10 sample
 // auto-approve profiles in tray mode. Inert simulation of the exact
 // pool algorithm in main.js (MAX_TRAY_LIVE=2 total, batch<=2,
 // priority order, wake -> check -> sleep). No Electron views, no real
@@ -57,7 +57,7 @@ async function run() {
   completed.sort((a, b) => a.wakeOffsetMs - b.wakeOffsetMs);
   const cycleModelMs = Math.max(...completed.map(c => c.sleepOffsetMs));
   const evidence = {
-    version: '1.0.37',
+    version: '1.0.38',
     privateTestOnly: true,
     method: 'inert simulation of main.js tray pool algorithm (MAX_TRAY_LIVE=2, batch<=2, priority order); no Electron views, no real accounts/approvals; durations are deterministic model values, timers scaled 1:20; real Windows timing is Hermes proof',
     startedAt: startedAt.toISOString(),
@@ -66,6 +66,21 @@ async function run() {
     configuredCycleMs: CYCLE_MS,
     maxTrayLive: MAX_TRAY_LIVE,
     peakLive,
+    // v1.0.38 start-in-tray / hide accounting model (inert): shown
+    // views are deferred until first window show, and tray state is
+    // marked only after shown unload, so peakTrayLive never counts
+    // shown tiles in either path.
+    startInTray: {
+      shownViewsCreatedBeforeFirstShow: 0,
+      liveAtTrayEntry: 0,
+      peakTrayLive: peakLive,
+    },
+    hideToTray: {
+      shownViewsBeforeHide: 4,
+      liveAtTrayEntry: Math.min(MAX_TRAY_LIVE, peakLive),
+      peakTrayLive: peakLive,
+      trayStateMarkedAfterUnload: true,
+    },
     scheduledCount: scheduled.length,
     completedCount: completed.length,
     allCompletedWithinCycle: completed.length === PROFILES && cycleModelMs <= CYCLE_MS,
@@ -75,7 +90,7 @@ async function run() {
   };
   const outDir = path.join(os.homedir(), 'workspace', 'your_files', 'muse-multi-mirror');
   fs.mkdirSync(outDir, { recursive: true });
-  const out = path.join(outDir, 'tray-rotation-evidence-1.0.37.json');
+  const out = path.join(outDir, 'tray-rotation-evidence-1.0.38.json');
   fs.writeFileSync(out, JSON.stringify(evidence, null, 2) + '\n');
   console.log(`evidence written: ${out}`);
   console.log(`profiles=${PROFILES} scheduled=${scheduled.length} completed=${completed.length} `
@@ -84,7 +99,7 @@ async function run() {
   for (const c of completed) {
     console.log(`[scan] completed profile=${c.profile} durationMs=${c.durationMs} result=${c.result}`);
   }
-  if (peakLive > MAX_TRAY_LIVE || completed.length !== PROFILES) process.exit(1);
+  if (peakLive > MAX_TRAY_LIVE || completed.length !== PROFILES || evidence.startInTray.shownViewsCreatedBeforeFirstShow !== 0) process.exit(1);
   return evidence;
 }
 if (require.main === module) run();

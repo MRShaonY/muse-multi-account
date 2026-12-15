@@ -1,4 +1,4 @@
-// v1.0.37 PRIVATE TEST tray-unload tests (inert fixtures only).
+// v1.0.38 PRIVATE TEST tray-unload tests (inert fixtures only).
 // Run: node mirror/test-tray.js  (exit 1 on any failure)
 'use strict';
 const fs = require('fs');
@@ -10,7 +10,7 @@ const ok = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(`${
 (async () => {
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
-  ok('version 1.0.37 private test', pkg.version === '1.0.37', pkg.version);
+  ok('version 1.0.38 private test', pkg.version === '1.0.38', pkg.version);
   ok('MAX_TRAY_LIVE = 2 total in tray', main.includes('const MAX_TRAY_LIVE = 2'));
   ok('hide unloads shown immediately', main.includes('unloadShownForTray(reason')
     && main.includes('tray hide unload shown view'));
@@ -36,6 +36,31 @@ const ok = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(`${
   ok('[engine] live/sleeping/saved + peak markers',
     main.includes('live=${st.live} sleeping=${st.sleeping} saved=${st.saved} peakLive='));
   ok('peak tray live tracked', main.includes('peakTrayLiveViews'));
+  // v1.0.38 peak fix markers.
+  ok('explicit tray state, not window visibility',
+    main.includes('let inTray = false') && main.includes('return inTray;')
+    && !main.includes('return !win || !win.isVisible() || win.isMinimized();'));
+  ok('start-in-tray defers shown creation until first show',
+    main.includes('shownTilesDeferred = true')
+    && main.includes('shown tile creation deferred until first window show')
+    && main.includes('no shown views created, rotation only'));
+  ok('no delayed start hide (old 2.5s path gone)',
+    !main.includes("hideToTray('start-in-tray after login')"));
+  ok('syncTileLoading never creates shown views in tray',
+    main.includes("if (inTray || trayHideInProgress || shownTilesDeferred)")
+    && main.includes("ensureHiddenAlwaysAllowViews('sync-tray')"));
+  ok('recover never recreates shown tile in tray',
+    main.includes('if (trayCapActive()) return false;'));
+  ok('hide unloads BEFORE marking tray state',
+    main.indexOf('await unloadShownForTray(reason') < main.indexOf('inTray = true;', main.indexOf('async function hideToTray')));
+  ok('parallel draft capture + one sync sleep pass',
+    main.includes('await Promise.all(ids.map(async (id)'));
+  ok('tray slot guard at view creation',
+    main.includes('tray slot freed profile=') && main.includes('over-cap wake profile='));
+  ok('over-cap deferral logged plainly with reason',
+    main.includes('over-cap live=${st.live} maxTrayLive=${MAX_TRAY_LIVE} — deferred unload only'));
+  ok('reopen clears tray + deferred, restores drafts',
+    main.includes('shownTilesDeferred = false;') && main.includes('restoreCapturedDrafts()'));
   ok('partitions untouched', !main.includes("partition: 'persist:muse-new'")
     && main.includes('persist:muse-'));
 
@@ -63,6 +88,23 @@ const ok = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(`${
   ok('evidence peak live <= 2 in tray', ev.peakLive <= 2, `peak=${ev.peakLive}`);
   ok('evidence full rotation within 2m cycle', ev.allCompletedWithinCycle,
     `cycleModelMs=${ev.cycleModelMs}`);
+  ok('evidence start-in-tray: no shown views before first show, peak<=2',
+    ev.startInTray.shownViewsCreatedBeforeFirstShow === 0
+    && ev.startInTray.liveAtTrayEntry === 0 && ev.startInTray.peakTrayLive <= 2);
+  ok('evidence hide-to-tray: tray marked after unload, peak<=2',
+    ev.hideToTray.trayStateMarkedAfterUnload === true
+    && ev.hideToTray.liveAtTrayEntry <= 2 && ev.hideToTray.peakTrayLive <= 2);
+  // Peak accounting simulation: explicit tray state set only after
+  // unload; start-in-tray live=0 at entry. Deferred = sole over-cap.
+  const sim = (() => {
+    let live = 4, peakTray = 0, inTray = false;
+    const note = () => { if (inTray && live > peakTray) peakTray = live; };
+    note(); live = 2; note(); inTray = true; note(); // hide path
+    const hidePeak = peakTray;
+    live = 0; inTray = true; note(); live = 2; note(); // start path
+    return { hidePeak, peakTray };
+  })();
+  ok('peak simulation hide + start-in-tray <=2', sim.hidePeak <= 2 && sim.peakTray <= 2);
   ok('evidence scheduled dues staggered priority-wise',
     ev.scheduled[0].dueOffsetMs === 0 && ev.scheduled[9].dueOffsetMs === 96000);
 

@@ -167,6 +167,19 @@ let idleSleptShown = new Set(); // shown tiles slept for RAM while hidden
 // batch only). Drafts are captured before unload and restored on
 // reopen; busy/pending/typing/sending tiles defer unload until safe.
 const MAX_TRAY_LIVE = 2;
+// v1.0.38 PRIVATE TEST (Hermes v1.0.37 defect: start-in-tray created
+// the 4 shown views, hid the window 2.5s later, and peakTrayLive hit
+// 3 while the async unload loop was still running). Tray state is now
+// EXPLICIT: inTray is set only AFTER shown views are unloaded (hide
+// path) or before any shown view exists (start-in-tray path), so
+// peakTrayLive accounting can never count shown tiles. shownTilesDeferred
+// = start-in-tray login: shown tile creation waits for first window
+// show. trayHideInProgress = unload running; the tray CAP already
+// applies (no new wakes) but peak accounting does not start yet.
+let inTray = false;
+let shownTilesDeferred = false;
+let trayHideInProgress = false;
+let trayShowQueued = false;
 let trayUnloadedShown = new Set();
 let trayUnloadDeferred = new Map(); // id -> deferral reason
 let trayUnloadTimer = null;
@@ -1014,6 +1027,15 @@ function startLoad(id, force) {
 // Wake every shown tile that has not loaded yet — all together, instantly.
 function syncTileLoading() {
   if (!loggedIn) return;
+  // v1.0.38: in tray (or hiding to it, or start-in-tray before the
+  // first window show) shown tile views must NEVER be created here —
+  // only the rotation batch (<= MAX_TRAY_LIVE total) may wake.
+  if (inTray || trayHideInProgress || shownTilesDeferred) {
+    ensureHiddenAlwaysAllowViews('sync-tray');
+    pushState();
+    layoutViews();
+    return;
+  }
   const shown = visibleIds();
   const windowVisible = !!(win && win.isVisible() && !win.isMinimized());
   for (const id of shown) {
@@ -1462,14 +1484,23 @@ function hiddenAlwaysAllowIds() {
 // asleep with NO view (login only on disk) — 100 profiles cost the
 // same live RAM as 10.
 const MAX_HIDDEN_WAKE = 2;
+// v1.0.38: explicit tray state only. Window visibility/minimized no
+// longer counts as tray — peakTrayLive is measured from the moment
+// tray state is entered (shown views already unloaded, or never
+// created on the start-in-tray path), never during the unload.
 function windowInTray() {
-  return !win || !win.isVisible() || win.isMinimized();
+  return inTray;
+}
+// The tray live CAP applies slightly earlier than peak accounting:
+// while a hide unload is running no new view may wake past the cap.
+function trayCapActive() {
+  return inTray || trayHideInProgress || shownTilesDeferred;
 }
 function liteSlots() {
   // v1.0.37: in tray the TOTAL live cap is MAX_TRAY_LIVE (2), so the
   // rotation batch shrinks by any non-rotation view still live (e.g.
   // a deferred unload). Window open: shown<=4 + wake batch<=2 as before.
-  if (!windowInTray()) return MAX_HIDDEN_WAKE;
+  if (!trayCapActive()) return MAX_HIDDEN_WAKE;
   const nonRotationLive = [...views.keys()].filter(id => !liteAwakeHidden.has(id)).length;
   return Math.max(0, MAX_TRAY_LIVE - nonRotationLive);
 }
@@ -1483,6 +1514,16 @@ function noteEngineLive(reason) {
   logEvent('engine', null,
     `live=${st.live} sleeping=${st.sleeping} saved=${st.saved} peakLive=${peakLiveViews} `
     + `peakTrayLive=${peakTrayLiveViews} tray=${windowInTray()} (${reason || 'change'})`);
+  // v1.0.38: the ONLY allowed over-cap state is a deferred unload
+  // (busy/pending/typing/mid-send) finishing safely — say so plainly
+  // with the reason, every time the live count changes over cap.
+  if (windowInTray() && st.live > MAX_TRAY_LIVE) {
+    const reasons = [...trayUnloadDeferred.entries()]
+      .map(([id, r]) => `profile=${id}:${r}`).join(' ');
+    logEvent('engine', null,
+      `over-cap live=${st.live} maxTrayLive=${MAX_TRAY_LIVE} — deferred unload only `
+      + `(${reasons || 'busy view finishing safely'}), retry until safe`);
+  }
 }
 function liteStats() {
   const shown = visibleIds();
@@ -1500,6 +1541,7 @@ function liteStats() {
     idleSleptShown: [...idleSleptShown].filter(id => !views.has(id)).length,
     maxTrayLive: MAX_TRAY_LIVE, peakLive: peakLiveViews, peakTrayLive: peakTrayLiveViews,
     trayUnloadedShown: trayUnloadedShown.size, trayUnloadDeferred: trayUnloadDeferred.size,
+    inTray, shownTilesDeferred,
   };
 }
 function accountBusy(id) {
@@ -1990,6 +2032,9 @@ function tileViewProblems(id, t) {
 // bounds/visibility problems are asserted in place.
 function recoverTileView(id, reason, _forceRepaintIgnored, opts) {
   if (!win || !loggedIn || settingsOpen) return false;
+  // v1.0.38: never recreate a shown tile while in tray / hiding /
+  // start-in-tray deferred — shown tiles return on window show only.
+  if (trayCapActive()) return false;
   if (idleSleptShown.has(id)) return false; // v1.0.36 asleep for RAM, rotation owns it
   if (!visibleIds().includes(id)) return false;
   const o = opts || {};
@@ -2175,6 +2220,31 @@ function startTileViewWatchdog() {
 function ensureView(acc) {
   const existing = views.get(acc.id);
   if (existing) return existing;
+  // v1.0.38 tray cap guard at the single view-creation point: a new
+  // view in tray (rotation, tier, mirror send/history, manual
+  // approve) first frees a slot by sleeping a non-busy rotation/tier
+  // view, so total live never exceeds MAX_TRAY_LIVE. Only if every
+  // live view is busy/deferred does it proceed over cap, logged
+  // plainly as the deferral exception.
+  if (trayCapActive() && views.size >= MAX_TRAY_LIVE) {
+    for (const otherId of [...views.keys()]) {
+      if (views.size < MAX_TRAY_LIVE) break;
+      if (otherId === acc.id || accountBusy(otherId) || sendInProgress.has(otherId)) continue;
+      if (!liteAwakeHidden.has(otherId) && !tierAwake.has(otherId)
+          && !idleSleptShown.has(otherId)) continue;
+      if (sleepAccountView(otherId, 'tray slot freed for wake (cap 2 total)')) {
+        logEvent('engine', otherId,
+          `tray slot freed profile=${otherId} — slept so waking profile=${acc.id} `
+          + `keeps live <= ${MAX_TRAY_LIVE} in tray`);
+      }
+    }
+    if (views.size >= MAX_TRAY_LIVE) {
+      logEvent('engine', acc.id,
+        `over-cap wake profile=${acc.id} live=${views.size} maxTrayLive=${MAX_TRAY_LIVE} `
+        + `— every live view busy/deferred, proceeding only for this wake, `
+        + `deferred=[${[...trayUnloadDeferred.entries()].map(([i, r]) => `${i}:${r}`).join(' ')}]`);
+    }
+  }
   const ses = session.fromPartition(acc.partition);
   ses.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36');
   const view = new WebContentsView({
@@ -2473,6 +2543,7 @@ function engineStatus() {
     lowTierHours,
     maxTrayLive: MAX_TRAY_LIVE, peakLive: peakLiveViews, peakTrayLive: peakTrayLiveViews,
     trayUnloadedShown: trayUnloadedShown.size, trayUnloadDeferred: trayUnloadDeferred.size,
+    inTray, shownTilesDeferred,
     companionListening: !!companionStatus.listening,
     mirrorPort: companionStatus.port || 4780,
   };
@@ -2563,9 +2634,15 @@ function scheduleTrayUnloadRetry() {
 // retry every 5s until safe; sessions/partitions are never touched.
 async function unloadShownForTray(reason) {
   if (!loggedIn) return;
-  let unloaded = 0;
+  const ids = visibleIds().filter(id => views.has(id) && !trayUnloadedShown.has(id));
   for (const id of visibleIds()) {
-    if (!views.has(id) || trayUnloadedShown.has(id)) { trayUnloadDeferred.delete(id); continue; }
+    if (!views.has(id) || trayUnloadedShown.has(id)) trayUnloadDeferred.delete(id);
+  }
+  // v1.0.38: deferral checks + draft capture run in PARALLEL for all
+  // shown tiles, then every safe tile sleeps in one synchronous pass.
+  // The old sequential await-per-tile loop kept shown views live for
+  // ~1s after the window hid (Hermes peakTrayLive=3).
+  const checks = await Promise.all(ids.map(async (id) => {
     const acc = ACCOUNTS.find(a => a.id === id);
     let defer = '';
     if (sendInProgress.has(id)) defer = 'send-in-flight';
@@ -2574,6 +2651,12 @@ async function unloadShownForTray(reason) {
     else {
       try { const st = await pageState(id); if (st && st.typing) defer = 'typing'; } catch {}
     }
+    const draftLen = defer ? 0 : await captureComposerDraft(id);
+    return { id, defer, draftLen };
+  }));
+  let unloaded = 0;
+  for (const { id, defer, draftLen } of checks) {
+    if (!views.has(id)) { trayUnloadDeferred.delete(id); continue; }
     if (defer) {
       if (trayUnloadDeferred.get(id) !== defer) {
         logEvent('engine', id,
@@ -2583,7 +2666,6 @@ async function unloadShownForTray(reason) {
       continue;
     }
     trayUnloadDeferred.delete(id);
-    const draftLen = await captureComposerDraft(id);
     if (accountBusy(id) || sendInProgress.has(id)) { // became busy during capture
       trayUnloadDeferred.set(id, 'became-busy');
       logEvent('engine', id, `tray unload deferred profile=${id} reason=became-busy — retry in 5s`);
@@ -2605,12 +2687,17 @@ async function unloadShownForTray(reason) {
   const live = liteStats().live;
   logEvent('engine', null,
     `tray unload done (${reason || 'hide'}): unloaded=${unloaded} deferred=${trayUnloadDeferred.size} `
-    + `live=${live} maxTrayLive=${MAX_TRAY_LIVE}${live > MAX_TRAY_LIVE ? ' — over cap only while deferred work finishes safely' : ''}`);
+    + `live=${live} maxTrayLive=${MAX_TRAY_LIVE}${live > MAX_TRAY_LIVE ? ' — over-cap only while deferred work finishes safely (' + [...trayUnloadDeferred.entries()].map(([i, r]) => `profile=${i}:${r}`).join(' ') + ')' : ''}`);
   ensureHiddenAlwaysAllowViews('tray-unload');
   pushState(); refreshTray();
 }
 function showEngineWindow(reason) {
   if (!win) return;
+  if (trayHideInProgress) { trayShowQueued = true; return; }
+  // v1.0.38: leaving tray — shown tiles (incl. start-in-tray deferred
+  // ones, created now for the first time) wake together as before.
+  inTray = false;
+  shownTilesDeferred = false;
   windowHiddenSince = 0;
   if (win.isMinimized()) win.restore();
   win.show(); win.focus();
@@ -2626,23 +2713,39 @@ function showEngineWindow(reason) {
   logEvent('engine', null, `window shown (${reason || 'open'}) — shown tiles waking`);
   pushState(); refreshTray();
 }
-function hideToTray(reason) {
-  if (!win) return;
+function notifyEngineTrayOnce() {
+  if (engineNoticeShown) return;
+  engineNoticeShown = true; saveState();
+  notify('Muse Multi engine is running',
+    'Control from your phone/browser. Click the tray icon to open, pause auto approve, or quit.');
+}
+// v1.0.38: unload shown views BEFORE tray state is marked, so
+// peakTrayLive accounting starts only once live <= MAX_TRAY_LIVE
+// (or a logged deferral is the sole reason it is over). The window
+// hides first for the user; trayHideInProgress already enforces the
+// cap on any new wake while the unload runs.
+async function hideToTray(reason) {
+  if (!win || inTray || trayHideInProgress) return;
   createTray();
   if (!tray) return; // no tray = never strand the user without a window
-  win.hide();
-  windowHiddenSince = Date.now();
-  // v1.0.37: shown views unload NOW (not after idle timeout), so tray
-  // live views = rotation batch only, at most MAX_TRAY_LIVE total.
-  unloadShownForTray(reason || 'close').catch(() => {});
-  logEvent('engine', null,
-    `window hidden to tray (${reason || 'close'}) — engine keeps running: auto approve, sweep, mirror, history`);
-  if (!engineNoticeShown) {
-    engineNoticeShown = true; saveState();
-    notify('Muse Multi engine is running',
-      'Control from your phone/browser. Click the tray icon to open, pause auto approve, or quit.');
+  trayHideInProgress = true;
+  try {
+    win.hide();
+    windowHiddenSince = Date.now();
+    await unloadShownForTray(reason || 'close');
+    inTray = true;
+    shownTilesDeferred = false;
+    lastEngineLiveSig = '';
+    noteEngineLive('entered-tray');
+    logEvent('engine', null,
+      `window hidden to tray (${reason || 'close'}) — engine keeps running: auto approve, sweep, mirror, history; `
+      + `live=${liteStats().live} peakTrayLive=${peakTrayLiveViews} maxTrayLive=${MAX_TRAY_LIVE}`);
+  } finally {
+    trayHideInProgress = false;
   }
+  notifyEngineTrayOnce();
   pushState(); refreshTray();
+  if (trayShowQueued) { trayShowQueued = false; showEngineWindow('queued during hide'); }
 }
 function setAutoApprovePaused(value, source) {
   autoApprovePaused = !!value;
@@ -2810,7 +2913,7 @@ function startTierScheduler() {
     ensureHiddenAlwaysAllowViews('tier-tick');
     const poolUsed = [...liteAwakeHidden].filter(id => views.has(id)).length + tierAwake.size;
     // v1.0.37 tray: total live (incl. any deferred shown view) <= 2.
-    let slots = windowInTray()
+    let slots = trayCapActive()
       ? Math.max(0, MAX_TRAY_LIVE - views.size)
       : Math.max(0, MAX_HIDDEN_WAKE - poolUsed);
     if (!slots) return;
@@ -2843,10 +2946,44 @@ function startTierScheduler() {
 function enterApp(enterReason) {
   if (appEntered) return;
   appEntered = true;
+  // v1.0.38 start-in-tray: shown tile views are NEVER created before
+  // the first window show. Login screen shows, then straight to
+  // tray: shown ids are marked unloaded/idle-slept (so auto-tier
+  // shown profiles join the rotation), tray state is marked while
+  // live=0, and only the rotation batch (<=2 total) ever wakes.
+  // If no tray icon can be created, fall back to normal shown tiles
+  // — never strand the user without a window.
+  let startTrayActive = false;
+  if (engineMode && startInTray && !engineStartHideDone) {
+    engineStartHideDone = true;
+    createTray();
+    if (tray) {
+      startTrayActive = true;
+      shownTilesDeferred = true;
+      inTray = true;
+      for (const id of visibleIds()) {
+        idleSleptShown.add(id);
+        trayUnloadedShown.add(id);
+      }
+      if (win) win.hide();
+      windowHiddenSince = Date.now();
+      lastEngineLiveSig = '';
+      noteEngineLive('start-in-tray login');
+      logEvent('engine', null,
+        `start-in-tray after login — shown tile creation deferred until first window show; `
+        + `no shown views created, rotation only live<=${MAX_TRAY_LIVE} peakTrayLive=${peakTrayLiveViews}`);
+      notifyEngineTrayOnce();
+    } else {
+      logEvent('engine', null,
+        'start-in-tray skipped — tray unavailable, shown tiles load normally');
+    }
+  }
   // v1.0.6: shown tiles load together, instantly, like v1.0.2;
   // background accounts load when first shown.
   try { if (eventCounts.recordLayout(eventStore, app.getVersion(), layout, eventCounts.localDateKey(), null, false)) scheduleEventSave(); } catch {}
-  logEvent('app-entered', null, `entered app v${app.getVersion()} — ${visibleIds().length} tiles shown and loading together; ${ACCOUNTS.length - visibleIds().length} accounts load when shown`);
+  logEvent('app-entered', null, startTrayActive
+    ? `entered app v${app.getVersion()} in tray — ${visibleIds().length} shown tiles deferred until first window show; rotation batch only (live<=${MAX_TRAY_LIVE})`
+    : `entered app v${app.getVersion()} — ${visibleIds().length} tiles shown and loading together; ${ACCOUNTS.length - visibleIds().length} accounts load when shown`);
   syncTileLoading();
   startTileScanTimer();
   startAccountNameTimer(); // v1.0.24 name re-scan
@@ -2883,11 +3020,12 @@ function enterApp(enterReason) {
   startIdleSleepTimer();
   startTierScheduler();
   refreshTray();
-  // v1.0.36 start-in-tray: after login/setup the desktop hides itself;
-  // phone/browser is the main interface. Login screen always shows.
-  if (engineMode && startInTray && !engineStartHideDone) {
-    engineStartHideDone = true;
-    setTimeout(() => { if (loggedIn && engineMode && startInTray) hideToTray('start-in-tray after login'); }, 2500);
+  // v1.0.38: start-in-tray already handled at the top of enterApp
+  // (no shown views created, straight to tray). Log the proof line.
+  if (startTrayActive) {
+    lastEngineLiveSig = '';
+    noteEngineLive('start-in-tray entered');
+    refreshTray();
   }
   // Auto-update: also check right after login (debounced; the startup
   // pre-login check usually covers it, this catches long login screens).

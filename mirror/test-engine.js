@@ -27,7 +27,7 @@ const listen = srv => new Promise(r => srv.listening ? r() : srv.once('listening
     main.includes('new Tray(') && main.includes("'Open Muse Multi'")
     && main.includes('Pause auto approve') && main.includes("'Quit Muse Multi'"));
   ok('close hides to tray in engine mode', main.includes("hideToTray('window close')"));
-  ok('start-in-tray after login only', main.includes("hideToTray('start-in-tray after login')"));
+  ok('start-in-tray after login only, shown deferred (v1.0.38)', main.includes('start-in-tray after login — shown tile creation deferred') && !main.includes("hideToTray('start-in-tray after login')"));
   ok('hard live pool cap shown<=4 + hidden batch<=2',
     main.includes('const MAX_HIDDEN_WAKE = 2') && main.includes('maxLive: MAX_SHOWN_VIEWS + MAX_HIDDEN_WAKE'));
   ok('idle shown sleep joins rotation', main.includes('idleSleptShown') && main.includes("ensureHiddenAlwaysAllowViews('idle-sleep')"));
