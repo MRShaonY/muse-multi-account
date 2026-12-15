@@ -1,5 +1,16 @@
 # Muse Multi — Changelog
 
+## v1.0.47 (2026-12-16, PRIVATE TEST BUILD ONLY — DO NOT PUBLISH, no tag/release/updater; publish after Hermes PASS per standing approval)
+
+Android updater follow-ups (Hermes v1.0.46 ALL PASS on Windows + Android + release assets; in-app update 1043→1046 emulator PASS, data intact). Two non-blocking notes fixed here. Desktop behaviour unchanged; sessions/settings/drafts/partitions (`persist:muse-<id>`) preserved.
+
+- **Rate-limit-proof update check:** basic check no longer depends on api.github.com (60/h unauthenticated; shared/NAT IPs got HTTP 403 shown as "network?"). Primary route: `github.com/MRShaonY/muse-multi-account/releases/latest` 302 redirect → parse tag version → construct APK + `.sha256` asset URLs from the tag (HEAD-verified). GitHub API is fallback only. HTTP 403/429 now shows a plain "rate-limited by GitHub (shared network), try again in a few minutes" message (EN/বাংলা), never "network?"; other HTTP errors show their code. SHA-256 + signer + package + monotonic versionCode verification unchanged.
+- **Resume auto-continue install:** after granting "Install unknown apps" and returning, a verified pending APK now installs automatically on resume (pending name/version mirrored in prefs for process death; app-private storage). No retap needed; dialog text says so. "Later" clears the pending install plainly.
+- **Tests (VM, inert):** UpdateLogic rate-limit/redirect/asset-URL/auto-continue cases added; mirror/engine/history/tray/auth-entry suites; `node --check` clean; asar /tmp verify; APK aapt/apksigner verified. Real emulator update flow is Hermes proof.
+- **Packaging:** versionName 1.0.47, versionCode **1047**, same stable QA signer (cert `017f8d3d…fa06`), minSdk 26/target 34, INTERNET + REQUEST_INSTALL_PACKAGES. Private zips only; **no GitHub tag/release/updater push** (main-branch source push only; CI artifact EXE is not a release). Free route only: GitHub release assets, no paid service, Firebase Spark unchanged.
+- **Hermes steps:** 1) Verify source ZIP SHA-256, extract NEW isolated folder, run inert suites + UpdateLogic/LoadTracker. 2) Emulator: install APK 1046, publish-gate note — in-app check reads latest published release, so 1046→1047 in-app flow proves after publish; pre-publish verify install-over 1047 data intact + update check reads up-to-date/rate-limit message plainly. 3) Permission flow: revoke install-unknown-apps, trigger update to a newer published build when available, grant permission, return — install must auto-continue without retap. Publish only after Hermes PASS (standing approval; parent handles).
+- Rollback: reinstall v1.0.46 zip over closed app folder; userData/logins/config/partitions untouched. APK downgrade needs uninstall first.
+
 ## v1.0.46 (2026-12-16, PRIVATE TEST BUILD ONLY — DO NOT PUBLISH, no tag/release/updater; publish gate HOLD until Hermes PASS)
 
 Install-over Cancel without cloud config (Hermes v1.0.45 real install: relaunch password PASS, --qa-enter PASS, Cancel FAIL — first post-install click logged `Cancel on login gate did not enter (normal launch, same version as last run)`, engine off, Always Allow 0/0). Inert fixtures only; sessions/settings/drafts/partitions (`persist:muse-<id>`) preserved.

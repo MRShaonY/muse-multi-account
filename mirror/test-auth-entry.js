@@ -12,7 +12,7 @@ let pass = 0, fail = 0;
 const ok = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(`${cond ? 'PASS' : 'FAIL'} ${name}${extra ? ' — ' + extra : ''}`); };
 
 const rec = { id: 'qa@example.invalid', salt: 'aa'.repeat(16), hash: 'bb'.repeat(64), algo: 'scrypt' };
-const CUR = '1.0.46';
+const CUR = '1.0.47';
 
 // --- Cancel decisions
 let d = authEntry.decideCancelEntry({ loggedIn: false, cloudRelogin: false, loginRecord: rec, lastSeenVersion: '1.0.45', currentVersion: CUR });

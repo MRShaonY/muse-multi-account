@@ -51,6 +51,39 @@ public class UpdateLogicTest {
             sha.equals(MainActivity.UpdateLogic.parseSha256File(sha + "  Muse-Multi-Mirror-1.0.44-qa.apk\n"))
             && MainActivity.UpdateLogic.parseSha256File("no hash here") == null);
 
+        // v1.0.47 rate-limit + redirect fallback (no API dependency).
+        ok("403 is rate-limited", MainActivity.UpdateLogic.isRateLimited(403));
+        ok("429 is rate-limited", MainActivity.UpdateLogic.isRateLimited(429));
+        ok("404/500/network not rate-limited",
+            !MainActivity.UpdateLogic.isRateLimited(404)
+            && !MainActivity.UpdateLogic.isRateLimited(500)
+            && !MainActivity.UpdateLogic.isRateLimited(0));
+        ok("redirect tag parses version",
+            "1.0.47".equals(MainActivity.UpdateLogic.parseTagVersion(
+                "https://github.com/MRShaonY/muse-multi-account/releases/tag/v1.0.47")));
+        ok("redirect without tag -> null",
+            MainActivity.UpdateLogic.parseTagVersion(
+                "https://github.com/MRShaonY/muse-multi-account/releases") == null
+            && MainActivity.UpdateLogic.parseTagVersion(null) == null);
+        ok("asset URLs constructed from tag version",
+            "Muse-Multi-Mirror-1.0.47-qa.apk".equals(
+                MainActivity.UpdateLogic.apkAssetName("1.0.47"))
+            && MainActivity.UpdateLogic.apkUrlForVersion("1.0.47").equals(
+                "https://github.com/MRShaonY/muse-multi-account/releases/download/"
+                + "v1.0.47/Muse-Multi-Mirror-1.0.47-qa.apk")
+            && MainActivity.UpdateLogic.shaUrlForVersion("1.0.47").endsWith("-qa.apk.sha256"));
+        ok("redirect version newer than 1046",
+            MainActivity.UpdateLogic.isNewer(
+                MainActivity.UpdateLogic.versionCodeOf(
+                    MainActivity.UpdateLogic.parseTagVersion(
+                        "https://github.com/x/y/releases/tag/v1.0.47")), 1046));
+        // v1.0.47 resume auto-continue decision.
+        ok("auto-continue only pending+granted",
+            MainActivity.UpdateLogic.shouldAutoContinueInstall(true, true)
+            && !MainActivity.UpdateLogic.shouldAutoContinueInstall(true, false)
+            && !MainActivity.UpdateLogic.shouldAutoContinueInstall(false, true)
+            && !MainActivity.UpdateLogic.shouldAutoContinueInstall(false, false));
+
         System.out.println("\n" + pass + " passed, " + fail + " failed");
         if (fail > 0) System.exit(1);
     }

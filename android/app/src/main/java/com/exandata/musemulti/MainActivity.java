@@ -110,6 +110,39 @@ public class MainActivity extends Activity {
             "017f8d3db04aebf5ff167e97dacb529ad22aa948445a6a969973a05c07f6fa06";
         static final String RELEASES_API =
             "https://api.github.com/repos/MRShaonY/muse-multi-account/releases/latest";
+        // v1.0.47: basic check must not depend on api.github.com (60/h
+        // unauthenticated rate limit, shared/NAT IPs hit HTTP 403).
+        // github.com/releases/latest 302-redirects to /releases/tag/vX.Y.Z
+        // with no API quota; asset URLs are constructed from the tag.
+        static final String RELEASES_LATEST_WEB =
+            "https://github.com/MRShaonY/muse-multi-account/releases/latest";
+        static final String RELEASE_DOWNLOAD_BASE =
+            "https://github.com/MRShaonY/muse-multi-account/releases/download/";
+        static boolean isRateLimited(int httpStatus) {
+            return httpStatus == 403 || httpStatus == 429;
+        }
+        // ".../releases/tag/v1.0.47" -> "1.0.47"; null when no tag.
+        static String parseTagVersion(String location) {
+            if (location == null) return null;
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("/releases/tag/v?(\\d+\\.\\d+\\.\\d+)").matcher(location);
+            return m.find() ? m.group(1) : null;
+        }
+        static String apkAssetName(String version) {
+            return "Muse-Multi-Mirror-" + version + "-qa.apk";
+        }
+        static String apkUrlForVersion(String version) {
+            return RELEASE_DOWNLOAD_BASE + "v" + version + "/" + apkAssetName(version);
+        }
+        static String shaUrlForVersion(String version) {
+            return apkUrlForVersion(version) + ".sha256";
+        }
+        // Resume auto-continue decision (pure): only when a verified APK
+        // is pending AND install permission is now granted.
+        static boolean shouldAutoContinueInstall(boolean pendingVerified,
+                boolean canInstall) {
+            return pendingVerified && canInstall;
+        }
         // "1.0.43" -> 1043 (1000+patch); -1 when unparsable.
         static int versionCodeOf(String versionName) {
             if (versionName == null) return -1;
@@ -178,6 +211,11 @@ public class MainActivity extends Activity {
     private LinearLayout updateBar;
     private boolean updateBusy = false;
     private long lastUpdateCheckAt = 0;
+    // v1.0.47: verified APK waiting on install permission; auto-continues
+    // on resume once granted (mirrored in prefs for process death).
+    private java.io.File pendingInstallApk;
+    private String pendingInstallVersion;
+    private boolean awaitingInstallPermission = false;
     private BroadcastReceiver installReceiver;
 
     // Emulator-only URL (10.0.2.2 = host loopback alias) must not be shown
@@ -334,6 +372,9 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        // v1.0.47: returning from install-permission settings with a
+        // verified APK pending continues the install automatically.
+        maybeAutoContinueInstall();
         // Resume check, throttled to once per 30 min.
         if (System.currentTimeMillis() - lastUpdateCheckAt > 30 * 60 * 1000L) {
             checkForUpdate(false);
@@ -420,17 +461,86 @@ public class MainActivity extends Activity {
             updateStatus.setText(text);
         });
     }
+    static final class HttpStatusException extends Exception {
+        final int code;
+        HttpStatusException(int code) { super("HTTP " + code); this.code = code; }
+    }
     private String httpGetText(String url) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setRequestProperty("Accept", "application/vnd.github+json");
         c.setRequestProperty("User-Agent", "MuseMultiMirror/" + currentVersionName());
         c.setConnectTimeout(10000); c.setReadTimeout(15000);
-        try (InputStream in = c.getInputStream()) {
-            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
-            byte[] buf = new byte[8192]; int n;
-            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-            return out.toString("UTF-8");
+        try {
+            int code = c.getResponseCode();
+            if (code >= 400) throw new HttpStatusException(code);
+            try (InputStream in = c.getInputStream()) {
+                java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[8192]; int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                return out.toString("UTF-8");
+            }
         } finally { c.disconnect(); }
+    }
+    // v1.0.47: latest version via github.com 302 redirect (no API quota).
+    // Returns version string or null; throws on network failure.
+    private String latestVersionViaRedirect() throws Exception {
+        HttpURLConnection c = (HttpURLConnection)
+            new URL(UpdateLogic.RELEASES_LATEST_WEB).openConnection();
+        c.setInstanceFollowRedirects(false);
+        c.setRequestProperty("User-Agent", "MuseMultiMirror/" + currentVersionName());
+        c.setConnectTimeout(10000); c.setReadTimeout(15000);
+        try {
+            int code = c.getResponseCode();
+            if (code >= 300 && code < 400) {
+                return UpdateLogic.parseTagVersion(c.getHeaderField("Location"));
+            }
+            if (code >= 400) throw new HttpStatusException(code);
+            return null;
+        } finally { c.disconnect(); }
+    }
+    private boolean httpHeadOk(String url) {
+        try {
+            HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+            c.setRequestMethod("HEAD");
+            c.setRequestProperty("User-Agent", "MuseMultiMirror/" + currentVersionName());
+            c.setConnectTimeout(10000); c.setReadTimeout(15000);
+            int code = c.getResponseCode();
+            c.disconnect();
+            return code >= 200 && code < 400;
+        } catch (Exception e) { return false; }
+    }
+    private void maybeAutoContinueInstall() {
+        if (pendingInstallApk == null) {
+            String name = prefs.getString("pendingInstallName", "");
+            String ver = prefs.getString("pendingInstallVersion", "");
+            if (!name.isEmpty()) {
+                java.io.File f = new java.io.File(
+                    new java.io.File(getFilesDir(), "updates"), name);
+                if (f.exists()) {
+                    pendingInstallApk = f;
+                    pendingInstallVersion = ver;
+                    awaitingInstallPermission = true;
+                }
+            }
+        }
+        boolean canInstall = Build.VERSION.SDK_INT < 26
+            || getPackageManager().canRequestPackageInstalls();
+        if (UpdateLogic.shouldAutoContinueInstall(
+                awaitingInstallPermission && pendingInstallApk != null
+                    && pendingInstallApk.exists(), canInstall)) {
+            awaitingInstallPermission = false;
+            showUpdateStatus("Verified v" + pendingInstallVersion
+                + " (SHA-256 + signer OK). Installing…"
+                + " / যাচাই ঠিক আছে। ইনস্টল হচ্ছে…");
+            installApk(pendingInstallApk, pendingInstallVersion);
+        }
+    }
+    private void clearPendingInstall() {
+        pendingInstallApk = null;
+        pendingInstallVersion = null;
+        awaitingInstallPermission = false;
+        prefs.edit().remove("pendingInstallName")
+            .remove("pendingInstallVersion").apply();
     }
     // manual=true: always report result. Quiet launch/resume: only
     // surface the bar when a newer verified-candidate release exists.
@@ -441,26 +551,53 @@ public class MainActivity extends Activity {
         if (manual) showUpdateStatus("Checking for update… current v" + currentVersionName()
             + " / আপডেট যাচাই হচ্ছে… বর্তমান v" + currentVersionName());
         new Thread(() -> {
+            boolean rateLimited = false;
             try {
-                JSONObject rel = new JSONObject(httpGetText(UpdateLogic.RELEASES_API));
-                JSONArray assets = rel.optJSONArray("assets");
-                String apkName = null, apkUrl = null, shaUrl = null;
-                if (assets != null) for (int i = 0; i < assets.length(); i++) {
-                    JSONObject a = assets.optJSONObject(i);
-                    if (a == null) continue;
-                    String name = a.optString("name", "");
-                    if (UpdateLogic.versionNameOfAsset(name) != null) {
-                        apkName = name; apkUrl = a.optString("browser_download_url", "");
-                    } else if (name.endsWith("-qa.apk.sha256")) {
-                        shaUrl = a.optString("browser_download_url", "");
+                String apkName = null, apkUrl = null, shaUrl = null, avail = null;
+                // v1.0.47 primary: github.com redirect, no API quota.
+                try {
+                    String v = latestVersionViaRedirect();
+                    if (v != null) {
+                        avail = v;
+                        apkName = UpdateLogic.apkAssetName(v);
+                        apkUrl = UpdateLogic.apkUrlForVersion(v);
+                        shaUrl = UpdateLogic.shaUrlForVersion(v);
+                        if (!httpHeadOk(apkUrl)) { apkName = null; apkUrl = null; }
+                    }
+                } catch (HttpStatusException e) {
+                    if (UpdateLogic.isRateLimited(e.code)) rateLimited = true;
+                } catch (Exception ignored) { /* fall through to API */ }
+                // Fallback: GitHub API (asset list from the release).
+                if (apkName == null && !rateLimited) {
+                    try {
+                        JSONObject rel = new JSONObject(httpGetText(UpdateLogic.RELEASES_API));
+                        JSONArray assets = rel.optJSONArray("assets");
+                        if (assets != null) for (int i = 0; i < assets.length(); i++) {
+                            JSONObject a = assets.optJSONObject(i);
+                            if (a == null) continue;
+                            String name = a.optString("name", "");
+                            if (UpdateLogic.versionNameOfAsset(name) != null) {
+                                apkName = name; apkUrl = a.optString("browser_download_url", "");
+                                avail = UpdateLogic.versionNameOfAsset(name);
+                            } else if (name.endsWith("-qa.apk.sha256")) {
+                                shaUrl = a.optString("browser_download_url", "");
+                            }
+                        }
+                    } catch (HttpStatusException e) {
+                        if (UpdateLogic.isRateLimited(e.code)) rateLimited = true;
+                        else throw e;
                     }
                 }
                 if (apkName == null || apkUrl == null || apkUrl.isEmpty()) {
-                    if (manual) showUpdateStatus("No APK in the latest GitHub release yet. Current v"
-                        + currentVersionName() + " / সর্বশেষ রিলিজে এখনো APK নেই। বর্তমান v" + currentVersionName());
+                    if (manual) showUpdateStatus(rateLimited
+                        ? "Update check rate-limited by GitHub (shared network). "
+                            + "Try again in a few minutes. Current v" + currentVersionName()
+                            + " / GitHub রেট-লিমিট করেছে (শেয়ার্ড নেটওয়ার্ক)। কিছুক্ষণ পরে আবার চেষ্টা করুন। বর্তমান v"
+                            + currentVersionName()
+                        : "No APK in the latest GitHub release yet. Current v"
+                            + currentVersionName() + " / সর্বশেষ রিলিজে এখনো APK নেই। বর্তমান v" + currentVersionName());
                     return;
                 }
-                String avail = UpdateLogic.versionNameOfAsset(apkName);
                 int availCode = UpdateLogic.versionCodeOf(avail);
                 int curCode = currentVersionCode();
                 if (!UpdateLogic.isNewer(availCode, curCode)) {
@@ -481,10 +618,17 @@ public class MainActivity extends Activity {
                         (d, w) -> downloadAndInstall(fApkName, fApkUrl, fShaUrl, fAvail))
                     .setNegativeButton("Later / পরে", null)
                     .show());
+            } catch (HttpStatusException e) {
+                if (manual) showUpdateStatus(UpdateLogic.isRateLimited(e.code)
+                    ? "Update check rate-limited by GitHub (shared network). "
+                        + "Try again in a few minutes. Current v" + currentVersionName()
+                        + " / GitHub রেট-লিমিট করেছে। কিছুক্ষণ পরে আবার চেষ্টা করুন।"
+                    : "Update check failed (HTTP " + e.code + "). Current v"
+                        + currentVersionName() + " / আপডেট যাচাই ব্যর্থ (HTTP " + e.code + ")।");
             } catch (Exception e) {
                 if (manual) showUpdateStatus("Update check failed (network?). Current v"
                     + currentVersionName() + " / আপডেট যাচাই ব্যর্থ (নেটওয়ার্ক?)।");
-            } finally { updateBusy = false; }
+                        } finally { updateBusy = false; }
         }).start();
     }
     private void downloadAndInstall(String apkName, String apkUrl, String shaUrl, String avail) {
@@ -559,7 +703,7 @@ public class MainActivity extends Activity {
                 }
                 showUpdateStatus("Verified v" + avail + " (SHA-256 + signer OK). Installing…"
                     + " / যাচাই ঠিক আছে। ইনস্টল হচ্ছে…");
-                runOnUiThread(() -> installApk(dest));
+                runOnUiThread(() -> installApk(dest, avail));
             } catch (Exception e) {
                 showUpdateStatus("Update download failed. Current v" + currentVersionName()
                     + " / ডাউনলোড ব্যর্থ।");
@@ -569,27 +713,39 @@ public class MainActivity extends Activity {
             }
         }).start();
     }
-    private void installApk(File apk) {
+    private void installApk(File apk, String version) {
         // First-run unknown-apps guidance (plain EN/বাংলা).
         if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            // v1.0.47: remember the verified APK; onResume auto-continues
+            // once permission is granted (no retap needed).
+            pendingInstallApk = apk;
+            pendingInstallVersion = version;
+            awaitingInstallPermission = true;
+            prefs.edit().putString("pendingInstallName", apk.getName())
+                .putString("pendingInstallVersion", version == null ? "" : version).apply();
             new AlertDialog.Builder(this)
                 .setTitle("Allow install / ইনস্টলের অনুমতি")
                 .setMessage("Android needs one permission first: allow Muse Multi Mirror to install apps."
                     + "\nSettings → Apps → Muse Multi Mirror → Install unknown apps → Allow."
-                    + " Then tap Update app again. This is asked once."
+                    + " Then return here — installing continues automatically. This is asked once."
                     + "\nপ্রথমে একবার অনুমতি লাগবে: Muse Multi Mirror-কে অ্যাপ ইনস্টলের অনুমতি দিন।"
                     + "\nSettings → Apps → Muse Multi Mirror → Install unknown apps → Allow."
-                    + " তারপর আবার Update app চাপুন। একবারই লাগবে।")
+                    + " তারপর এখানে ফিরে আসুন — ইনস্টল নিজে থেকেই চলবে। একবারই লাগবে।")
                 .setPositiveButton("Open settings / সেটিংস খুলুন", (d, w) -> {
                     try {
                         startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                             Uri.parse("package:" + getPackageName())));
                     } catch (Exception ignored) {}
                 })
-                .setNegativeButton("Later / পরে", null)
+                .setNegativeButton("Later / পরে", (d, w) -> {
+                    clearPendingInstall();
+                    showUpdateStatus("Verified update ready — tap Update app to install."
+                        + " / যাচাই করা আপডেট তৈরি — ইনস্টলের জন্য Update app চাপুন।");
+                })
                 .show();
             return;
         }
+        clearPendingInstall();
         try {
             PackageInstaller installer = getPackageManager().getPackageInstaller();
             PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
