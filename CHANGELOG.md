@@ -1,5 +1,19 @@
 # Muse Multi — Changelog
 
+## v1.0.37 (2026-12-15, PRIVATE TEST BUILD ONLY — DO NOT PUBLISH, no release)
+
+Tray fix (Hermes QA: v1.0.36 cap was 4 shown + 2 waking; Shaon target is 1-2 total in tray). Inert samples only; no real actions, no permission changes.
+
+- **Tray hide unloads shown views immediately** (not after idle timeout): at most **2 total live views in tray** (`MAX_TRAY_LIVE=2`, rotation batch only). Window-open cap unchanged (shown <=4 + wake batch <=2). Rotation/tier slots shrink by any non-rotation view still live, so the tray total never exceeds 2 except while deferred work finishes safely (logged plainly).
+- **Drafts preserved:** composer text captured before unload (length logged, text never logged), restored into the same tile on reopen. Sessions/partitions (`persist:muse-<id>`) untouched.
+- **In-flight safety:** busy (countdown/click/hunt/sweep/return), pending-approval, typing, or mid-send tiles **defer** unload (logged `tray unload deferred profile=… reason=…`), retry every 5s until safe; never killed mid-approve/mid-send. Reopen cancels deferrals and restores shown tiles together.
+- **Clear logs:** `[scan] scheduled profile=… due=… tier=…` vs `[scan] completed profile=… durationMs=… result=…`; `[engine] live=N sleeping=N saved=N peakLive=N peakTrayLive=N tray=…` on every live-count change; peak live + peak tray live tracked and in engine status/diagnostics.
+- **Evidence (no-effect):** `mirror/tray-rotation-evidence.js` — 10 sample auto profiles, inert simulation of the tray pool algorithm: 10 scheduled, 10 completed, peak live 2, model cycle 97,433ms within the 120,000ms configured cycle. JSON: `your_files/muse-multi-mirror/tray-rotation-evidence-1.0.37.json`. Real Windows timing/paint is Hermes proof.
+- **Packaging:** versionName 1.0.37, versionCode **1037**, same stable QA signer (cert `017f8d3d…fa06`), minSdk 26/target 34, INTERNET only. Private zips only; **no GitHub release/tag**.
+- **Tests (VM):** tray 21/21, engine 26/26, history 34/34, mirror 82/82; node --check; asar verified in /tmp only.
+- **Hermes no-effect steps:** 1) Extract private 1.0.37 zip over closed app folder (or run portable), log in, Companion Enable ON, LAN OFF, Test mode ON, bulk Top 10, auto cycle 2m. 2) Type a draft in a shown tile, close window to tray: log shows `tray unload profile=… draftChars=N` and `[engine] live<=2 … tray=true` within seconds (not 10 min). 3) Watch one full cycle: 10 `[scan] scheduled` then 10 `[scan] completed … durationMs=…`, peakTrayLive<=2. 4) Reopen from tray: shown tiles restore, draft back in composer. 5) Deferral check (sample only): hide while a sample approval/send is in flight — log `tray unload deferred … reason=…`, then unload after it finishes; nothing clicked/sent for real. 6) `adb install -r` QA APK 1037 over 1036. LAN/Test OFF when done; never port-forward 4780.
+- Rollback: reinstall v1.0.36 zip over closed app folder; userData/logins/config/partitions untouched. APK downgrade needs uninstall first.
+
 ## v1.0.36 (2026-12-15, NOT published — parent publishes via updater/release channel)
 
 Engine-first lite desktop (user direction 2026-12-15: phone/browser is MAIN, desktop is just the light engine/manage scope; proper approval, NO wrong clicks). Includes v1.0.35 history sync. Inert fixtures only in tests.

@@ -162,6 +162,19 @@ let tray = null;
 let quitting = false;
 let windowHiddenSince = 0;
 let idleSleptShown = new Set(); // shown tiles slept for RAM while hidden
+// v1.0.37 PRIVATE TEST: tray hide unloads shown views immediately so
+// at most MAX_TRAY_LIVE (2) total views stay live in tray (rotation
+// batch only). Drafts are captured before unload and restored on
+// reopen; busy/pending/typing/sending tiles defer unload until safe.
+const MAX_TRAY_LIVE = 2;
+let trayUnloadedShown = new Set();
+let trayUnloadDeferred = new Map(); // id -> deferral reason
+let trayUnloadTimer = null;
+let capturedDrafts = {}; // id -> composer text (never logged)
+let sendInProgress = new Set();
+let peakLiveViews = 0;
+let peakTrayLiveViews = 0;
+let lastEngineLiveSig = '';
 let idleSleepTimer = null;
 let engineStartHideDone = false;
 const historyStore = new mirrorHistory.HistoryStore();
@@ -1449,8 +1462,27 @@ function hiddenAlwaysAllowIds() {
 // asleep with NO view (login only on disk) — 100 profiles cost the
 // same live RAM as 10.
 const MAX_HIDDEN_WAKE = 2;
+function windowInTray() {
+  return !win || !win.isVisible() || win.isMinimized();
+}
 function liteSlots() {
-  return MAX_HIDDEN_WAKE;
+  // v1.0.37: in tray the TOTAL live cap is MAX_TRAY_LIVE (2), so the
+  // rotation batch shrinks by any non-rotation view still live (e.g.
+  // a deferred unload). Window open: shown<=4 + wake batch<=2 as before.
+  if (!windowInTray()) return MAX_HIDDEN_WAKE;
+  const nonRotationLive = [...views.keys()].filter(id => !liteAwakeHidden.has(id)).length;
+  return Math.max(0, MAX_TRAY_LIVE - nonRotationLive);
+}
+function noteEngineLive(reason) {
+  const st = liteStats();
+  if (st.live > peakLiveViews) peakLiveViews = st.live;
+  if (windowInTray() && st.live > peakTrayLiveViews) peakTrayLiveViews = st.live;
+  const sig = `${st.live}/${st.sleeping}/${st.saved}/${windowInTray() ? 'tray' : 'open'}`;
+  if (sig === lastEngineLiveSig) return;
+  lastEngineLiveSig = sig;
+  logEvent('engine', null,
+    `live=${st.live} sleeping=${st.sleeping} saved=${st.saved} peakLive=${peakLiveViews} `
+    + `peakTrayLive=${peakTrayLiveViews} tray=${windowInTray()} (${reason || 'change'})`);
 }
 function liteStats() {
   const shown = visibleIds();
@@ -1466,12 +1498,14 @@ function liteStats() {
     slots: liteSlots(),
     maxLive: MAX_SHOWN_VIEWS + MAX_HIDDEN_WAKE,
     idleSleptShown: [...idleSleptShown].filter(id => !views.has(id)).length,
+    maxTrayLive: MAX_TRAY_LIVE, peakLive: peakLiveViews, peakTrayLive: peakTrayLiveViews,
+    trayUnloadedShown: trayUnloadedShown.size, trayUnloadDeferred: trayUnloadDeferred.size,
   };
 }
 function accountBusy(id) {
   return pendingCountdowns.has(id) || allowClickInProgress.has(id)
     || huntInProgress.has(id) || sweepInProgress.has(id)
-    || returnInProgress.has(id);
+    || returnInProgress.has(id) || sendInProgress.has(id);
 }
 // Sleep one account: destroy its view, keep the partition/login on
 // disk. Never sleeps a shown tile, a busy account, or one with a
@@ -1516,6 +1550,10 @@ function scheduleAutoRotation(reason) {
       liteWakeNextAt[id] = now + offset;
     }
   });
+  for (const id of hidden) {
+    logEvent('scan', id,
+      `scheduled profile=${id} due=${new Date(liteWakeNextAt[id] || now).toISOString()} tier=auto (${reason || 'schedule'})`);
+  }
   logEvent('tier', null,
     `auto-approve rotation: ${hidden.length} hidden profile(s), batch ${MAX_HIDDEN_WAKE}, `
     + `staggered dues, full cycle about ${Math.round(autoCycleMs() / 60000)}m (${reason || 'schedule'})`);
@@ -1567,6 +1605,7 @@ async function wakeHiddenAccount(id, reason) {
   hiddenCreatedViews.add(id);
   liteLastWakeAt[id] = Date.now();
   const wakeStartedAt = liteLastWakeAt[id];
+  let scanResult = 'checked';
   const hiddenCount = hiddenAlwaysAllowIds().length;
   const cycleMin = Math.max(1, Math.round(autoCycleMs() / 60000));
   logEvent('lite', id,
@@ -1589,8 +1628,8 @@ async function wakeHiddenAccount(id, reason) {
       if (accountBusy(id)) break; // detection already fired during load
       await sleep(400);
     }
-    if (!loggedIn || !views.has(id)) return false;
-    if (!isHiddenAccount(id)) { liteAwakeHidden.delete(id); return true; } // user opened it
+    if (!loggedIn || !views.has(id)) { scanResult = 'view-gone'; return false; }
+    if (!isHiddenAccount(id)) { scanResult = 'opened-by-user'; liteAwakeHidden.delete(id); return true; } // user opened it
     // Direct-detection evidence + name, same as the tile-scan timer.
     const wakeScanId = `wake-${++nameScanCounter}`;
     try {
@@ -1624,6 +1663,7 @@ async function wakeHiddenAccount(id, reason) {
     }
     return true;
   } catch (e) {
+    scanResult = 'failed';
     logEvent('lite', id, `wake check Muse ${id} failed (${(e && e.message) || e}) — sleeping, retries next cycle`);
     return false;
   } finally {
@@ -1631,6 +1671,10 @@ async function wakeHiddenAccount(id, reason) {
     // so staggered dues stay staggered); minimum 10s gap if the
     // check itself ran long.
     liteWakeNextAt[id] = Math.max(Date.now() + 10000, wakeStartedAt + autoCycleMs());
+    logEvent('scan', id,
+      `completed profile=${id} durationMs=${Date.now() - wakeStartedAt} result=${scanResult} `
+      + `nextDue=${new Date(liteWakeNextAt[id]).toISOString()}`);
+    noteEngineLive('scan-completed');
     logEvent('tier', id,
       `Muse ${id} auto-approve check done in ${Math.round((Date.now() - wakeStartedAt) / 1000)}s — sleeping, next rotation wake in ${Math.round((liteWakeNextAt[id] - Date.now()) / 1000)}s (cycle ~${Math.round(autoCycleMs() / 60000)}m)`);
     if (loggedIn && isHiddenAccount(id)) {
@@ -2227,6 +2271,7 @@ function ensureView(acc) {
   win.contentView.addChildView(view);
   try { view.setVisible(false); } catch {} // layoutViews asserts bounds+visibility
   views.set(acc.id, view);
+  try { noteEngineLive('view-created'); } catch {}
   return view;
 }
 function removeView(id) {
@@ -2236,6 +2281,7 @@ function removeView(id) {
   delete tilePaintState[id];
   try { win.contentView.removeChildView(view); view.webContents.destroy(); } catch {}
   views.delete(id);
+  try { noteEngineLive('view-removed'); } catch {}
   rendererTileRects.delete(id);
   expectedTileViews.delete(id);
 }
@@ -2425,6 +2471,8 @@ function engineStatus() {
     saved: lite.saved, shown: lite.shown, live: lite.live,
     sleeping: lite.sleeping, maxLive: lite.maxLive, tiers: tierCounts(),
     lowTierHours,
+    maxTrayLive: MAX_TRAY_LIVE, peakLive: peakLiveViews, peakTrayLive: peakTrayLiveViews,
+    trayUnloadedShown: trayUnloadedShown.size, trayUnloadDeferred: trayUnloadDeferred.size,
     companionListening: !!companionStatus.listening,
     mirrorPort: companionStatus.port || 4780,
   };
@@ -2467,6 +2515,100 @@ function createTray() {
 function destroyTray() {
   if (tray) { try { tray.destroy(); } catch {} tray = null; }
 }
+async function captureComposerDraft(id) {
+  const view = views.get(id);
+  if (!view) return 0;
+  try {
+    const text = await view.webContents.executeJavaScript(`(() => {
+      const els = [...document.querySelectorAll('textarea, [contenteditable="true"]')];
+      const el = els.find(e => e.getClientRects && e.getClientRects().length > 0);
+      if (!el) return '';
+      const v = el.tagName === 'TEXTAREA' ? el.value : el.textContent;
+      return String(v || '').slice(0, 8000);
+    })()`);
+    if (text && String(text).trim()) capturedDrafts[id] = String(text);
+    else delete capturedDrafts[id];
+    return capturedDrafts[id] ? capturedDrafts[id].length : 0;
+  } catch { return 0; }
+}
+async function restoreCapturedDrafts() {
+  for (const id of visibleIds()) {
+    if (!capturedDrafts[id]) continue;
+    const deadline = Date.now() + 30000;
+    while (Date.now() < deadline && !windowInTray()) {
+      if (views.has(id) && viewLoadState(id).status === 'loaded') {
+        const len = capturedDrafts[id].length;
+        if (await fillComposer(id, capturedDrafts[id])) {
+          delete capturedDrafts[id];
+          logEvent('engine', id, `draft restored for Muse ${id} after tray reopen (${len} chars, text not logged)`);
+        }
+        break;
+      }
+      await sleep(500);
+    }
+  }
+}
+function scheduleTrayUnloadRetry() {
+  if (trayUnloadTimer) return;
+  trayUnloadTimer = setInterval(() => {
+    if (!windowInTray() || !trayUnloadDeferred.size) {
+      clearInterval(trayUnloadTimer); trayUnloadTimer = null; return;
+    }
+    unloadShownForTray('deferred-retry');
+  }, 5000);
+  if (trayUnloadTimer.unref) trayUnloadTimer.unref();
+}
+// v1.0.37: unload shown views the moment the window hides to tray.
+// Never mid-approve/mid-send/mid-typing: those defer (logged) and
+// retry every 5s until safe; sessions/partitions are never touched.
+async function unloadShownForTray(reason) {
+  if (!loggedIn) return;
+  let unloaded = 0;
+  for (const id of visibleIds()) {
+    if (!views.has(id) || trayUnloadedShown.has(id)) { trayUnloadDeferred.delete(id); continue; }
+    const acc = ACCOUNTS.find(a => a.id === id);
+    let defer = '';
+    if (sendInProgress.has(id)) defer = 'send-in-flight';
+    else if (accountBusy(id)) defer = 'busy-approve-or-sweep';
+    else if (acc && acc.needsAllow) defer = 'pending-approval';
+    else {
+      try { const st = await pageState(id); if (st && st.typing) defer = 'typing'; } catch {}
+    }
+    if (defer) {
+      if (trayUnloadDeferred.get(id) !== defer) {
+        logEvent('engine', id,
+          `tray unload deferred profile=${id} reason=${defer} — view kept live until safe, retry in 5s`);
+      }
+      trayUnloadDeferred.set(id, defer);
+      continue;
+    }
+    trayUnloadDeferred.delete(id);
+    const draftLen = await captureComposerDraft(id);
+    if (accountBusy(id) || sendInProgress.has(id)) { // became busy during capture
+      trayUnloadDeferred.set(id, 'became-busy');
+      logEvent('engine', id, `tray unload deferred profile=${id} reason=became-busy — retry in 5s`);
+      continue;
+    }
+    idleSleptShown.add(id);
+    trayUnloadedShown.add(id);
+    if (sleepAccountView(id, `tray hide unload shown view (${reason || 'hide'})`)) {
+      unloaded += 1;
+      logEvent('engine', id,
+        `tray unload profile=${id} draftChars=${draftLen} session kept in partition`);
+    } else {
+      idleSleptShown.delete(id); trayUnloadedShown.delete(id);
+      trayUnloadDeferred.set(id, 'sleep-refused');
+    }
+  }
+  if (trayUnloadDeferred.size) scheduleTrayUnloadRetry();
+  noteEngineLive('tray-unload');
+  const live = liteStats().live;
+  logEvent('engine', null,
+    `tray unload done (${reason || 'hide'}): unloaded=${unloaded} deferred=${trayUnloadDeferred.size} `
+    + `live=${live} maxTrayLive=${MAX_TRAY_LIVE}${live > MAX_TRAY_LIVE ? ' — over cap only while deferred work finishes safely' : ''}`);
+  ensureHiddenAlwaysAllowViews('tray-unload');
+  pushState(); refreshTray();
+}
 function showEngineWindow(reason) {
   if (!win) return;
   windowHiddenSince = 0;
@@ -2474,7 +2616,12 @@ function showEngineWindow(reason) {
   win.show(); win.focus();
   // Wake idle-slept shown tiles together (instant model preserved).
   idleSleptShown.clear();
+  trayUnloadedShown.clear();
+  trayUnloadDeferred.clear();
+  if (trayUnloadTimer) { clearInterval(trayUnloadTimer); trayUnloadTimer = null; }
   syncTileLoading(); layoutViews();
+  restoreCapturedDrafts(); // drafts back into the same tiles
+  noteEngineLive('window-shown');
   setTimeout(() => recoverAllTileViews('engine-show'), 300);
   logEvent('engine', null, `window shown (${reason || 'open'}) — shown tiles waking`);
   pushState(); refreshTray();
@@ -2485,6 +2632,9 @@ function hideToTray(reason) {
   if (!tray) return; // no tray = never strand the user without a window
   win.hide();
   windowHiddenSince = Date.now();
+  // v1.0.37: shown views unload NOW (not after idle timeout), so tray
+  // live views = rotation batch only, at most MAX_TRAY_LIVE total.
+  unloadShownForTray(reason || 'close').catch(() => {});
   logEvent('engine', null,
     `window hidden to tray (${reason || 'close'}) — engine keeps running: auto approve, sweep, mirror, history`);
   if (!engineNoticeShown) {
@@ -2641,6 +2791,8 @@ async function tierWakeSync(id) {
     tierLastSyncAt[id] = Date.now();
     logEvent('tier', id, `Muse ${id} tier sync failed (${(e && e.message) || e}) — retries next interval`);
   } finally {
+    logEvent('scan', id,
+      `completed profile=${id} durationMs=${Date.now() - wakeStartedAt} result=tier-${tierOf(id)}-sync`);
     tierAwake.delete(id);
     if (isHiddenAccount(id) && !accountBusy(id)) {
       sleepAccountView(id, 'tier sync done');
@@ -2657,7 +2809,10 @@ function startTierScheduler() {
     // Auto tier hidden accounts are covered by the rotation already.
     ensureHiddenAlwaysAllowViews('tier-tick');
     const poolUsed = [...liteAwakeHidden].filter(id => views.has(id)).length + tierAwake.size;
-    let slots = Math.max(0, MAX_HIDDEN_WAKE - poolUsed);
+    // v1.0.37 tray: total live (incl. any deferred shown view) <= 2.
+    let slots = windowInTray()
+      ? Math.max(0, MAX_TRAY_LIVE - views.size)
+      : Math.max(0, MAX_HIDDEN_WAKE - poolUsed);
     if (!slots) return;
     const rank = { auto: 0, active: 1, low: 2 };
     const due = ACCOUNTS
@@ -2677,6 +2832,8 @@ function startTierScheduler() {
         if (Date.now() - lastLowWakeStartAt < lowGapMs) continue;
       }
       slots -= 1;
+      logEvent('scan', acc.id,
+        `scheduled profile=${acc.id} due=${new Date(now).toISOString()} tier=${tierOf(acc.id)}`);
       tierWakeSync(acc.id);
     }
   }, tickMs);
@@ -7337,6 +7494,11 @@ async function ensureViewLoaded(id, reason) {
 // Mirror message: fill the composer AND press Send in the tile,
 // then verify the composer cleared. Returns true only when sent.
 async function sendMessageInTile(id, text) {
+  sendInProgress.add(id); // v1.0.37 tray unload defers while sending
+  try { return await sendMessageInTileInner(id, text); }
+  finally { sendInProgress.delete(id); }
+}
+async function sendMessageInTileInner(id, text) {
   const wasHidden = !visibleIds().includes(id);
   if (!await ensureViewLoaded(id, 'mirror message')) return false;
   try {
