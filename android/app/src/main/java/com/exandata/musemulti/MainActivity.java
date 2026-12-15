@@ -4,6 +4,8 @@ import android.app.Activity;
 import android.content.SharedPreferences;
 import android.os.Bundle;
 import android.view.View;
+import android.view.inputmethod.InputMethodManager;
+import android.content.Context;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebResourceError;
@@ -53,6 +55,7 @@ public class MainActivity extends Activity {
         Button connect = new Button(this);
         connect.setText("Connect / সংযোগ করুন");
         connect.setOnClickListener(v -> {
+            hideKeyboard();
             String url = urlInput.getText().toString().trim();
             if (url.isEmpty()) return;
             if (!url.startsWith("http://") && !url.startsWith("https://")) url = "http://" + url;
@@ -109,7 +112,18 @@ public class MainActivity extends Activity {
         if (!saved.isEmpty()) openMirror(saved);
     }
 
+    private void hideKeyboard() {
+        // v1.0.31: keyboard must not cover pairing controls after Connect.
+        try {
+            InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            View focus = getCurrentFocus();
+            if (imm != null && focus != null) imm.hideSoftInputFromWindow(focus.getWindowToken(), 0);
+            if (urlInput != null) urlInput.clearFocus();
+        } catch (Exception ignored) {}
+    }
+
     private void openMirror(String url) {
+        hideKeyboard();
         currentUrl = url;
         setup.setVisibility(View.GONE);
         web.setVisibility(View.VISIBLE);

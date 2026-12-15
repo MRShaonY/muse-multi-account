@@ -1,5 +1,16 @@
 # Muse Multi — Changelog
 
+## v1.0.31 (2026-12-15, NOT published — parent publishes via updater/release channel)
+
+Mirror recipient stability + keyboard fix (Hermes Android 14 emulator QA, 720x1280, v1.0.27 APK: pairing over 10.0.2.2 to localhost-only sample server without LAN ✓, 3 fixture profiles ✓, Bengali switch ✓, priority reorder ✓, cold restart reconnect ✓; no real accounts tested):
+
+- **Root cause (recipient A→B):** the mirror page kept the selected recipient only in the live `<select>` value, keyed by numeric account id. After priority reorder + cold restart the page rebuilt the select and silently defaulted to the first account. v1.0.30 did not fix this.
+- **Recipient = stable profileId, persisted:** selection stored in `mm-target-profile` (localStorage, survives APK cold restart via DomStorage), restored by profileId after reorder/reconnect/restart. If the selected profile disappears, the composer is disabled with plain "Select an account" / "একটি অ্যাকাউন্ট বাছুন" — never a silent switch. Send button names the recipient ("Send to Sample 1 (TEST)").
+- **Keyboard:** mirror Pair/Send dismiss the keyboard (blur + scroll pairing controls into view); Android Connect hides the soft keyboard (`hideSoftInputFromWindow` + clearFocus) and the activity uses `adjustResize|stateHidden`, so pairing controls stay usable at 720x1280.
+- **Versioned QA APK:** versionName 1.0.31 / versionCode 3, debug-signed sideload QA only (not Play Store, not phone-tested — emulator proof is Hermes'), SHA-256 checksum file beside the APK.
+- Sessions/settings/toggles/partitions preserved; no permission/billing/cloud changes. Mirror suite 52/52 (reorder+restart recipient preserved, missing profile explicit selection, keyboard markers).
+- Rollback: extract/reinstall v1.0.30 zip over the app folder (closed) or publish v1.0.30 as latest again; userData/logins/config/partitions untouched. APK rollback: reinstall previous debug APK.
+
 ## v1.0.30 (2026-12-15, NOT published — parent publishes with user permission)
 
 Mirror/companion integration fix (Hermes Android QA: APK asked for server URL + pairing but port 4780 had NO listener; fixtures 34/34, no phone pass claimed):

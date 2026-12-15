@@ -81,23 +81,37 @@ label{font-size:13px;color:#9ca3af}.hint{font-size:13px;color:#9ca3af}.err{color
 </div>
 <div id="mainBox" style="display:none">
  <div id="grid"></div>
- <div class="card"><label data-t="sendTo"></label><select id="target"></select>
+ <div class="card"><label data-t="sendTo"></label><select id="target" onchange="onTargetChange()"></select>
  <label data-t="message"></label><textarea id="msg" rows="3"></textarea>
- <div class="row"><button onclick="sendCmd('message')" data-t="send"></button>
- <button class="ghost" onclick="sendCmd('comment')" data-t="comment"></button></div>
+ <div class="row"><button id="sendBtn" onclick="sendCmd('message')"></button>
+ <button id="commentBtn" class="ghost" onclick="sendCmd('comment')" data-t="comment"></button></div>
  <p class="hint" data-t="runsOnLaptop"></p></div>
  <div class="card"><b data-t="results"></b><div id="results"></div>
  <button class="ghost small" onclick="unpair()" data-t="unpair"></button></div>
 </div>
 <script>
-var L={en:{pairHint:'Pair this device once with the code shown in Muse Multi on your laptop. Work runs on the laptop — no Muse login is copied here.',userId:'Muse Multi ID',code:'Pairing code (from laptop)',pair:'Pair',sendTo:'Send to account',message:'Message / task',send:'Send message',comment:'Fill comment',runsOnLaptop:'The laptop executes this in its own logged-in tile.',results:'Results',unpair:'Unpair this device',allow:'Allow',allowNeeded:'Allow needed!',aaOn:'Always Allow ON',aaOff:'Always Allow OFF',turnOn:'Turn ON',turnOff:'Turn OFF',connected:'Connected to laptop',offline:'Offline — will retry',priority:'Priority'},
-bn:{pairHint:'ল্যাপটপের Muse Multi-তে দেখানো কোড দিয়ে এই ডিভাইসটি একবার পেয়ার করুন। কাজ ল্যাপটপেই হবে — Muse লগইন এখানে কপি হয় না।',userId:'Muse Multi ID',code:'পেয়ারিং কোড (ল্যাপটপ থেকে)',pair:'পেয়ার করুন',sendTo:'যে অ্যাকাউন্টে পাঠাবেন',message:'মেসেজ / কাজ',send:'মেসেজ পাঠান',comment:'কমেন্ট বসান',runsOnLaptop:'ল্যাপটপ তার নিজের লগইন করা টাইলে এটি চালাবে।',results:'ফলাফল',unpair:'এই ডিভাইস আনপেয়ার করুন',allow:'Allow',allowNeeded:'Allow দরকার!',aaOn:'Always Allow চালু',aaOff:'Always Allow বন্ধ',turnOn:'চালু করুন',turnOff:'বন্ধ করুন',connected:'ল্যাপটপে সংযুক্ত',offline:'অফলাইন — আবার চেষ্টা হবে',priority:'Priority'}};
+var L={en:{pairHint:'Pair this device once with the code shown in Muse Multi on your laptop. Work runs on the laptop — no Muse login is copied here.',userId:'Muse Multi ID',code:'Pairing code (from laptop)',pair:'Pair',sendTo:'Send to account',message:'Message / task',send:'Send message',comment:'Fill comment',runsOnLaptop:'The laptop executes this in its own logged-in tile.',results:'Results',unpair:'Unpair this device',allow:'Allow',allowNeeded:'Allow needed!',aaOn:'Always Allow ON',aaOff:'Always Allow OFF',turnOn:'Turn ON',turnOff:'Turn OFF',connected:'Connected to laptop',offline:'Offline — will retry',priority:'Priority',selectAccount:'Select an account',sendToName:'Send to '},
+bn:{pairHint:'ল্যাপটপের Muse Multi-তে দেখানো কোড দিয়ে এই ডিভাইসটি একবার পেয়ার করুন। কাজ ল্যাপটপেই হবে — Muse লগইন এখানে কপি হয় না।',userId:'Muse Multi ID',code:'পেয়ারিং কোড (ল্যাপটপ থেকে)',pair:'পেয়ার করুন',sendTo:'যে অ্যাকাউন্টে পাঠাবেন',message:'মেসেজ / কাজ',send:'মেসেজ পাঠান',comment:'কমেন্ট বসান',runsOnLaptop:'ল্যাপটপ তার নিজের লগইন করা টাইলে এটি চালাবে।',results:'ফলাফল',unpair:'এই ডিভাইস আনপেয়ার করুন',allow:'Allow',allowNeeded:'Allow দরকার!',aaOn:'Always Allow চালু',aaOff:'Always Allow বন্ধ',turnOn:'চালু করুন',turnOff:'বন্ধ করুন',connected:'ল্যাপটপে সংযুক্ত',offline:'অফলাইন — আবার চেষ্টা হবে',priority:'Priority',selectAccount:'একটি অ্যাকাউন্ট বাছুন',sendToName:'পাঠান: '}};
 var lang=localStorage.getItem('mm-lang')||'en';
 function t(k){return (L[lang]&&L[lang][k])||L.en[k]||k;}
 function setLang(x){lang=x;localStorage.setItem('mm-lang',x);document.querySelectorAll('[data-t]').forEach(function(e){e.textContent=t(e.getAttribute('data-t'));});if(lastState)render(lastState);}
 var S=localStorage.getItem('mm-session')||'',lastState=null,pollTimer=null;
+// v1.0.31: recipient is a STABLE profileId, persisted across reorder,
+// cold restart and reconnect — never silently switches to another account.
+var selectedProfile=localStorage.getItem('mm-target-profile')||'';
+function dismissKeyboard(){try{if(document.activeElement&&document.activeElement.blur)document.activeElement.blur();}catch(e){}}
+function onTargetChange(){selectedProfile=document.getElementById('target').value||'';
+ if(selectedProfile)localStorage.setItem('mm-target-profile',selectedProfile);else localStorage.removeItem('mm-target-profile');
+ updateComposer();}
+function selectedAccount(){if(!lastState||!selectedProfile)return null;
+ return (lastState.accounts||[]).find(function(a){return (a.profileId||('muse-'+a.id))===selectedProfile;})||null;}
+function updateComposer(){var a=selectedAccount();var ok=!!a;
+ document.getElementById('msg').disabled=!ok;
+ document.getElementById('commentBtn').disabled=!ok;
+ var b=document.getElementById('sendBtn');b.disabled=!ok;
+ b.textContent=ok?(t('sendToName')+a.name):t('selectAccount');}
 function api(p,m,b){return fetch(p,{method:m||'GET',headers:{'x-mirror-session':S,'content-type':'application/json'},body:b?JSON.stringify(b):undefined}).then(function(r){return r.json().then(function(j){j._status=r.status;return j;});});}
-function pair(){var uid=document.getElementById('uid').value.trim(),code=document.getElementById('code').value.trim();
+function pair(){dismissKeyboard();document.getElementById('pairBox').scrollIntoView({block:'start'});var uid=document.getElementById('uid').value.trim(),code=document.getElementById('code').value.trim();
  fetch('/api/mirror/pair',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({userId:uid,code:code,deviceName:navigator.userAgent.slice(0,60)})})
  .then(function(r){return r.json();}).then(function(j){if(j.error){document.getElementById('pairErr').textContent=j.error;return;}
   S=j.sessionToken;localStorage.setItem('mm-session',S);document.getElementById('pairErr').textContent='';start();})
@@ -111,8 +125,9 @@ function retryNow(){hideOffline();resendPending();refresh();}
 window.addEventListener('online',retryNow);
 function refresh(){api('/api/mirror/state').then(function(s){if(s.error){document.getElementById('conn').textContent=s.error;return;}
  hideOffline();document.getElementById('conn').textContent=t('connected')+(s.testMode?' — TEST MODE (sample profiles)':'');render(s);}).catch(showOffline);}
-function render(s){lastState=s;var g=document.getElementById('grid');g.innerHTML='';var sel=document.getElementById('target');var keep=sel.value;sel.innerHTML='';
- s.accounts.forEach(function(a){var o=document.createElement('option');o.value=a.id;o.textContent=a.name;sel.appendChild(o);
+function render(s){lastState=s;var g=document.getElementById('grid');g.innerHTML='';var sel=document.getElementById('target');sel.innerHTML='';
+ var ph=document.createElement('option');ph.value='';ph.textContent=t('selectAccount');sel.appendChild(ph);
+ s.accounts.forEach(function(a){var o=document.createElement('option');o.value=a.profileId||('muse-'+a.id);o.textContent=a.name;sel.appendChild(o);
   var d=document.createElement('div');d.className='acc'+(a.needsAllow?' allow':'');
   var r1=document.createElement('div');r1.className='row';
   r1.innerHTML='<span class="dot" style="background:'+a.color+'"></span><span class="nm"></span>';
@@ -126,7 +141,10 @@ function render(s){lastState=s;var g=document.getElementById('grid');g.innerHTML
   var bDn=document.createElement('button');bDn.className='ghost small';bDn.textContent='↓';bDn.onclick=function(){cmd('priority',a.id,{direction:'down'});};r2.appendChild(bDn);
   if(a.needsAllow){var bA=document.createElement('button');bA.className='small';bA.textContent=t('allow');bA.onclick=function(){cmd('approve',a.id,{});};r2.appendChild(bA);}
   d.appendChild(r2);g.appendChild(d);});
- if(keep)sel.value=keep;
+ // Restore by stable profileId; if it vanished, stay unselected
+ // (composer disabled) instead of silently picking another account.
+ sel.value=(selectedProfile&&s.accounts.some(function(a){return (a.profileId||('muse-'+a.id))===selectedProfile;}))?selectedProfile:'';
+ updateComposer();
  document.getElementById('results').textContent=(s.recentResults||[]).map(function(r){return r.type+' #'+r.accountId+': '+r.status+(r.result&&r.result.error?' ('+r.result.error+')':'');}).join('\\n');}
 function uuid(){return (crypto.randomUUID?crypto.randomUUID():'id-'+Date.now()+'-'+Math.random().toString(16).slice(2));}
 // Idempotency: same id across retries/reconnects — laptop dedupes, no double-send.
@@ -135,8 +153,9 @@ function cmd(type,accountId,payload){var c={id:uuid(),type:type,accountId:accoun
 function deliver(c){return api('/api/mirror/command','POST',c).then(function(j){if(!j.error)localStorage.removeItem('mm-pending');hideOffline();refresh();return j;})
  .catch(function(){showOffline();});}
 function resendPending(){try{var c=JSON.parse(localStorage.getItem('mm-pending')||'null');if(c&&c.id)deliver(c);}catch(e){}}
-function sendCmd(type){var id=Number(document.getElementById('target').value);var text=document.getElementById('msg').value.trim();if(!id||!text)return;
- cmd(type,id,{text:text}).then(function(){document.getElementById('msg').value='';});}
+function sendCmd(type){dismissKeyboard();var a=selectedAccount();var text=document.getElementById('msg').value.trim();
+ if(!a){updateComposer();return;} if(!text)return;
+ cmd(type,a.id,{text:text}).then(function(){document.getElementById('msg').value='';});}
 setLang(lang);if(S)start();
 </script></body></html>`;
 }

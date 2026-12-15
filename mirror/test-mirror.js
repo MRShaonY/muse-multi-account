@@ -135,6 +135,52 @@ const listen = srv => new Promise(r => srv.listening ? r() : srv.once('listening
   ok('paired devices listed', srvT.mirror.pairedDevices().length === 1 && srvT.mirror.pairedDevices()[0].deviceName === 'emulator');
   srvT.close();
 
+
+  // v1.0.31: recipient = stable profileId persisted across reorder +
+  // cold restart; missing profile -> explicit selection, never silent
+  // switch; keyboard dismissed on pair/send.
+  const page31 = (await req(pA, '/mirror')).text;
+  ok('recipient persisted by profileId', page31.includes('mm-target-profile') && page31.includes('selectedProfile'));
+  ok('select-account placeholder + send label', page31.includes('selectAccount') && page31.includes('sendBtn'));
+  ok('keyboard dismiss on pair/send', page31.includes('dismissKeyboard()') && page31.includes('scrollIntoView'));
+  {
+    const vm = require('vm');
+    const script = page31.split('<script>')[1].split('</script>')[0];
+    const store = { 'mm-session': 'sess' };
+    function runPage(accounts) {
+      const els = {};
+      const mk = () => ({ children: [], style: {}, textContent: '', value: '', disabled: false,
+        appendChild(c) { this.children.push(c); }, set innerHTML(v) { this.children = []; },
+        get innerHTML() { return ''; }, querySelector() { return mk(); },
+        scrollIntoView() {}, blur() { this.blurred = true; } });
+      const document = { activeElement: mk(),
+        getElementById: id => els[id] || (els[id] = mk()),
+        createElement: () => mk(), querySelectorAll: () => [] };
+      const sandbox = { document, localStorage: {
+          getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = String(v); },
+          removeItem: k => { delete store[k]; } },
+        fetch: () => Promise.reject(new Error('offline')), crypto, location: { reload() {} },
+        window: { addEventListener() {} }, navigator: { userAgent: 'test' },
+        setInterval: () => 0, clearInterval() {}, console };
+      sandbox.addEventListener = () => {}; sandbox.window = sandbox; vm.createContext(sandbox);
+      vm.runInContext(script, sandbox);
+      sandbox.render({ accounts, recentResults: [] });
+      return { els, sandbox };
+    }
+    const A = { id: 9001, profileId: 'sample-1', name: 'Sample 1 (TEST)', color: '#111', priority: 0, alwaysAllow: true, needsAllow: false };
+    const B = { id: 9002, profileId: 'sample-2', name: 'Sample 2 (TEST)', color: '#222', priority: 1, alwaysAllow: false, needsAllow: true };
+    let r = runPage([A, B]);
+    r.els.target.value = 'sample-1'; r.sandbox.onTargetChange();
+    ok('selection persisted', store['mm-target-profile'] === 'sample-1');
+    ok('send button names recipient', /Sample 1/.test(r.els.sendBtn.textContent) && !r.els.sendBtn.disabled);
+    r = runPage([B, A]); // reorder + cold restart (fresh page, same storage)
+    ok('recipient preserved after reorder+restart', r.els.target.value === 'sample-1' && /Sample 1/.test(r.els.sendBtn.textContent));
+    r = runPage([B]); // selected profile vanished
+    ok('missing profile -> explicit selection, composer disabled',
+      r.els.target.value === '' && r.els.sendBtn.disabled && r.els.msg.disabled
+      && /Select an account/.test(r.els.sendBtn.textContent));
+  }
+
   [srvA, srvB, srvC, srvD].forEach(s => s.close());
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);

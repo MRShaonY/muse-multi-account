@@ -1,7 +1,18 @@
 # Muse Multi — Handover for any Muse agent (v1.0.29, Windows)
 
-Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.30. Up to 100 saved Muse accounts in one window behind one mandatory login, Lite 1/4 shown tiles, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
+Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.31. Up to 100 saved Muse accounts in one window behind one mandatory login, Lite 1/4 shown tiles, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
 
+
+## v1.0.31 (2026-12-15) — mirror recipient stability + keyboard + QA APK (NOT published)
+
+Hermes Android 14 emulator QA (720x1280, v1.0.27 APK): pairing 10.0.2.2 localhost-only no LAN ✓, 3 fixtures ✓, Bengali ✓, reorder ✓, cold restart reconnect ✓. Issues: recipient silently A→B after reorder+cold restart; keyboard obscured pairing controls after URL connect. v1.0.30 had neither fix.
+
+- **Recipient:** mirror page selection was in-memory `<select>` value (numeric id) → cold restart defaulted to first after reorder. Now stable `profileId` persisted `mm-target-profile`, restored across reorder/restart/reconnect; vanished profile → composer disabled "Select an account", never silent switch; Send button names recipient.
+- **Keyboard:** pair/send blur + scrollIntoView in mirror page; APK Connect `hideSoftInputFromWindow`+clearFocus, manifest `adjustResize|stateHidden`.
+- **APK:** versionName 1.0.31/versionCode 3 debug-signed QA sideload + SHA-256 file; not phone-tested.
+- **Tests:** mirror 52/52 incl. VM page simulation reorder+restart preserved, missing-profile explicit selection; node --check; fresh asar /tmp placeholder config, partitions unchanged.
+- **Rollback:** reinstall v1.0.30 zip over app folder (closed); userData untouched. No partition/permission/billing/cloud changes, no firebase-config.json/.github/workflows pushed.
+- **NOT published:** parent publishes desktop via updater (EXE CI + zip + ui-bundle + manifest) and APK via release channel with checksum.
 
 ## v1.0.29 (2026-12-15) — tile-paint fix: no periodic reattach, empty loaded body, capturePage paint check (NOT published)
 
