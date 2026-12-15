@@ -1,4 +1,4 @@
-// v1.0.45 login-gate entry tests (inert fixtures only, no real accounts).
+// v1.0.46 login-gate entry tests (inert fixtures only, no real accounts).
 // Run: node mirror/test-auth-entry.js  (exit 1 on any failure)
 // Defect: manual install-over -> login gate -> "Cancel — keep using the
 // app" was a silent no-op (renderer hid it pre-login, main handler was
@@ -12,25 +12,46 @@ let pass = 0, fail = 0;
 const ok = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(`${cond ? 'PASS' : 'FAIL'} ${name}${extra ? ' — ' + extra : ''}`); };
 
 const rec = { id: 'qa@example.invalid', salt: 'aa'.repeat(16), hash: 'bb'.repeat(64), algo: 'scrypt' };
-const CUR = '1.0.45';
+const CUR = '1.0.46';
 
 // --- Cancel decisions
-let d = authEntry.decideCancelEntry({ loggedIn: false, cloudRelogin: false, loginRecord: rec, lastSeenVersion: '1.0.44', currentVersion: CUR });
+let d = authEntry.decideCancelEntry({ loggedIn: false, cloudRelogin: false, loginRecord: rec, lastSeenVersion: '1.0.45', currentVersion: CUR });
 ok('cancel + existing login + version change enters', d.action === 'enter', d.reason);
 
-d = authEntry.decideCancelEntry({ loggedIn: false, cloudRelogin: false, loginRecord: null, lastSeenVersion: '1.0.44', currentVersion: CUR });
+d = authEntry.decideCancelEntry({ loggedIn: false, cloudRelogin: false, loginRecord: null, lastSeenVersion: '1.0.45', currentVersion: CUR });
 ok('cancel fresh (no login record) explains, no entry', d.action === 'explain' && /Login is required/.test(d.message), d.message);
 
 d = authEntry.decideCancelEntry({ loggedIn: false, cloudRelogin: false, loginRecord: rec, lastSeenVersion: CUR, currentVersion: CUR });
 ok('cancel same-version normal launch: no entry, explains', d.action === 'explain' && /Login is required/.test(d.message), d.message);
 
 d = authEntry.decideCancelEntry({ loggedIn: false, cloudRelogin: false, loginRecord: rec, lastSeenVersion: null, currentVersion: CUR });
-ok('cancel with no last-seen version: no entry, explains', d.action === 'explain');
+ok('cancel with no last-seen version and no marker: no entry, explains', d.action === 'explain');
+
+// --- v1.0.46 just-installed marker (Hermes: no cloud config, lastSeen null)
+ok('marker: null lastSeen + existing login = just-installed',
+  authEntry.decideJustInstalled({ lastSeenVersion: null, currentVersion: CUR, loginRecord: rec }) === true);
+ok('marker: null lastSeen + fresh (no login) = no marker',
+  authEntry.decideJustInstalled({ lastSeenVersion: null, currentVersion: CUR, loginRecord: null }) === false);
+ok('marker: older lastSeen + existing login = just-installed',
+  authEntry.decideJustInstalled({ lastSeenVersion: '1.0.45', currentVersion: CUR, loginRecord: rec }) === true);
+ok('marker: same lastSeen = no marker (normal launch)',
+  authEntry.decideJustInstalled({ lastSeenVersion: CUR, currentVersion: CUR, loginRecord: rec }) === false);
+ok('marker: installer marker file naming current version counts',
+  authEntry.decideJustInstalled({ lastSeenVersion: CUR, currentVersion: CUR, loginRecord: rec, markerVersion: CUR }) === true);
+ok('marker: installer marker for other version ignored',
+  authEntry.decideJustInstalled({ lastSeenVersion: CUR, currentVersion: CUR, loginRecord: rec, markerVersion: '1.0.45' }) === false);
+d = authEntry.decideCancelEntry({ loggedIn: false, cloudRelogin: false, loginRecord: rec, lastSeenVersion: null, currentVersion: CUR, justInstalled: true });
+ok('cancel null lastSeen + just-installed marker enters (no-config copy)', d.action === 'enter', d.reason);
+d = authEntry.decideCancelEntry({ loggedIn: false, cloudRelogin: false, loginRecord: null, lastSeenVersion: null, currentVersion: CUR, justInstalled: true });
+ok('cancel marker but fresh install: still no entry', d.action === 'explain');
+const vs = authEntry.enteredVersionState(CUR);
+ok('entered state writes lastSeen + clears marker',
+  vs.lastSeenVersion === CUR && vs.justInstalledVersion === null);
 
 d = authEntry.decideCancelEntry({ loggedIn: true, cloudRelogin: true, loginRecord: rec, lastSeenVersion: CUR, currentVersion: CUR });
 ok('cancel cloud re-login overlay closes overlay (unchanged)', d.action === 'cloud-cancel');
 
-d = authEntry.decideCancelEntry({ loggedIn: false, cloudRelogin: false, loginRecord: { id: 'x' }, lastSeenVersion: '1.0.44', currentVersion: CUR });
+d = authEntry.decideCancelEntry({ loggedIn: false, cloudRelogin: false, loginRecord: { id: 'x' }, lastSeenVersion: '1.0.45', currentVersion: CUR });
 ok('cancel with malformed login record: no entry', d.action === 'explain');
 
 // --- QA flag decisions
@@ -72,6 +93,14 @@ ok('renderer: Cancel visible on gate when login exists, hidden on create',
   renderer.includes("$('authCancel').classList.toggle('hidden', !(auth.loginExists && !create))"));
 ok('renderer: install-over sub text explains Cancel',
   renderer.includes('Cancel to keep using the app with your existing login'));
+ok('main: startup marker captured + persisted locally',
+  main.includes('noteStartupVersion()') && main.includes('just-installed marker set')
+  && main.includes('decideJustInstalled'));
+ok('main: entry writes lastSeenVersion locally, clears marker',
+  main.includes('enteredVersionState(app.getVersion())')
+  && main.includes('written locally on entry'));
+ok('main: cancel decision receives justInstalled marker',
+  main.includes('justInstalled: diagState.justInstalledVersion === app.getVersion()'));
 ok('partitions untouched marker', !main.includes("partition: 'persist:muse-new'"));
 
 console.log(`\nauth-entry: ${pass} passed, ${fail} failed`);

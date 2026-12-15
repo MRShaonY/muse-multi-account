@@ -1,8 +1,19 @@
-# Muse Multi — v1.0.45 PRIVATE TEST (Windows)
+# Muse Multi — v1.0.46 PRIVATE TEST (Windows)
 
 Up to 100 saved Muse accounts in one Windows window, behind one mandatory login. Lite: 1 or 4 shown tiles, other profiles sleep (login kept on disk), per-account Always Allow with 3/4/5-second delay, Always Allow All button, Firebase login + cloud profile sync (optional), per-account usage analysis, Chrome + Mobile Mirror companions, fully automatic updates (download, install and restart by itself, 10s cancel grace), and an account-wide pending-approval finder for cards waiting in another chat.
 
 
+
+## v1.0.46 (2026-12-16, PRIVATE TEST BUILD ONLY — DO NOT PUBLISH, no tag/release/updater; publish gate HOLD until Hermes PASS)
+
+Install-over Cancel without cloud config (Hermes v1.0.45 real install: relaunch password PASS, --qa-enter PASS, Cancel FAIL — first post-install click logged `Cancel on login gate did not enter (normal launch, same version as last run)`, engine off, Always Allow 0/0). Inert fixtures only; sessions/settings/drafts/partitions (`persist:muse-<id>`) preserved.
+
+- **Root cause:** `decideCancelEntry` required `lastSeenVersion` set and different, but `lastSeenVersion` was only written after a successful diagnostics upload. That copy has no Firebase config, so it stayed null forever, `versionChangedSinceLastRun(null, current)` was false, and the gate stayed.
+- **Fix:** one-shot just-installed marker captured at startup (`noteStartupVersion`, before the gate decides): existing local login + last entered version != current (null included — legacy/no-config copies never recorded it), or an installer-dropped `userData/just-installed.json` {version} naming the current version. Marker persisted locally in the diagnostics state file at once; Cancel accepts it and enters with the existing local login. `lastSeenVersion` is now written locally on **every successful entry** (`enterApp`, any route: password/Cancel/QA/resume) and the marker cleared then — fully independent of diagnostics upload/cloud config. Quitting at the gate before first entry keeps the marker (still just-installed); after entry, normal same-version launches ask the password again and Cancel only explains. Fresh install (no login record) never gets the marker from version state and Cancel never enters.
+- **Tests (VM, inert):** auth-entry 33/33 (null lastSeen + marker enters; null + fresh no marker/no entry; same-version no marker; installer marker file; entered state writes lastSeen + clears marker; wiring markers), mirror/engine/history/tray suites, `node --check` clean, asar /tmp verify, APK aapt/apksigner verified. Real install-over unproven on VM — Hermes rerun decides.
+- **Packaging:** versionName 1.0.46, versionCode **1046**, same stable QA signer (cert `017f8d3d…fa06`), minSdk 26/target 34, INTERNET + REQUEST_INSTALL_PACKAGES. Private zips only; **no GitHub tag/release/updater push** (main-branch source push only; CI artifact EXE is not a release).
+- **Hermes rerun (all three entry tests):** 1) Install CI EXE v1.0.46 over v1.0.45 (same userData, no cloud config, app closed, "Only for me"). 2) First launch: log shows `just-installed marker set for v1.0.46 (last entered version never recorded…)`; click **Cancel — keep using the app**: must enter without password, engine starts, Always Allow restored (not 0/0), log `entered with existing local login (manual install-over Cancel)` + `lastSeenVersion=1.0.46 written locally on entry; just-installed marker cleared`. 3) Quit + relaunch same version: gate asks password; Cancel only explains login required. 4) `--qa-enter` still enters hands-off; fresh user-data dir still create-login gate. Publish only after Hermes PASS (standing approval; parent handles).
+- Rollback: reinstall v1.0.45 zip over closed app folder; userData/logins/config/partitions untouched. APK downgrade needs uninstall first.
 
 ## v1.0.45 (2026-12-16, PRIVATE TEST BUILD ONLY — DO NOT PUBLISH, no tag/release/updater)
 

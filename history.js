@@ -1,4 +1,4 @@
-// Muse Multi — real chat history extraction + host-side store (v1.0.45 PRIVATE).
+// Muse Multi — real chat history extraction + host-side store (v1.0.46 PRIVATE).
 //
 // The Surface laptop is the ONLY engine and login point. History is read
 // from the account's own tile DOM on the laptop (executeJavaScript) with a

@@ -212,7 +212,7 @@ let diagUploadStatus = '';
 // v1.0.23 diagnostics gap fix: persisted last-upload / last-seen-version
 // so app-entered, resume, version-change and stale (>1h) uploads fire
 // across restarts and are not suppressed by debounce/change-hash.
-let diagState = { lastUploadAt: 0, lastSeenVersion: null, lastHash: null, pending: false };
+let diagState = { lastUploadAt: 0, lastSeenVersion: null, lastHash: null, pending: false, justInstalledVersion: null };
 let diagVersionChanged = false;
 let diagLastUploadAt = 0;
 let diagLastHash = null;
@@ -1409,7 +1409,8 @@ function authPayload() {
     // v1.0.45: manual install-over (existing local login + version
     // changed since last run) — Cancel on the gate enters the app.
     installOverEntry: !loggedIn && authEntry.hasLoginRecord(loginRecord)
-      && authEntry.versionChangedSinceLastRun(diagState.lastSeenVersion, app.getVersion()),
+      && (authEntry.versionChangedSinceLastRun(diagState.lastSeenVersion, app.getVersion())
+        || diagState.justInstalledVersion === app.getVersion()),
   };
 }
 function statePayload() {
@@ -2953,6 +2954,21 @@ function startTierScheduler() {
 function enterApp(enterReason) {
   if (appEntered) return;
   appEntered = true;
+  // v1.0.46: record the entered version locally on EVERY successful
+  // entry and clear the one-shot just-installed marker — independent
+  // of diagnostics upload / cloud config (Hermes: no-config copy kept
+  // lastSeenVersion null forever, so install-over Cancel never fired).
+  try {
+    const vs = authEntry.enteredVersionState(app.getVersion());
+    if (diagState.lastSeenVersion !== vs.lastSeenVersion
+      || diagState.justInstalledVersion !== vs.justInstalledVersion) {
+      diagState.lastSeenVersion = vs.lastSeenVersion;
+      diagState.justInstalledVersion = vs.justInstalledVersion;
+      persistDiagState();
+      logEvent('auth-entry', null,
+        `lastSeenVersion=${vs.lastSeenVersion} written locally on entry; just-installed marker cleared`);
+    }
+  } catch {}
   // v1.0.38 start-in-tray: shown tile views are NEVER created before
   // the first window show. Login screen shows, then straight to
   // tray: shown ids are marked unloaded/idle-slept (so auto-tier
@@ -3051,6 +3067,7 @@ function createWindow() {
   loadEventStore();
   recordEvent('app_open');
   loadLoginRecord();
+  noteStartupVersion(); // v1.0.46 one-shot just-installed marker
   loadAliasCache(); // v1.0.15 username -> email, this PC only
   // firebase-config.json: userData first, then beside the .exe, then the
   // app folder — dropping a real config in any of those turns Firebase
@@ -3322,6 +3339,7 @@ function handleAuthCancel() {
     loggedIn, cloudRelogin, loginRecord,
     lastSeenVersion: diagState.lastSeenVersion,
     currentVersion: app.getVersion(),
+    justInstalled: diagState.justInstalledVersion === app.getVersion(),
   });
   if (d.action === 'cloud-cancel') {
     cloudRelogin = false;
@@ -6127,6 +6145,40 @@ function diagnosticsTailChanged() {
 }
 
 function diagStatePath() { return path.join(app.getPath('userData'), 'muse-multi-diagnostics-state.json'); }
+// v1.0.46: capture the one-shot just-installed marker at startup,
+// before the login gate decides anything. Existing local login +
+// last entered version != current (null included: legacy/no-config
+// copies never recorded it) = this version was just installed over
+// the old one. An installer-dropped userData/just-installed.json
+// {version} naming the current version also counts. Persisted
+// locally at once; cleared on first successful entry (enterApp).
+function noteStartupVersion() {
+  try {
+    let markerVersion = null;
+    try {
+      const raw = JSON.parse(fs.readFileSync(
+        path.join(app.getPath('userData'), 'just-installed.json'), 'utf8'));
+      markerVersion = raw && raw.version ? String(raw.version) : null;
+    } catch {}
+    const justInstalled = authEntry.decideJustInstalled({
+      lastSeenVersion: diagState.lastSeenVersion,
+      currentVersion: app.getVersion(),
+      loginRecord, markerVersion,
+    });
+    if (justInstalled && diagState.justInstalledVersion !== app.getVersion()) {
+      diagState.justInstalledVersion = app.getVersion();
+      persistDiagState();
+      logEvent('auth-entry', null,
+        `just-installed marker set for v${app.getVersion()} `
+        + `(last entered version ${diagState.lastSeenVersion || 'never recorded'}; `
+        + 'Cancel on the login gate enters with the existing local login)');
+    } else if (!justInstalled && diagState.justInstalledVersion
+      && diagState.justInstalledVersion !== app.getVersion()) {
+      diagState.justInstalledVersion = null; // stale marker, other version
+      persistDiagState();
+    }
+  } catch {}
+}
 function loadDiagState() {
   try {
     const raw = JSON.parse(fs.readFileSync(diagStatePath(), 'utf8'));
@@ -6135,6 +6187,7 @@ function loadDiagState() {
       lastSeenVersion: raw.lastSeenVersion || null,
       lastHash: raw.lastHash || null,
       pending: !!raw.pending,
+      justInstalledVersion: raw.justInstalledVersion || null,
     };
     if (raw.uploadInfo && typeof raw.uploadInfo === 'object') {
       diagUploadInfo = { ...diagUploadInfo, ...raw.uploadInfo };

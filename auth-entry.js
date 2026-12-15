@@ -1,4 +1,4 @@
-// Muse Multi v1.0.45 — login-gate entry decisions (pure, inert-testable).
+// Muse Multi v1.0.46 — login-gate entry decisions (pure, inert-testable).
 //
 // Root cause fixed here (Hermes, manual install of v1.0.44 over v1.0.43):
 // the login gate's "Cancel — keep using the app" link was a silent no-op
@@ -17,6 +17,17 @@
 //   same-version launch NEVER enters and NEVER silently no-ops: it
 //   explains plainly that login is required. Normal launches still ask
 //   the password; the update-resume token path is untouched.
+// v1.0.46 (Hermes retest FAIL): lastSeenVersion was only written after a
+// successful diagnostics upload, so a copy with no Firebase config kept
+// it null forever and Cancel never entered. Fix: a one-shot
+// just-installed marker is captured at startup (existing login + version
+// differs from last entered version, null included for legacy copies, or
+// an installer-dropped marker file) and persisted locally; Cancel accepts
+// it. lastSeenVersion is written locally on every successful entry and
+// the marker cleared then — independent of diagnostics/cloud. Until the
+// first entry after install the marker stays, so quitting at the gate
+// and relaunching still counts as just-installed; after entry, normal
+// same-version launches ask the password again.
 // - QA flag (MUSE_MULTI_QA_ENTER=1 or --qa-enter): hands-off QA enters
 //   with the existing local login only, any version. It never bypasses
 //   first-time login/password creation: no login record = gate stays.
@@ -33,6 +44,25 @@ function versionChangedSinceLastRun(lastSeenVersion, currentVersion) {
     && String(lastSeenVersion) !== String(currentVersion));
 }
 
+// One-shot just-installed marker decision at startup. True when an
+// installer marker file names the current version, or an existing local
+// login is present and the last entered version differs from current
+// (null = legacy copy that never recorded it, e.g. no cloud config).
+// Fresh installs (no login record) never get the marker from version
+// state alone.
+function decideJustInstalled({ lastSeenVersion, currentVersion, loginRecord, markerVersion } = {}) {
+  if (!currentVersion) return false;
+  if (markerVersion && String(markerVersion) === String(currentVersion)) return true;
+  if (!hasLoginRecord(loginRecord)) return false;
+  return String(lastSeenVersion || '') !== String(currentVersion);
+}
+
+// Version state persisted on every successful entry (local userData,
+// independent of diagnostics upload / cloud config).
+function enteredVersionState(currentVersion) {
+  return { lastSeenVersion: currentVersion || null, justInstalledVersion: null };
+}
+
 function qaEnterRequested(env, argv) {
   const e = env || {};
   const args = Array.isArray(argv) ? argv : [];
@@ -41,7 +71,7 @@ function qaEnterRequested(env, argv) {
 
 // Decision for a Cancel click on the auth overlay.
 // Returns { action: 'cloud-cancel' | 'enter' | 'explain', reason, message }.
-function decideCancelEntry({ loggedIn, cloudRelogin, loginRecord, lastSeenVersion, currentVersion } = {}) {
+function decideCancelEntry({ loggedIn, cloudRelogin, loginRecord, lastSeenVersion, currentVersion, justInstalled } = {}) {
   if (loggedIn && cloudRelogin) {
     return { action: 'cloud-cancel', reason: 'cloud-relogin overlay over running app', message: '' };
   }
@@ -55,10 +85,12 @@ function decideCancelEntry({ loggedIn, cloudRelogin, loginRecord, lastSeenVersio
       message: 'Login is required: create your login first — there is no existing login on this PC to keep using.',
     };
   }
-  if (versionChangedSinceLastRun(lastSeenVersion, currentVersion)) {
+  if (versionChangedSinceLastRun(lastSeenVersion, currentVersion) || justInstalled) {
     return {
       action: 'enter',
-      reason: `manual install-over ${lastSeenVersion} -> ${currentVersion} with existing local login`,
+      reason: versionChangedSinceLastRun(lastSeenVersion, currentVersion)
+        ? `manual install-over ${lastSeenVersion} -> ${currentVersion} with existing local login`
+        : `just-installed v${currentVersion} (last entered version ${lastSeenVersion || 'never recorded'}) with existing local login`,
       message: '',
     };
   }
@@ -90,4 +122,6 @@ module.exports = {
   qaEnterRequested,
   decideCancelEntry,
   decideQaEntry,
+  decideJustInstalled,
+  enteredVersionState,
 };
