@@ -136,49 +136,104 @@ const listen = srv => new Promise(r => srv.listening ? r() : srv.once('listening
   srvT.close();
 
 
-  // v1.0.31: recipient = stable profileId persisted across reorder +
-  // cold restart; missing profile -> explicit selection, never silent
-  // switch; keyboard dismissed on pair/send.
-  const page31 = (await req(pA, '/mirror')).text;
-  ok('recipient persisted by profileId', page31.includes('mm-target-profile') && page31.includes('selectedProfile'));
-  ok('select-account placeholder + send label', page31.includes('selectAccount') && page31.includes('sendBtn'));
-  ok('keyboard dismiss on pair/send', page31.includes('dismissKeyboard()') && page31.includes('scrollIntoView'));
+  // v1.0.31 recipient stability, carried into the v1.0.34 messaging UI:
+  // stable profileId persisted across reorder + cold restart; missing
+  // profile -> explicit selection, composer disabled, never silent switch.
+  const page34 = (await req(pA, '/mirror')).text;
+  ok('recipient persisted by profileId', page34.includes('mm-target-profile') && page34.includes('selectedProfile'));
+  ok('drafts persisted per profileId', page34.includes('mm-drafts') && page34.includes('drafts[selectedProfile]'));
+  ok('keyboard dismiss on pair/send', page34.includes('dismissKeyboard()') && page34.includes('scrollIntoView'));
   {
     const vm = require('vm');
-    const script = page31.split('<script>')[1].split('</script>')[0];
+    const script = page34.split('<script>')[1].split('</script>')[0];
     const store = { 'mm-session': 'sess' };
     function runPage(accounts) {
       const els = {};
       const mk = () => ({ children: [], style: {}, textContent: '', value: '', disabled: false,
-        appendChild(c) { this.children.push(c); }, set innerHTML(v) { this.children = []; },
-        get innerHTML() { return ''; }, querySelector() { return mk(); },
+        classList: { add() {}, remove() {}, toggle() {} },
+        appendChild(c) { this.children.push(c); }, set innerHTML(v) { this._html = v; this.children = []; },
+        get innerHTML() { return this._html || ''; }, querySelector() { return mk(); },
+        querySelectorAll() { return []; }, setAttribute() {}, getAttribute() { return ''; },
         scrollIntoView() {}, blur() { this.blurred = true; } });
-      const document = { activeElement: mk(),
+      const document = { activeElement: mk(), body: mk(),
         getElementById: id => els[id] || (els[id] = mk()),
         createElement: () => mk(), querySelectorAll: () => [] };
       const sandbox = { document, localStorage: {
           getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = String(v); },
           removeItem: k => { delete store[k]; } },
         fetch: () => Promise.reject(new Error('offline')), crypto, location: { reload() {} },
-        window: { addEventListener() {} }, navigator: { userAgent: 'test' },
+        navigator: { userAgent: 'test' },
         setInterval: () => 0, clearInterval() {}, console };
       sandbox.addEventListener = () => {}; sandbox.window = sandbox; vm.createContext(sandbox);
       vm.runInContext(script, sandbox);
-      sandbox.render({ accounts, recentResults: [] });
+      sandbox.render({ accounts, recentResults: [], testMode: true });
       return { els, sandbox };
     }
-    const A = { id: 9001, profileId: 'sample-1', name: 'Sample 1 (TEST)', color: '#111', priority: 0, alwaysAllow: true, needsAllow: false };
-    const B = { id: 9002, profileId: 'sample-2', name: 'Sample 2 (TEST)', color: '#222', priority: 1, alwaysAllow: false, needsAllow: true };
+    const A = { id: 9001, profileId: 'sample-1', threadId: 'sample-1:main', name: 'Sample 1 (TEST)', color: '#111', priority: 0, alwaysAllow: true, needsAllow: false, preview: 'hi', previewAt: 1, unread: 2, historyConnected: true };
+    const B = { id: 9002, profileId: 'sample-2', threadId: 'sample-2:main', name: 'Sample 2 (TEST)', color: '#222', priority: 1, alwaysAllow: false, needsAllow: true, preview: null, previewAt: null, unread: null, historyConnected: false };
     let r = runPage([A, B]);
-    r.els.target.value = 'sample-1'; r.sandbox.onTargetChange();
+    r.sandbox.selectProfile('sample-1', true);
     ok('selection persisted', store['mm-target-profile'] === 'sample-1');
     ok('send button names recipient', /Sample 1/.test(r.els.sendBtn.textContent) && !r.els.sendBtn.disabled);
+    ok('chat list row preview/time/unread', r.els.chatList.innerHTML.includes('hi') && r.els.chatList.innerHTML.includes('badge'));
+    r.els.msg.value = 'draft for one'; r.sandbox.onDraftInput();
     r = runPage([B, A]); // reorder + cold restart (fresh page, same storage)
-    ok('recipient preserved after reorder+restart', r.els.target.value === 'sample-1' && /Sample 1/.test(r.els.sendBtn.textContent));
-    r = runPage([B]); // selected profile vanished
+    ok('recipient preserved after reorder+restart', /Sample 1/.test(r.els.sendBtn.textContent));
+    ok('draft preserved after restart', r.els.msg.value === 'draft for one');
+    r.sandbox.selectProfile('sample-2', true);
+    ok('draft is per-thread (other thread empty)', r.els.msg.value === '');
+    r.sandbox.selectProfile('sample-1', true);
+    ok('draft restored per-thread', r.els.msg.value === 'draft for one');
+    ok('controls separate from chat (aa only in controls pane)',
+      r.els.controlsList.innerHTML.includes('data-aa') && !r.els.messages.innerHTML.includes('data-aa')
+      && page34.includes('tabControls') && page34.includes('controlsPane'));
+    r = runPage([B]); // selected profile vanished (selection still sample-1 in store? reselect first)
+    r.sandbox.selectProfile('sample-1', false); r.sandbox.render({ accounts: [B], recentResults: [] });
     ok('missing profile -> explicit selection, composer disabled',
-      r.els.target.value === '' && r.els.sendBtn.disabled && r.els.msg.disabled
-      && /Select an account/.test(r.els.sendBtn.textContent));
+      r.els.sendBtn.disabled && r.els.msg.disabled && /Select an account/.test(r.els.sendBtn.textContent));
+  }
+
+  // v1.0.34: messaging state (preview/time/unread/thread/history honesty),
+  // thread endpoint, idle notModified, controls ack, delivery states.
+  {
+    ok('chats/controls tabs + search + back', page34.includes('tabChats') && page34.includes('searchBox') && page34.includes('backBtn'));
+    ok('wide+phone responsive layouts', page34.includes('@media (max-width:760px)') && page34.includes('chat-open'));
+    ok('delivery states pending/host-confirmed/done', page34.includes("status:'pending'") && page34.includes('host-confirmed') && page34.includes('deliveryLabel'));
+    ok('controls wait for host ack (no optimistic toggle)', page34.includes('pendingControls') && page34.includes('waitingHost'));
+    ok('history-not-connected honesty in UI', page34.includes('noHistory') && page34.includes('Chat history not connected yet'));
+    const stA = await req(pA, '/api/mirror/state', { session: sessA });
+    // sessA was revoked above; re-pair for v1.0.34 checks
+    const pair2 = await req(pA, '/api/mirror/pair', { method: 'POST', body: { userId: 'shaon@example.com', code: srvA.mirror.pairingCode() } });
+    const sess2 = pair2.j.sessionToken;
+    const st34 = await req(pA, '/api/mirror/state', { session: sess2 });
+    ok('real state preview/unread null, history not connected (never faked)',
+      st34.j.accounts.every(a => a.preview === null && a.unread === null && a.historyConnected === false && a.threadId === a.profileId + ':main'));
+    ok('stateHash present', typeof st34.j.stateHash === 'string' && st34.j.stateHash.length === 16);
+    const idle = await fetch(`http://127.0.0.1:${pA}/api/mirror/state`, { headers: { 'x-mirror-session': sess2, 'x-state-hash': st34.j.stateHash } });
+    const idleJ = await idle.json();
+    ok('idle poll notModified tiny body', idleJ.notModified === true && JSON.stringify(idleJ).length < 120);
+    const thReal = await req(pA, '/api/mirror/thread?profileId=muse-1', { session: sess2 });
+    ok('real thread historyConnected:false, no fake messages',
+      thReal.j.historyConnected === false && thReal.j.messages.length === 0 && /not connected/.test(thReal.j.note));
+    ok('unknown thread 404', (await req(pA, '/api/mirror/thread?profileId=nope', { session: sess2 })).status === 404);
+    // Sample mode with 10 profiles: fixture preview/unread/thread + message append
+    const srvS = start(0, 't', fakeLaptop({}).actions, '1.0.34', { laptopId: 'laptop-S', testMode: true, sampleCount: 10 });
+    await listen(srvS); const pS = srvS.address().port;
+    const pairS = await req(pS, '/api/mirror/pair', { method: 'POST', body: { userId: 'test', code: srvS.mirror.pairingCode() } });
+    const stS = await req(pS, '/api/mirror/state', { session: pairS.j.sessionToken });
+    ok('10 sample profiles with fixture preview/unread', stS.j.accounts.length === 10
+      && stS.j.accounts.every(a => a.preview && a.preview.includes('(TEST)') && a.unread !== null && a.historyConnected));
+    const thS = await req(pS, '/api/mirror/thread?profileId=sample-1', { session: pairS.j.sessionToken });
+    ok('sample thread fixture labelled TEST', thS.j.testMode === true && thS.j.messages.length === 2);
+    const msgS = await req(pS, '/api/mirror/command', { method: 'POST', session: pairS.j.sessionToken, body: { id: uuid(), type: 'message', accountId: 9001, payload: { text: 'hello sample' } } });
+    const thS2 = await req(pS, '/api/mirror/thread?profileId=sample-1', { session: pairS.j.sessionToken });
+    ok('sample message appends fixture thread + host ack', msgS.j.status === 'done' && !!msgS.j.receiptId
+      && thS2.j.messages.length === 3 && thS2.j.messages[2].text === 'hello sample');
+    const aaS = await req(pS, '/api/mirror/command', { method: 'POST', session: pairS.j.sessionToken, body: { id: uuid(), type: 'always-allow', accountId: 9003, payload: { value: true } } });
+    const stS2 = await req(pS, '/api/mirror/state', { session: pairS.j.sessionToken });
+    ok('controls change only via host-confirmed command', aaS.j.result.value === true
+      && stS2.j.accounts.find(a => a.id === 9003).alwaysAllow === true && stS2.j.stateHash !== stS.stateHash);
+    srvS.close();
   }
 
   // v1.0.33: Android offline/retry — failed main navigation tracked,

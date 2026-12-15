@@ -56,106 +56,267 @@ function render(s){const g=document.getElementById('grid');g.innerHTML='';s.acco
 }
 
 // ---------------------------------------------------------------- mirror page
-// Mobile-first, EN/বাংলা basics, no external assets (LAN/Tailscale friendly).
+// v1.0.34 messaging client: Chats list + conversation + separate Controls
+// tab, two responsive layouts (phone / wide browser), lightweight HTML only
+// — no screen streaming, no per-account WebViews, no Muse cookies here.
+// EN/বাংলা basics, no external assets (LAN/Tailscale friendly).
 function mirrorHtml(version) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Muse Multi — Mirror</title><style>
-*{box-sizing:border-box}body{font-family:system-ui,Segoe UI,sans-serif;background:#0f1115;color:#e5e7eb;padding:14px;max-width:640px;margin:auto}
-h1{font-size:20px}h1 span{color:#7c5cff}.card{background:#171a21;border:1px solid #262b36;border-radius:12px;padding:12px;margin:10px 0}
-.acc{border:1px solid #262b36;border-radius:10px;padding:10px;margin:8px 0;background:#1f232e}.acc.allow{border-color:#f59e0b;background:#3a2a0a}
-.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.nm{flex:1;font-weight:600}.dot{width:10px;height:10px;border-radius:50%;flex:none}
+<title>Muse Multi — Chats</title><style>
+*{box-sizing:border-box}html,body{height:100%}body{font-family:system-ui,Segoe UI,sans-serif;background:#0f1115;color:#e5e7eb;margin:0;display:flex;flex-direction:column}
+header{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid #262b36}
+header h1{font-size:18px;margin:0;flex:1}header h1 span{color:#7c5cff}
 button{background:#7c5cff;color:#fff;border:0;padding:9px 12px;border-radius:8px;font-weight:600;cursor:pointer;min-height:40px}
-button.ghost{background:#262b38}button.small{padding:6px 9px;min-height:34px}.on{color:#22c55e;font-weight:700}.off{color:#9ca3af}
-input,textarea,select{background:#0f1115;color:#e5e7eb;border:1px solid #333;border-radius:8px;padding:10px;width:100%;margin:4px 0 10px}
+button.ghost{background:#262b38}button.small{padding:6px 9px;min-height:34px}button:disabled{opacity:.45;cursor:default}
+input,textarea{background:#171a21;color:#e5e7eb;border:1px solid #333;border-radius:8px;padding:10px;width:100%}
 label{font-size:13px;color:#9ca3af}.hint{font-size:13px;color:#9ca3af}.err{color:#f87171}
+.card{background:#171a21;border:1px solid #262b36;border-radius:12px;padding:12px;margin:12px}
+#offlineBox{margin:10px 14px 0;border:1px solid #f59e0b;border-radius:12px;padding:10px 12px;background:#2a2008}
+#tabs{display:flex;gap:6px;padding:8px 14px;border-bottom:1px solid #262b36}
+#tabs button{flex:1;background:#1f232e}#tabs button.active{background:#7c5cff}
+#app{flex:1;display:flex;min-height:0}
+#listPane{width:340px;flex:none;border-right:1px solid #262b36;display:flex;flex-direction:column;min-height:0}
+#searchBox{margin:10px;width:auto}
+#chatList{overflow-y:auto;flex:1}
+.chatRow{display:flex;gap:10px;align-items:center;padding:12px 14px;border-bottom:1px solid #1c2029;cursor:pointer;width:100%;background:none;text-align:left;border-radius:0;min-height:64px}
+.chatRow.sel{background:#1f232e}.chatRow .avatar{width:42px;height:42px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;font-weight:700;color:#fff}
+.chatRow .mid{flex:1;min-width:0}.chatRow .nm{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chatRow .pv{font-size:13px;color:#9ca3af;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chatRow .side{text-align:right;flex:none}.chatRow .tm{font-size:12px;color:#9ca3af}
+.badge{display:inline-block;background:#22c55e;color:#04150a;font-weight:700;border-radius:10px;min-width:20px;padding:1px 6px;font-size:12px;text-align:center}
+.allowDot{color:#f59e0b;font-size:12px;font-weight:700}
+#rightPane{flex:1;display:flex;flex-direction:column;min-width:0;min-height:0}
+#chatPane,#controlsPane{flex:1;display:flex;flex-direction:column;min-height:0}
+#chatHead{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid #262b36}
+#chatTitle{font-weight:700;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#backBtn{display:none}
+#messages{flex:1;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:8px}
+.msg{max-width:78%;padding:9px 12px;border-radius:14px;background:#1f232e;white-space:pre-wrap;word-break:break-word}
+.msg.me{align-self:flex-end;background:#3b2a7a}.msg .st{display:block;font-size:11px;color:#c4b5fd;margin-top:4px}
+.sysNote{align-self:center;text-align:center;font-size:13px;color:#9ca3af;border:1px dashed #333;border-radius:10px;padding:10px;max-width:92%}
+#composer{display:flex;gap:8px;padding:10px;border-top:1px solid #262b36;align-items:flex-end}
+#composer textarea{flex:1;resize:none}
+#controlsPane{overflow-y:auto;padding:12px}
+.ctrlRow{border:1px solid #262b36;border-radius:10px;padding:12px;margin:0 0 10px;background:#171a21}
+.ctrlRow.allow{border-color:#f59e0b;background:#3a2a0a}
+.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.nm{flex:1;font-weight:600}
+.dot{width:10px;height:10px;border-radius:50%;flex:none}.on{color:#22c55e;font-weight:700}.off{color:#9ca3af}
 #results{font-size:13px;white-space:pre-wrap;word-break:break-word}
+@media (max-width:760px){
+ #listPane{width:100%;border-right:0}
+ #rightPane{display:none;width:100%}
+ body.chat-open #listPane{display:none}
+ body.chat-open #rightPane{display:flex}
+ body.controls-open #listPane{display:none}
+ body.controls-open #rightPane{display:flex}
+ #backBtn{display:inline-block}
+}
 </style></head><body>
-<h1>Muse <span>Multi</span> Mirror${version ? ' v' + esc(version) : ''}</h1>
-<div id="offlineBox" class="card" style="display:none;border-color:#f59e0b"><b>Server unreachable / সার্ভার পাওয়া যাচ্ছে না</b><p class="hint">Check Muse Multi is open and logged in on the laptop and Listening in Settings. Real phone: same Wi-Fi + LAN on. Emulator: http://10.0.2.2:4780/mirror reaches laptop loopback, LAN can stay OFF.</p><button onclick="retryNow()">Retry</button> <span id="pendingNote" class="hint"></span></div>
-<div class="row"><button class="ghost small" onclick="setLang('en')">EN</button><button class="ghost small" onclick="setLang('bn')">বাংলা</button><span id="conn" class="hint"></span></div>
+<header><h1>Muse <span>Multi</span> Chats${version ? ' v' + esc(version) : ''}</h1>
+<button class="ghost small" onclick="setLang('en')">EN</button><button class="ghost small" onclick="setLang('bn')">বাংলা</button></header>
+<div id="offlineBox" style="display:none"><b>Server unreachable / সার্ভার পাওয়া যাচ্ছে না</b><p class="hint">Check Muse Multi is open and logged in on the laptop and Listening in Settings. Real phone: same Wi-Fi + LAN on. Emulator: http://10.0.2.2:4780/mirror reaches laptop loopback, LAN can stay OFF.</p><button onclick="retryNow()">Retry</button> <span id="pendingNote" class="hint"></span></div>
+<div class="hint" id="conn" style="padding:6px 14px 0"></div>
 <div id="pairBox" class="card">
  <p class="hint" data-t="pairHint"></p>
- <label data-t="userId"></label><input id="uid" autocomplete="username" placeholder="your Muse Multi ID / email">
- <label data-t="code"></label><input id="code" autocomplete="one-time-code" placeholder="XXXX-XXXX" style="text-transform:uppercase">
+ <label data-t="userId"></label><input id="uid" autocomplete="username" placeholder="your Muse Multi ID / email" style="margin:4px 0 10px">
+ <label data-t="code"></label><input id="code" autocomplete="one-time-code" placeholder="XXXX-XXXX" style="text-transform:uppercase;margin:4px 0 10px">
  <button onclick="pair()" data-t="pair"></button> <span id="pairErr" class="err"></span>
 </div>
-<div id="mainBox" style="display:none">
- <div id="grid"></div>
- <div class="card"><label data-t="sendTo"></label><select id="target" onchange="onTargetChange()"></select>
- <label data-t="message"></label><textarea id="msg" rows="3"></textarea>
- <div class="row"><button id="sendBtn" onclick="sendCmd('message')"></button>
- <button id="commentBtn" class="ghost" onclick="sendCmd('comment')" data-t="comment"></button></div>
- <p class="hint" data-t="runsOnLaptop"></p></div>
- <div class="card"><b data-t="results"></b><div id="results"></div>
- <button class="ghost small" onclick="unpair()" data-t="unpair"></button></div>
+<nav id="tabs" style="display:none">
+ <button id="tabChats" class="active" onclick="showTab('chats')" data-t="chats"></button>
+ <button id="tabControls" onclick="showTab('controls')" data-t="controls"></button>
+</nav>
+<div id="app" style="display:none">
+ <section id="listPane">
+  <input id="searchBox" type="search" oninput="onSearch(this.value)">
+  <div id="chatList"></div>
+ </section>
+ <section id="rightPane">
+  <div id="chatPane">
+   <div id="chatHead"><button id="backBtn" class="ghost small" onclick="backToList()">←</button><span id="chatTitle"></span><span id="chatSub" class="hint"></span></div>
+   <div id="messages"></div>
+   <div id="composer"><textarea id="msg" rows="2" oninput="onDraftInput()"></textarea>
+   <button id="commentBtn" class="ghost" onclick="sendCmd('comment')" data-t="comment"></button>
+   <button id="sendBtn" onclick="sendCmd('message')"></button></div>
+  </div>
+  <div id="controlsPane" style="display:none">
+   <p class="hint" data-t="controlsHint"></p>
+   <div id="controlsList"></div>
+   <div class="card" style="margin:0"><b data-t="results"></b><div id="results"></div>
+   <button class="ghost small" onclick="unpair()" data-t="unpair"></button></div>
+  </div>
+ </section>
 </div>
 <script>
-var L={en:{pairHint:'Pair this device once with the code shown in Muse Multi on your laptop. Work runs on the laptop — no Muse login is copied here.',userId:'Muse Multi ID',code:'Pairing code (from laptop)',pair:'Pair',sendTo:'Send to account',message:'Message / task',send:'Send message',comment:'Fill comment',runsOnLaptop:'The laptop executes this in its own logged-in tile.',results:'Results',unpair:'Unpair this device',allow:'Allow',allowNeeded:'Allow needed!',aaOn:'Always Allow ON',aaOff:'Always Allow OFF',turnOn:'Turn ON',turnOff:'Turn OFF',connected:'Connected to laptop',offline:'Offline — will retry',priority:'Priority',selectAccount:'Select an account',sendToName:'Send to '},
-bn:{pairHint:'ল্যাপটপের Muse Multi-তে দেখানো কোড দিয়ে এই ডিভাইসটি একবার পেয়ার করুন। কাজ ল্যাপটপেই হবে — Muse লগইন এখানে কপি হয় না।',userId:'Muse Multi ID',code:'পেয়ারিং কোড (ল্যাপটপ থেকে)',pair:'পেয়ার করুন',sendTo:'যে অ্যাকাউন্টে পাঠাবেন',message:'মেসেজ / কাজ',send:'মেসেজ পাঠান',comment:'কমেন্ট বসান',runsOnLaptop:'ল্যাপটপ তার নিজের লগইন করা টাইলে এটি চালাবে।',results:'ফলাফল',unpair:'এই ডিভাইস আনপেয়ার করুন',allow:'Allow',allowNeeded:'Allow দরকার!',aaOn:'Always Allow চালু',aaOff:'Always Allow বন্ধ',turnOn:'চালু করুন',turnOff:'বন্ধ করুন',connected:'ল্যাপটপে সংযুক্ত',offline:'অফলাইন — আবার চেষ্টা হবে',priority:'Priority',selectAccount:'একটি অ্যাকাউন্ট বাছুন',sendToName:'পাঠান: '}};
+var L={en:{pairHint:'Pair this device once with the code shown in Muse Multi on your laptop. After that, reopening this link reconnects — no password here, no Muse login copied. The laptop can revoke this device any time in Settings.',userId:'Muse Multi ID',code:'Pairing code (from laptop)',pair:'Pair',chats:'Chats',controls:'Controls',controlsHint:'Auto Allow lives here only — never inside a chat. A change applies only after the laptop confirms it.',comment:'Fill comment',sendToName:'Send to ',selectAccount:'Select an account',results:'Results',unpair:'Unpair this device',allow:'Allow',allowNeeded:'Allow needed!',aaOn:'Always Allow ON',aaOff:'Always Allow OFF',turnOn:'Turn ON',turnOff:'Turn OFF',connected:'Connected to laptop',offline:'Offline — will retry',priority:'Priority',search:'Search accounts',noHistory:'Chat history not connected yet. Sending from here still runs on the laptop tile; past Muse messages are not shown until that integration exists.',testHistory:'TEST sample conversation (inert fixture — not real Muse history).',pickChat:'Pick a chat on the left.',waitingHost:'Waiting for laptop…',pending:'… pending (not confirmed by laptop yet)',hostOk:'✓ host confirmed',done:'✓✓ done on laptop',failed:'! failed',filled:'✓ filled in laptop composer (not sent)'},
+bn:{pairHint:'ল্যাপটপের Muse Multi-তে দেখানো কোড দিয়ে এই ডিভাইসটি একবার পেয়ার করুন। তারপর এই লিংক খুললেই আবার সংযুক্ত হবে — এখানে পাসওয়ার্ড লাগে না, Muse লগইন কপি হয় না। ল্যাপটপ থেকে Settings-এ যেকোনো সময় এই ডিভাইস বাতিল করা যাবে।',userId:'Muse Multi ID',code:'পেয়ারিং কোড (ল্যাপটপ থেকে)',pair:'পেয়ার করুন',chats:'চ্যাট',controls:'কন্ট্রোল',controlsHint:'Auto Allow শুধু এখানেই — চ্যাটের ভেতরে কখনো নয়। ল্যাপটপ নিশ্চিত করলেই পরিবর্তন কার্যকর হবে।',comment:'কমেন্ট বসান',sendToName:'পাঠান: ',selectAccount:'একটি অ্যাকাউন্ট বাছুন',results:'ফলাফল',unpair:'এই ডিভাইস আনপেয়ার করুন',allow:'Allow',allowNeeded:'Allow দরকার!',aaOn:'Always Allow চালু',aaOff:'Always Allow বন্ধ',turnOn:'চালু করুন',turnOff:'বন্ধ করুন',connected:'ল্যাপটপে সংযুক্ত',offline:'অফলাইন — আবার চেষ্টা হবে',priority:'Priority',search:'অ্যাকাউন্ট খুঁজুন',noHistory:'চ্যাটের পুরোনো মেসেজ এখনো সংযুক্ত হয়নি। এখান থেকে পাঠালে ল্যাপটপের টাইলেই চলবে; আগের Muse মেসেজ দেখানো হবে না যতক্ষণ না সেই সংযোগ তৈরি হয়।',testHistory:'TEST নমুনা কথোপকথন (নিষ্ক্রিয় ফিক্সচার — আসল Muse ইতিহাস নয়)।',pickChat:'বাম থেকে একটি চ্যাট বাছুন।',waitingHost:'ল্যাপটপের অপেক্ষায়…',pending:'… অপেক্ষমাণ (ল্যাপটপ এখনো নিশ্চিত করেনি)',hostOk:'✓ ল্যাপটপ নিশ্চিত করেছে',done:'✓✓ ল্যাপটপে সম্পন্ন',failed:'! ব্যর্থ',filled:'✓ ল্যাপটপের কম্পোজারে বসানো হয়েছে (পাঠানো হয়নি)'}};
 var lang=localStorage.getItem('mm-lang')||'en';
 function t(k){return (L[lang]&&L[lang][k])||L.en[k]||k;}
-function setLang(x){lang=x;localStorage.setItem('mm-lang',x);document.querySelectorAll('[data-t]').forEach(function(e){e.textContent=t(e.getAttribute('data-t'));});if(lastState)render(lastState);}
-var S=localStorage.getItem('mm-session')||'',lastState=null,pollTimer=null;
-// v1.0.31: recipient is a STABLE profileId, persisted across reorder,
-// cold restart and reconnect — never silently switches to another account.
+function escHtml(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function setLang(x){lang=x;localStorage.setItem('mm-lang',x);
+ document.querySelectorAll('[data-t]').forEach(function(e){e.textContent=t(e.getAttribute('data-t'));});
+ var sb=document.getElementById('searchBox');if(sb)sb.placeholder=t('search');
+ if(lastState)render(lastState);}
+var S=localStorage.getItem('mm-session')||'',lastState=null,pollTimer=null,stateHash='';
+var activeTab='chats',searchQuery='',threadCache={},pendingControls={};
+// Recipient/thread = STABLE profileId, persisted across reorder, layout
+// change, cold restart and reconnect — never silently switches account.
 var selectedProfile=localStorage.getItem('mm-target-profile')||'';
+var drafts={};try{drafts=JSON.parse(localStorage.getItem('mm-drafts')||'{}');}catch(e){drafts={};}
+var outbox=[];try{outbox=JSON.parse(localStorage.getItem('mm-outbox')||'[]');}catch(e){outbox=[];}
+function saveDrafts(){localStorage.setItem('mm-drafts',JSON.stringify(drafts));}
+function saveOutbox(){localStorage.setItem('mm-outbox',JSON.stringify(outbox.slice(-100)));}
 function dismissKeyboard(){try{if(document.activeElement&&document.activeElement.blur)document.activeElement.blur();}catch(e){}}
-function onTargetChange(){selectedProfile=document.getElementById('target').value||'';
- if(selectedProfile)localStorage.setItem('mm-target-profile',selectedProfile);else localStorage.removeItem('mm-target-profile');
- updateComposer();}
+function profileIdOf(a){return a.profileId||('muse-'+a.id);}
 function selectedAccount(){if(!lastState||!selectedProfile)return null;
- return (lastState.accounts||[]).find(function(a){return (a.profileId||('muse-'+a.id))===selectedProfile;})||null;}
-function updateComposer(){var a=selectedAccount();var ok=!!a;
- document.getElementById('msg').disabled=!ok;
- document.getElementById('commentBtn').disabled=!ok;
- var b=document.getElementById('sendBtn');b.disabled=!ok;
- b.textContent=ok?(t('sendToName')+a.name):t('selectAccount');}
-function api(p,m,b){return fetch(p,{method:m||'GET',headers:{'x-mirror-session':S,'content-type':'application/json'},body:b?JSON.stringify(b):undefined}).then(function(r){return r.json().then(function(j){j._status=r.status;return j;});});}
-function pair(){dismissKeyboard();document.getElementById('pairBox').scrollIntoView({block:'start'});var uid=document.getElementById('uid').value.trim(),code=document.getElementById('code').value.trim();
+ return (lastState.accounts||[]).find(function(a){return profileIdOf(a)===selectedProfile;})||null;}
+function selectProfile(pid,openChat){selectedProfile=pid||'';
+ if(selectedProfile)localStorage.setItem('mm-target-profile',selectedProfile);else localStorage.removeItem('mm-target-profile');
+ if(openChat&&selectedProfile){document.body.classList.add('chat-open');showTab('chats',true);loadThread(selectedProfile);}
+ if(lastState)render(lastState);}
+function backToList(){document.body.classList.remove('chat-open');}
+function showTab(tab,keepChat){activeTab=tab;
+ document.getElementById('tabChats').className=tab==='chats'?'active':'';
+ document.getElementById('tabControls').className=tab==='controls'?'active':'';
+ document.getElementById('chatPane').style.display=tab==='chats'?'':'none';
+ document.getElementById('controlsPane').style.display=tab==='controls'?'':'none';
+ document.body.classList.toggle('controls-open',tab==='controls');
+ if(tab==='controls'&&!keepChat)document.body.classList.remove('chat-open');}
+function onSearch(v){searchQuery=String(v||'').toLowerCase();if(lastState)renderList(lastState);}
+function onDraftInput(){if(!selectedProfile)return;
+ drafts[selectedProfile]=document.getElementById('msg').value;saveDrafts();}
+function fmtTime(ts){if(!ts)return '';var d=new Date(ts),nowD=new Date();
+ if(d.toDateString()===nowD.toDateString())return d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});
+ return d.toLocaleDateString([],{day:'numeric',month:'short'});}
+function api(p,m,b,extraHeaders){var h={'x-mirror-session':S,'content-type':'application/json'};
+ if(extraHeaders)for(var k in extraHeaders)h[k]=extraHeaders[k];
+ return fetch(p,{method:m||'GET',headers:h,body:b?JSON.stringify(b):undefined})
+ .then(function(r){return r.json().then(function(j){j._status=r.status;return j;});});}
+function pair(){dismissKeyboard();document.getElementById('pairBox').scrollIntoView({block:'start'});
+ var uid=document.getElementById('uid').value.trim(),code=document.getElementById('code').value.trim();
  fetch('/api/mirror/pair',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({userId:uid,code:code,deviceName:navigator.userAgent.slice(0,60)})})
  .then(function(r){return r.json();}).then(function(j){if(j.error){document.getElementById('pairErr').textContent=j.error;return;}
   S=j.sessionToken;localStorage.setItem('mm-session',S);document.getElementById('pairErr').textContent='';start();})
  .catch(function(){document.getElementById('pairErr').textContent=t('offline');showOffline();});}
 function unpair(){api('/api/mirror/revoke','POST',{}).finally(function(){S='';localStorage.removeItem('mm-session');location.reload();});}
-function start(){document.getElementById('pairBox').style.display='none';document.getElementById('mainBox').style.display='';
+function start(){document.getElementById('pairBox').style.display='none';
+ document.getElementById('tabs').style.display='';document.getElementById('app').style.display='';
  resendPending();refresh();if(pollTimer)clearInterval(pollTimer);pollTimer=setInterval(refresh,3000);}
-function showOffline(){document.getElementById('conn').textContent=t('offline');document.getElementById('offlineBox').style.display='';var p=localStorage.getItem('mm-pending');document.getElementById('pendingNote').textContent=p?'1 command pending — it will resend with the same ID (no duplicate).':'';}
+function showOffline(){document.getElementById('conn').textContent=t('offline');
+ document.getElementById('offlineBox').style.display='';
+ var n=outbox.filter(function(o){return o.status==='pending';}).length;
+ document.getElementById('pendingNote').textContent=n?(n+' message(s) pending — resend keeps the same ID, no duplicate.'):'';}
 function hideOffline(){document.getElementById('offlineBox').style.display='none';}
 function retryNow(){hideOffline();resendPending();refresh();}
 window.addEventListener('online',retryNow);
-function refresh(){api('/api/mirror/state').then(function(s){if(s.error){document.getElementById('conn').textContent=s.error;return;}
- hideOffline();document.getElementById('conn').textContent=t('connected')+(s.testMode?' — TEST MODE (sample profiles)':'');render(s);}).catch(showOffline);}
-function render(s){lastState=s;var g=document.getElementById('grid');g.innerHTML='';var sel=document.getElementById('target');sel.innerHTML='';
- var ph=document.createElement('option');ph.value='';ph.textContent=t('selectAccount');sel.appendChild(ph);
- s.accounts.forEach(function(a){var o=document.createElement('option');o.value=a.profileId||('muse-'+a.id);o.textContent=a.name;sel.appendChild(o);
-  var d=document.createElement('div');d.className='acc'+(a.needsAllow?' allow':'');
-  var r1=document.createElement('div');r1.className='row';
-  r1.innerHTML='<span class="dot" style="background:'+a.color+'"></span><span class="nm"></span>';
-  r1.querySelector('.nm').textContent=a.name+(a.needsAllow?' — '+t('allowNeeded'):'');
-  var pr=document.createElement('span');pr.className='hint';pr.textContent=t('priority')+' '+(a.priority+1);r1.appendChild(pr);d.appendChild(r1);
-  var r2=document.createElement('div');r2.className='row';
-  var aa=document.createElement('span');aa.className=a.alwaysAllow?'on':'off';aa.textContent=a.alwaysAllow?t('aaOn'):t('aaOff');r2.appendChild(aa);
-  var bT=document.createElement('button');bT.className='ghost small';bT.textContent=a.alwaysAllow?t('turnOff'):t('turnOn');
-  bT.onclick=function(){cmd('always-allow',a.id,{value:!a.alwaysAllow});};r2.appendChild(bT);
-  var bUp=document.createElement('button');bUp.className='ghost small';bUp.textContent='↑';bUp.onclick=function(){cmd('priority',a.id,{direction:'up'});};r2.appendChild(bUp);
-  var bDn=document.createElement('button');bDn.className='ghost small';bDn.textContent='↓';bDn.onclick=function(){cmd('priority',a.id,{direction:'down'});};r2.appendChild(bDn);
-  if(a.needsAllow){var bA=document.createElement('button');bA.className='small';bA.textContent=t('allow');bA.onclick=function(){cmd('approve',a.id,{});};r2.appendChild(bA);}
-  d.appendChild(r2);g.appendChild(d);});
- // Restore by stable profileId; if it vanished, stay unselected
- // (composer disabled) instead of silently picking another account.
- sel.value=(selectedProfile&&s.accounts.some(function(a){return (a.profileId||('muse-'+a.id))===selectedProfile;}))?selectedProfile:'';
- updateComposer();
- document.getElementById('results').textContent=(s.recentResults||[]).map(function(r){return r.type+' #'+r.accountId+': '+r.status+(r.result&&r.result.error?' ('+r.result.error+')':'');}).join('\\n');}
+function refresh(){api('/api/mirror/state','GET',null,stateHash?{'x-state-hash':stateHash}:null)
+ .then(function(s){if(s.error){document.getElementById('conn').textContent=s.error;return;}
+  hideOffline();document.getElementById('conn').textContent=t('connected')+(s.testMode?' — TEST MODE (sample profiles)':'');
+  if(s.notModified)return; /* idle poll: tiny response, nothing changed */
+  if(s.stateHash)stateHash=s.stateHash;render(s);}).catch(showOffline);}
+function loadThread(pid){api('/api/mirror/thread?profileId='+encodeURIComponent(pid))
+ .then(function(j){if(!j.error){threadCache[pid]=j;if(lastState)renderChat(lastState);}}).catch(function(){});}
+function render(s){lastState=s;renderList(s);renderChat(s);renderControls(s);}
+function renderList(s){var g=document.getElementById('chatList');var html='';
+ (s.accounts||[]).forEach(function(a){var pid=profileIdOf(a);
+  if(searchQuery&&a.name.toLowerCase().indexOf(searchQuery)<0)return;
+  var pv=a.preview!=null?a.preview:(a.historyConnected?'':t('noHistory'));
+  html+='<button class="chatRow'+(pid===selectedProfile?' sel':'')+'" data-pid="'+escHtml(pid)+'">'
+   +'<span class="avatar" style="background:'+escHtml(a.color||'#7c5cff')+'">'+escHtml((a.name||'?').slice(0,1).toUpperCase())+'</span>'
+   +'<span class="mid"><span class="nm">'+escHtml(a.name)+'</span>'
+   +(a.needsAllow?' <span class="allowDot">● '+escHtml(t('allowNeeded'))+'</span>':'')
+   +'<div class="pv">'+escHtml(pv)+'</div></span>'
+   +'<span class="side"><div class="tm">'+escHtml(fmtTime(a.previewAt))+'</div>'
+   +(a.unread?'<span class="badge">'+escHtml(a.unread)+'</span>':'')+'</span></button>';});
+ g.innerHTML=html;
+ g.querySelectorAll('.chatRow').forEach(function(el){el.onclick=function(){selectProfile(el.getAttribute('data-pid'),true);};});}
+function deliveryLabel(o){return o.status==='pending'?t('pending'):o.status==='host-confirmed'?t('hostOk')
+ :o.status==='done'?(o.filled&&!o.sent?t('filled'):t('done')):t('failed');}
+function renderChat(s){var a=selectedAccount();var title=document.getElementById('chatTitle');
+ var sub=document.getElementById('chatSub');var box=document.getElementById('messages');
+ var msgEl=document.getElementById('msg');
+ if(!a){title.textContent=t('selectAccount');sub.textContent='';
+  box.innerHTML='<div class="sysNote">'+escHtml(t('pickChat'))+'</div>';
+  msgEl.disabled=true;document.getElementById('commentBtn').disabled=true;
+  var b0=document.getElementById('sendBtn');b0.disabled=true;b0.textContent=t('selectAccount');return;}
+ title.textContent=a.name;sub.textContent=s.testMode?'TEST':'';
+ var html='';var th=threadCache[selectedProfile];
+ if(s.testMode)html+='<div class="sysNote">'+escHtml(t('testHistory'))+'</div>';
+ else if(!a.historyConnected)html+='<div class="sysNote">'+escHtml(t('noHistory'))+'</div>';
+ if(th&&th.messages)th.messages.forEach(function(m){
+  html+='<div class="msg'+(m.from==='me'?' me':'')+'">'+escHtml(m.text)
+   +'<span class="st">'+escHtml(fmtTime(m.at))+'</span></div>';});
+ outbox.filter(function(o){return o.profileId===selectedProfile;}).forEach(function(o){
+  html+='<div class="msg me">'+escHtml(o.text)+'<span class="st">'+escHtml(deliveryLabel(o))+'</span></div>';});
+ box.innerHTML=html;box.scrollTop=box.scrollHeight;
+ /* Draft + recipient survive layout/reorder/restart; never overwrite a
+    draft the user is typing in another thread. */
+ if(document.activeElement!==msgEl)msgEl.value=drafts[selectedProfile]||'';
+ msgEl.disabled=false;document.getElementById('commentBtn').disabled=false;
+ var b=document.getElementById('sendBtn');b.disabled=false;b.textContent=t('sendToName')+a.name;}
+function renderControls(s){var g=document.getElementById('controlsList');var html='';
+ (s.accounts||[]).forEach(function(a){var pid=profileIdOf(a);var pend=!!pendingControls[pid];
+  html+='<div class="ctrlRow'+(a.needsAllow?' allow':'')+'"><div class="row">'
+   +'<span class="dot" style="background:'+escHtml(a.color||'#7c5cff')+'"></span>'
+   +'<span class="nm">'+escHtml(a.name)+(a.needsAllow?' — '+escHtml(t('allowNeeded')):'')+'</span>'
+   +'<span class="hint">'+escHtml(t('priority'))+' '+(a.priority+1)+'</span></div>'
+   +'<div class="row" style="margin-top:8px"><span class="'+(a.alwaysAllow?'on':'off')+'">'
+   +escHtml(a.alwaysAllow?t('aaOn'):t('aaOff'))+'</span>'
+   +'<button class="ghost small" data-aa="'+escHtml(pid)+'" '+(pend?'disabled':'')+'>'
+   +escHtml(pend?t('waitingHost'):(a.alwaysAllow?t('turnOff'):t('turnOn')))+'</button>'
+   +'<button class="ghost small" data-up="'+escHtml(pid)+'">↑</button>'
+   +'<button class="ghost small" data-dn="'+escHtml(pid)+'">↓</button>'
+   +(a.needsAllow?'<button class="small" data-approve="'+escHtml(pid)+'">'+escHtml(t('allow'))+'</button>':'')
+   +'</div></div>';});
+ g.innerHTML=html;
+ function byPid(pid){return (lastState.accounts||[]).find(function(x){return profileIdOf(x)===pid;});}
+ g.querySelectorAll('[data-aa]').forEach(function(el){el.onclick=function(){
+  var a=byPid(el.getAttribute('data-aa'));if(a)controlCmd('always-allow',a,{value:!a.alwaysAllow});};});
+ g.querySelectorAll('[data-up]').forEach(function(el){el.onclick=function(){
+  var a=byPid(el.getAttribute('data-up'));if(a)controlCmd('priority',a,{direction:'up'});};});
+ g.querySelectorAll('[data-dn]').forEach(function(el){el.onclick=function(){
+  var a=byPid(el.getAttribute('data-dn'));if(a)controlCmd('priority',a,{direction:'down'});};});
+ g.querySelectorAll('[data-approve]').forEach(function(el){el.onclick=function(){
+  var a=byPid(el.getAttribute('data-approve'));if(a)controlCmd('approve',a,{});};});
+ document.getElementById('results').textContent=(s.recentResults||[]).map(function(r){
+  return r.type+' '+(r.profileId||('#'+r.accountId))+': '+r.status
+   +(r.result&&r.result.error?' ('+r.result.error+')':'');}).join('\\n');}
 function uuid(){return (crypto.randomUUID?crypto.randomUUID():'id-'+Date.now()+'-'+Math.random().toString(16).slice(2));}
-// Idempotency: same id across retries/reconnects — laptop dedupes, no double-send.
-function cmd(type,accountId,payload){var c={id:uuid(),type:type,accountId:accountId,payload:payload||{},createdAt:new Date().toISOString()};
- localStorage.setItem('mm-pending',JSON.stringify(c));return deliver(c);}
-function deliver(c){return api('/api/mirror/command','POST',c).then(function(j){if(!j.error)localStorage.removeItem('mm-pending');hideOffline();refresh();return j;})
- .catch(function(){showOffline();});}
-function resendPending(){try{var c=JSON.parse(localStorage.getItem('mm-pending')||'null');if(c&&c.id)deliver(c);}catch(e){}}
-function sendCmd(type){dismissKeyboard();var a=selectedAccount();var text=document.getElementById('msg').value.trim();
- if(!a){updateComposer();return;} if(!text)return;
- cmd(type,a.id,{text:text}).then(function(){document.getElementById('msg').value='';});}
+// Controls: explicit tap only; UI reflects the change ONLY after the host
+// ack/result returns (pending state shown meanwhile, never optimistic).
+function controlCmd(type,a,payload){var pid=profileIdOf(a);pendingControls[pid]=true;
+ if(lastState)renderControls(lastState);
+ var c={id:uuid(),type:type,accountId:a.id,payload:payload||{},createdAt:new Date().toISOString()};
+ return api('/api/mirror/command','POST',c).then(function(j){
+  delete pendingControls[pid];hideOffline();stateHash='';refresh();return j;})
+ .catch(function(){delete pendingControls[pid];showOffline();
+  if(lastState)renderControls(lastState);});}
+// Messages: pending (offline/queued) -> host-confirmed (receipt) -> done.
+function deliverOutbox(o){var a=(lastState&&lastState.accounts||[]).find(function(x){return profileIdOf(x)===o.profileId;});
+ var c={id:o.id,type:o.type,accountId:a?a.id:o.accountId,payload:{text:o.text},createdAt:o.at};
+ return api('/api/mirror/command','POST',c).then(function(j){
+  if(j.error){o.status='error';}
+  else{o.status='host-confirmed';o.receiptId=j.receiptId;
+   o.status=j.status==='done'?'done':'error';
+   o.sent=!!(j.result&&j.result.sent);o.filled=!!(j.result&&j.result.filled);}
+  saveOutbox();hideOffline();stateHash='';
+  if(o.profileId===selectedProfile)loadThread(o.profileId);
+  refresh();return j;})
+ .catch(function(){o.status='pending';saveOutbox();showOffline();
+  if(lastState)renderChat(lastState);});}
+function resendPending(){outbox.filter(function(o){return o.status==='pending';})
+ .forEach(function(o){deliverOutbox(o);});
+ try{var legacy=JSON.parse(localStorage.getItem('mm-pending')||'null');
+  if(legacy&&legacy.id){localStorage.removeItem('mm-pending');
+   api('/api/mirror/command','POST',legacy).catch(function(){});}}catch(e){}}
+function sendCmd(type){dismissKeyboard();var a=selectedAccount();
+ var text=document.getElementById('msg').value.trim();if(!a||!text)return;
+ var o={id:uuid(),type:type,profileId:selectedProfile,accountId:a.id,
+  threadId:a.threadId||(selectedProfile+':main'),text:text,status:'pending',
+  at:new Date().toISOString()};
+ outbox.push(o);saveOutbox();
+ drafts[selectedProfile]='';saveDrafts();document.getElementById('msg').value='';
+ renderChat(lastState);deliverOutbox(o);}
 setLang(lang);if(S)start();
 </script></body></html>`;
 }
@@ -177,9 +338,25 @@ function createMirror(actions, version, opts = {}) {
   const testMode = !!(opts.testMode || actions.testMode);
   // v1.0.30 TEST mode: isolated inert sample profiles. Real accounts,
   // cookies and tiles are never read or touched in this mode.
+  // v1.0.34: sampleCount (1..100) for preview/benchmark; fixture threads
+  // are clearly TEST data, never presented as real Muse history.
+  const sampleCount = Math.max(1, Math.min(100, Number(opts.sampleCount) || 3));
+  const sampleBase = now();
+  const sampleThreads = {};
   const sample = {
-    accounts: [1,2,3].map(i => ({ id: 9000+i, profileId: 'sample-'+i, name: 'Sample '+i+' (TEST)', color: ['#7c5cff','#22c55e','#f59e0b'][i-1] })),
-    alwaysAllow: [9001], needsAllow: [9002], priorityOrder: [9001,9002,9003],
+    accounts: Array.from({ length: sampleCount }, (_, k) => {
+      const i = k + 1;
+      sampleThreads['sample-' + i] = [
+        { from: 'them', text: 'Sample fixture message for Sample ' + i + ' (TEST)', at: sampleBase - i * 3600000 },
+        { from: 'me', text: 'Fixture reply (TEST)', at: sampleBase - i * 3600000 + 60000 },
+      ];
+      return { id: 9000 + i, profileId: 'sample-' + i, name: 'Sample ' + i + ' (TEST)',
+        color: ['#7c5cff','#22c55e','#f59e0b','#0ea5e9','#ec4899'][k % 5],
+        preview: 'Sample fixture message for Sample ' + i + ' (TEST)',
+        previewAt: sampleBase - i * 3600000, unread: i % 3, historyConnected: true };
+    }),
+    alwaysAllow: [9001], needsAllow: sampleCount >= 2 ? [9002] : [],
+    priorityOrder: Array.from({ length: sampleCount }, (_, k) => 9001 + k),
   };
 
   function newPairingCode() {
@@ -241,16 +418,32 @@ function createMirror(actions, version, opts = {}) {
     const aa = new Set(s.alwaysAllow || []);
     const need = new Set(s.needsAllow || []);
     const order = Array.isArray(s.priorityOrder) ? s.priorityOrder : [];
-    const accounts = (s.accounts || []).map(a => ({
-      id: a.id, profileId: String(a.profileId || ('muse-' + a.id)), name: String(a.name || ('Muse ' + a.id)), color: String(a.color || '#7c5cff'),
-      alwaysAllow: aa.has(a.id), needsAllow: need.has(a.id),
-      priority: order.indexOf(a.id) >= 0 ? order.indexOf(a.id) : 999,
-    })).sort((x, y) => x.priority - y.priority);
-    return {
-      laptopId, userId: sess.userId, version: version || s.version || null, serverTime: now(), testMode,
+    const accounts = (s.accounts || []).map(a => {
+      const profileId = String(a.profileId || ('muse-' + a.id));
+      return {
+        id: a.id, profileId, threadId: String(a.threadId || (profileId + ':main')),
+        name: String(a.name || ('Muse ' + a.id)), color: String(a.color || '#7c5cff'),
+        alwaysAllow: aa.has(a.id), needsAllow: need.has(a.id),
+        priority: order.indexOf(a.id) >= 0 ? order.indexOf(a.id) : 999,
+        // Chat preview/time/unread: null when the desktop has no real chat
+        // integration for this account — never faked. historyConnected
+        // stays false until tile history is actually wired (flagged in UI).
+        preview: a.preview != null ? String(a.preview).slice(0, 160) : null,
+        previewAt: a.previewAt != null ? Number(a.previewAt) : null,
+        unread: a.unread != null ? Number(a.unread) : null,
+        historyConnected: !!a.historyConnected,
+      };
+    }).sort((x, y) => x.priority - y.priority);
+    const body = {
+      laptopId, userId: sess.userId, version: version || s.version || null, testMode,
       accounts, pendingApprovals: accounts.filter(a => a.needsAllow).map(a => a.id),
       recentResults: [...commands.values()].slice(-20).map(c => ({ id: c.id, receiptId: c.receiptId, hostAckAt: c.hostAckAt, type: c.type, accountId: c.accountId, profileId: c.profileId, status: c.status, result: c.result, at: c.at })),
     };
+    // Idle-poll economy: client echoes stateHash; unchanged state returns
+    // a tiny notModified body instead of the full account list.
+    body.stateHash = sha256(JSON.stringify(body)).slice(0, 16);
+    body.serverTime = now();
+    return body;
   }
 
   async function execute(cmd) {
@@ -259,6 +452,13 @@ function createMirror(actions, version, opts = {}) {
       if (cmd.type === 'approve') { sample.needsAllow = sample.needsAllow.filter(x => x !== id); return { ok: true, test: true }; }
       if (cmd.type === 'always-allow') { sample.alwaysAllow = p.value ? [...new Set([...sample.alwaysAllow, id])] : sample.alwaysAllow.filter(x => x !== id); return { ok: true, value: !!p.value, test: true }; }
       if (cmd.type === 'priority') { const i = sample.priorityOrder.indexOf(id); const to = p.direction === 'up' ? i-1 : i+1; if (to >= 0 && to < sample.priorityOrder.length) sample.priorityOrder.splice(to,0,sample.priorityOrder.splice(i,1)[0]); return { ok: true, test: true }; }
+      const pid = 'sample-' + (id - 9000);
+      const text = String(p.text || '').slice(0, 8000);
+      if (text && sampleThreads[pid]) {
+        sampleThreads[pid].push({ from: 'me', text, at: now() });
+        const acc = sample.accounts.find(a => a.id === id);
+        if (acc) { acc.preview = text.slice(0, 160); acc.previewAt = now(); acc.unread = 0; }
+      }
       return { ok: true, test: true, sent: cmd.type === 'message', filled: true };
     }
     switch (cmd.type) {
@@ -306,8 +506,27 @@ function createMirror(actions, version, opts = {}) {
     return { status: 200, body: { id, receiptId: rec.receiptId, hostAckAt: rec.hostAckAt, status: rec.status, result: rec.result, deduped: false } };
   }
 
+  function thread(sess, profileId) {
+    const pid = String(profileId || '');
+    const s = testMode ? sample : (actions.getState() || {});
+    const acc = (s.accounts || []).find(a => String(a.profileId || ('muse-' + a.id)) === pid);
+    if (!acc) return { status: 404, body: { error: 'unknown profileId for this laptop' } };
+    if (testMode) return { status: 200, body: { profileId: pid, threadId: pid + ':main',
+      historyConnected: true, testMode: true, messages: sampleThreads[pid] || [] } };
+    // Real chat history is NOT wired from tiles yet — say so plainly.
+    if (typeof actions.thread === 'function') {
+      const th = actions.thread(acc.id) || {};
+      return { status: 200, body: { profileId: pid, threadId: String(acc.threadId || (pid + ':main')),
+        historyConnected: !!th.historyConnected, testMode: false,
+        messages: Array.isArray(th.messages) ? th.messages.slice(-100) : [] } };
+    }
+    return { status: 200, body: { profileId: pid, threadId: String(acc.threadId || (pid + ':main')),
+      historyConnected: false, testMode: false, messages: [],
+      note: 'chat history not connected yet' } };
+  }
+
   return {
-    laptopId, pair, auth, sanitizedState, command,
+    laptopId, pair, auth, sanitizedState, command, thread,
     pairingCode: () => currentCode,
     newPairingCode: () => { currentCode = newPairingCode(); return currentCode; },
     revoke: token => sessions.delete(sha256(token)),
@@ -359,7 +578,17 @@ function start(port, token, actions, version, opts = {}) {
         }
         const sess = mirror.auth(req);
         if (!sess) return json(res, 401, { error: 'not paired with this laptop — pair again with a fresh code' });
-        if (url.pathname === '/api/mirror/state' && req.method === 'GET') return json(res, 200, mirror.sanitizedState(sess));
+        if (url.pathname === '/api/mirror/state' && req.method === 'GET') {
+          const st = mirror.sanitizedState(sess);
+          if (req.headers['x-state-hash'] && req.headers['x-state-hash'] === st.stateHash) {
+            return json(res, 200, { notModified: true, stateHash: st.stateHash, serverTime: st.serverTime });
+          }
+          return json(res, 200, st);
+        }
+        if (url.pathname === '/api/mirror/thread' && req.method === 'GET') {
+          const r = mirror.thread(sess, url.searchParams.get('profileId'));
+          return json(res, r.status, r.body);
+        }
         if (url.pathname === '/api/mirror/command' && req.method === 'POST') {
           const body = await readBody();
           const r = await mirror.command(body, sess);

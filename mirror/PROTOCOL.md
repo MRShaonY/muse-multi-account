@@ -107,3 +107,21 @@ one-time, expiry, rate limit), hashed sessions, state whitelist/no-leak,
 A/B isolation, toggle/priority/message/comment/approve round-trips on
 inert fixtures, dedupe replay + concurrent, reconnect resume, revoke,
 no-hook honesty, legacy regression. Preview: `node mirror/preview.js`.
+
+## v1.0.34 messaging client
+
+- State accounts add `profileId`, `threadId` (`<profileId>:main`),
+  `preview`, `previewAt`, `unread`, `historyConnected`. Real accounts:
+  preview/time/unread are `null` and `historyConnected:false` until tile
+  chat history is wired — never faked. TEST mode samples carry clearly
+  labelled fixture preview/unread/threads (`sampleCount` 1–100).
+- `GET /api/mirror/thread?profileId=` → `{profileId, threadId,
+  historyConnected, testMode, messages[]}`; real accounts return
+  `historyConnected:false, messages:[]` + note until integration exists.
+- Idle polling: send `x-state-hash: <stateHash from last state>`;
+  unchanged state returns `{notModified:true, stateHash, serverTime}`
+  (78 B) instead of the full list.
+- Client: Chats list + conversation + separate Controls tab (Auto Allow
+  never in chat), per-thread drafts, delivery states
+  pending → host-confirmed → done, controls applied only after host ack.
+  Preview: `mirror/make-preview.js`, benchmark: `mirror/benchmark.js`.
