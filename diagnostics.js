@@ -1,4 +1,4 @@
-// Muse Multi v1.0.28 — diagnostics log sanitizing for auto-upload.
+// Muse Multi v1.0.29 — diagnostics log sanitizing for auto-upload.
 //
 // The user asked (2026-12-14) for the app log to upload itself to his
 // Firebase so the assistant can read it without him relaying lines by
@@ -126,6 +126,12 @@ function buildDiagnosticsDoc({ version, uiVersion, platform, lines, eventSummary
       crashed: !!(t && t.crashed),
       url: sanitizeLogLine(String((t && t.url) || '').split(/[?#]/)[0].slice(0, 120), secrets),
       placeholderMs: Math.max(0, Number(t && t.placeholderMs) || 0),
+      childIndex: Number.isFinite(t && t.childIndex) ? t.childIndex : -1,
+      childrenCount: Math.max(0, Number(t && t.childrenCount) || 0),
+      shellChildIndex: Number.isFinite(t && t.shellChildIndex) ? t.shellChildIndex : -1,
+      scaleFactor: Number.isFinite(t && t.scaleFactor) ? t.scaleFactor : 1,
+      paint: ['ok', 'blank', 'unknown'].includes(t && t.paint) ? t.paint : 'unknown',
+      removeCount: Math.max(0, Number(t && t.removeCount) || 0),
     })) : [],
     // v1.0.23 per-tile RAM: numbers + Muse N labels + shown/hidden only.
     ram: ram && Array.isArray(ram.tiles) ? {

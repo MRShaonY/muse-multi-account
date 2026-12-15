@@ -1,7 +1,17 @@
-# Muse Multi — v1.0.28 (Windows)
+# Muse Multi — v1.0.29 (Windows)
 
 Up to 100 saved Muse accounts in one Windows window, behind one mandatory login. Lite: 1 or 4 shown tiles, other profiles sleep (login kept on disk), per-account Always Allow with 3/4/5-second delay, Always Allow All button, Firebase login + cloud profile sync (optional), per-account usage analysis, Chrome + Mobile Mirror companions, fully automatic updates (download, install and restart by itself, 10s cancel grace), and an account-wide pending-approval finder for cards waiting in another chat.
 
+
+## What's new in v1.0.29
+
+Tile-paint fix (Hermes live v1.0.28: return-to-chat fast and "Term" gone, but ALL 4 shown tiles showed only the shell placeholder "Muse is running in this tile" for over 100 seconds while the logs said loaded/visible/attached — and the watchdog's reattach/repaint never fixed it):
+
+- **Healthy tiles are never reattached again.** The old watchdog removed and re-added every shown tile view every 60 seconds (and on shell load, window events, layout change, settings close, UI swap), toggling visibility each time. On Windows that can kill a child view's paint surface — all 4 tiles blanking together while every check read "healthy" fits exactly. Now a healthy tile is only asserted in place (bounds + visibility). A view is re-added only if truly detached/below the shell, recreated only if missing/crashed (same login partition), and bounds drift is repaired without touching the view hierarchy.
+- **The placeholder test was lying.** Every loaded tile body contained the placeholder text under the native view, and the app detected "placeholder showing" by searching its own page text — always true once loaded, so the placeholder timer grew forever and kept triggering the reattach loop. A loaded tile body is now empty (text only while loading/sleeping/failed), the placeholder timer is real (0 when loaded), and paint is checked properly in the main process with a throttled `capturePage()` thumbnail (`paint=ok/blank/unknown` in the log; a blank capture gets one repaint nudge, never a recreate loop).
+- **Windows paint guards:** native window occlusion calculation disabled (`CalculateNativeWinOcclusion`), white tile background, repaint invalidate after bounds changes, renderer rects clamped as CSS px = DIP (no DPI multiplication, `scaleFactor` logged), and child-order checked in layout.
+- **Evidence in the log:** `[tile-view] state` per shown tile now carries bounds, scaleFactor, childIndex/childrenCount, attached, visible, real placeholderMs, paint state and removeCount — a healthy tile's removeCount must stay frozen.
+- Honest caveat: proven on the VM fake-Muse harness only (composite X screenshot shows the 4 fake page colours painted in the tile areas; muse.ai is proxy-blocked there, and Windows compositor paint cannot be proven in a Linux VM). Real proof is the Hermes regression on the user PC. This build was NOT published by the builder; parent publishes with user permission.
 
 ## What's new in v1.0.28
 

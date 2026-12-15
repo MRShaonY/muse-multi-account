@@ -265,7 +265,12 @@ function tileBodyHtml(id) {
       <div class="err-msg">${vl.error || 'muse.ai did not load. Check your internet connection and try again.'}</div>
       <button data-act="retry">↻ Retry</button></div>`;
   }
-  if (vl.status === 'loaded') return `<div>Muse is running in this tile.</div>`;
+  // v1.0.29: a loaded tile body is EMPTY. The old placeholder text
+  // lived under the native view forever, so the renderer's own
+  // placeholder detection was always true once loaded (placeholderMs
+  // grew past 100s) and fed a recovery loop that kept reattaching
+  // views until they stopped painting. Text only while not loaded.
+  if (vl.status === 'loaded') return '';
   if (vl.status === 'sleeping') return `<div>Sleeping — loads when shown.</div>`;
   return `<div class="spinner"></div><div>Loading Muse…</div>`;
 }
@@ -312,7 +317,7 @@ function renderGrid() {
 // v1.0.23 tile-view recovery: the native WebContentsView must sit exactly
 // over the tile body. Main's old fixed geometry (sidebar/topbar/header
 // constants) drifted from the real CSS, and a view left at zero bounds
-// showed the "Muse is running in this tile." placeholder on a loaded tile
+// showed shell placeholder text on a loaded tile (v1.0.29: loaded body is empty)
 // (user screenshot 2026-12-14). Report every shown tile body's real rect
 // plus placeholder state on render/resize; main positions the views from
 // these rects and its watchdog repairs any drift. Deduped by signature so
@@ -328,8 +333,10 @@ function reportTileRects() {
     if (!body) return;
     const r = body.getBoundingClientRect();
     const vl = loadStateFor(id);
-    const placeholder = vl.status === 'loaded'
-      && /Muse is running in this tile/.test(body.textContent || '');
+    // Real placeholder: shell text is showing because the tile is
+    // NOT loaded yet. A loaded body is empty, so placeholderMs is 0.
+    const placeholder = vl.status !== 'loaded'
+      && !!(body.textContent || '').trim();
     if (placeholder) { if (!placeholderSince[id]) placeholderSince[id] = Date.now(); }
     else delete placeholderSince[id];
     rects.push({
@@ -340,9 +347,8 @@ function reportTileRects() {
       placeholderMs: placeholder ? Date.now() - placeholderSince[id] : 0,
     });
   });
-  // v1.0.28: placeholder age is part of the signature (bucketed) —
-  // the old dedupe excluded placeholderMs, so main only ever saw ~0
-  // and the watchdog could not tell a placeholder exposed >5s.
+  // placeholder age bucketed in the signature (v1.0.29: only ever
+  // non-zero while loading/sleeping/failed — loaded body is empty).
   const sig = rects.map(r => [r.id, r.x, r.y, r.width, r.height, r.status,
     r.placeholder, r.placeholderMs > 5000 ? 'ph5' : 'ph0'].join(':')).join('|');
   if (sig === lastTileRectSig) return;

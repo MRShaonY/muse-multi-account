@@ -1,11 +1,17 @@
-// Muse Multi v1.0.28 — Windows Electron app.
+// Muse Multi v1.0.29 — Windows Electron app.
 // One isolated WebContentsView per Muse account, each with its own session
 // partition persist:muse-<id>. Logins live in the partition (Electron
 // userData), NOT in the app folder, so updating the app never logs anyone out.
 // Partition rule (NEVER break it): an existing account keeps its
 // persist:muse-<id> forever. Renaming a partition logs that account out.
 'use strict';
-const { app, BrowserWindow, WebContentsView, ipcMain, net, session, Notification, dialog, safeStorage, clipboard, powerMonitor } = require('electron');
+const { app, BrowserWindow, WebContentsView, ipcMain, net, session, screen, Notification, dialog, safeStorage, clipboard, powerMonitor } = require('electron');
+// v1.0.29 tile-paint fix (Hermes v1.0.28: ALL 4 tiles showed the shell
+// placeholder while logs said loaded/visible/attached): Windows native
+// window occlusion can stop a WebContentsView painting when another
+// window covers it. Disable that calculation before ready so shown
+// tiles keep painting (background throttling is already off per view).
+try { app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion'); } catch {}
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
@@ -340,7 +346,10 @@ let rendererTileRects = new Map(); // id -> {x,y,width,height,status,placeholder
 let expectedTileViews = new Map(); // id -> {bounds, visible}
 let tileViewWatchdogTimer = null;
 let tileRecoverLogAt = {}; // id -> last [tile-view] recover log (throttle)
-let tileRepaintAt = {}; // id -> last silent repaint nudge
+let tilePaintState = {}; // id -> { paint:'ok'|'blank'|'unknown', at } capturePage check (v1.0.29)
+let tilePaintCheckAt = {}; // id -> last capturePage paint check
+let tilePaintInFlight = new Set();
+let tileRemoveCounts = {}; // id -> removeChildView count (reattach/recreate/sleep); healthy shown tile must not grow
 let bottomNavLabelsLogged = new Set(); // id+labels signature, once per distinct set
 let autoFocusedForAllow = {}; // id -> { layout } — the layout the app itself
 // replaced when it auto-brought this tile to the front for an Allow
@@ -1544,9 +1553,8 @@ async function wakeHiddenAccount(id, reason) {
 // or a stale report after a resize the renderer has not caught up with).
 function expectedTileBounds(id, idx, cols, rows, w, h) {
   const r = rendererTileRects.get(id);
-  if (r && Date.now() - r.at < 30000 && r.width >= 80 && r.height >= 80
-      && r.x >= 0 && r.y >= 0 && r.x + r.width <= w + 2 && r.y + r.height <= h + 2) {
-    return { x: r.x, y: r.y, width: r.width, height: r.height };
+  if (r && Date.now() - r.at < 30000 && r.width >= 80 && r.height >= 80) {
+    return clampBoundsToContent(r, w, h); // CSS px = DIP; clamp, never scale
   }
   const cw = Math.floor((w - SIDEBAR_W) / cols);
   const ch = Math.floor((h - TOPBAR_H) / rows);
@@ -1564,6 +1572,106 @@ function boundsDrifted(actual, expected) {
   return Math.abs(actual.x - expected.x) > 1 || Math.abs(actual.y - expected.y) > 1
     || Math.abs(actual.width - expected.width) > 1
     || Math.abs(actual.height - expected.height) > 1;
+}
+// v1.0.29: renderer rects are CSS px = DIP (same units as
+// win.getContentSize / view.setBounds). Never multiply by DPR; just
+// clamp inside the content area and log scaleFactor for evidence.
+function clampBoundsToContent(b, w, h) {
+  const width = Math.max(0, Math.min(Math.round(b.width) || 0, w));
+  const height = Math.max(0, Math.min(Math.round(b.height) || 0, h));
+  return {
+    x: Math.max(0, Math.min(Math.round(b.x) || 0, Math.max(0, w - width))),
+    y: Math.max(0, Math.min(Math.round(b.y) || 0, Math.max(0, h - height))),
+    width, height,
+  };
+}
+function displayScaleFactor() {
+  try {
+    if (win && screen && screen.getDisplayMatching) {
+      return screen.getDisplayMatching(win.getBounds()).scaleFactor || 1;
+    }
+  } catch {}
+  return 1;
+}
+function contentChildren() {
+  try { return (win && win.contentView && win.contentView.children) || []; } catch { return []; }
+}
+function shellChildIndex() {
+  const kids = contentChildren();
+  const i = kids.findIndex(v => v && win && v.webContents === win.webContents);
+  return i;
+}
+function viewChildIndex(view) { return view ? contentChildren().indexOf(view) : -1; }
+function viewActuallyVisible(view, id) {
+  try {
+    if (view && typeof view.getVisible === 'function') return !!view.getVisible();
+  } catch {}
+  const e = expectedTileViews.get(id);
+  return !!(e && e.visible);
+}
+// Assert bounds+visibility for one view WITHOUT remove/add and without
+// a visibility toggle when nothing changed. v1.0.28 removed+re-added
+// every shown view every 60s ('watchdog-repaint') plus on shell-load /
+// enter-app / window events / layout / settings / ui-swap, toggling
+// setVisible(false)->bounds-1->bounds->true each time; on Windows that
+// can lose the child view's compositor surface, so all 4 tiles sat on
+// the shell placeholder while every invariant read healthy. A healthy
+// tile is now only ever asserted, never reattached.
+function assertTileView(id, view, bounds, visible) {
+  if (!view) return false;
+  let changed = false;
+  let actual = null;
+  try { actual = view.getBounds(); } catch {}
+  if (boundsDrifted(actual, bounds)) {
+    try { view.setBounds(bounds); changed = true; } catch {}
+  }
+  // Electron 32 View has no getVisible(): track asserted visibility.
+  // Re-assert the SAME value when bounds had to be repaired (drift may
+  // have come with an external hide); never toggle false->true on a
+  // healthy tile.
+  const expectedEntry = expectedTileViews.get(id);
+  if (changed || !expectedEntry || expectedEntry.visible !== visible) {
+    try { view.setVisible(visible); changed = true; } catch {}
+  }
+  expectedTileViews.set(id, { bounds, visible });
+  try { view.webContents.setBackgroundThrottling(false); } catch {}
+  if (changed && visible) {
+    try { if (view.webContents.invalidate) view.webContents.invalidate(); } catch {}
+  }
+  return changed;
+}
+// Z-order: in Electron 32 the shell webContents is NOT a child of
+// win.contentView (VM-proven v1.0.29: children = tile views only,
+// shellIndex=-1) — child views composite above the shell by
+// construction, so a placeholder showing through means the view did
+// not paint / was hidden / zero-bounds, not z-order vs the shell.
+// This guard stays for the case a shell/other view ever does appear
+// above a shown tile: re-add ONLY that tile, once, log childIndex
+// before/after. Tiles below a hidden offscreen view are fine
+// (off-window, cannot cover) and are left alone — re-adding on every
+// hidden wake was the v1.0.28 bug.
+function ensureShownTilesTopmost(reason) {
+  if (!win || !loggedIn || settingsOpen) return;
+  const shellIdx = shellChildIndex();
+  if (shellIdx < 0) return;
+  for (const id of visibleIds()) {
+    const view = views.get(id);
+    if (!view) continue;
+    const before = viewChildIndex(view);
+    if (before < 0 || before > shellIdx) continue; // detached handled by watchdog; above shell = fine
+    tileRemoveCounts[id] = (tileRemoveCounts[id] || 0) + 1;
+    try { win.contentView.removeChildView(view); } catch {}
+    try { win.contentView.addChildView(view); } catch {}
+    const entry = expectedTileViews.get(id);
+    if (entry && entry.visible) {
+      try { view.setBounds(entry.bounds); } catch {}
+      try { view.setVisible(true); } catch {}
+      try { if (view.webContents.invalidate) view.webContents.invalidate(); } catch {}
+    }
+    logEvent('tile-view', id,
+      `z-order fix Muse ${id} (${reason || 'layout'}): childIndex ${before} -> ${viewChildIndex(view)}`
+      + ` of ${contentChildren().length} (shell at ${shellChildIndex()}); shown tile was below the shell`);
+  }
 }
 function layoutViews(opts) {
   if (!win) return;
@@ -1591,17 +1699,13 @@ function layoutViews(opts) {
     if (idx === -1 && loggedIn && alwaysAllow.has(acc.id)
         && liteAwakeHidden.has(acc.id)
         && st !== 'failed' && st !== 'sleeping') {
-      try { v.setVisible(true); } catch {}
-      try { v.setBounds(HIDDEN_OFFSCREEN_BOUNDS); } catch {}
+      assertTileView(acc.id, v, HIDDEN_OFFSCREEN_BOUNDS, true);
       expectedTileViews.set(acc.id, { bounds: HIDDEN_OFFSCREEN_BOUNDS, visible: true, hidden: true });
-      try { v.webContents.setBackgroundThrottling(false); } catch {}
       continue;
     }
     if (idx === -1 || settingsOpen || !loggedIn || st === 'failed' || st === 'sleeping') {
       const zero = { x: 0, y: 0, width: 0, height: 0 };
-      try { v.setBounds(zero); } catch {}
-      try { v.setVisible(false); } catch {}
-      expectedTileViews.set(acc.id, { bounds: zero, visible: false });
+      assertTileView(acc.id, v, zero, false);
       // v1.0.14 background requirement: a SHOWN tile keeps detecting and
       // auto-allowing while the app window is minimized, fully covered
       // by another app, or unfocused — and while Settings is open (the
@@ -1615,32 +1719,44 @@ function layoutViews(opts) {
       try { v.webContents.setBackgroundThrottling(false); } catch {}
       continue;
     }
-    const bounds = expectedTileBounds(acc.id, idx, cols, rows, w, h);
-    try { v.setVisible(true); } catch {}
-    try { v.setBounds(bounds); } catch {}
-    expectedTileViews.set(acc.id, { bounds, visible: true });
-    try { v.webContents.setBackgroundThrottling(false); } catch {}
+    const bounds = clampBoundsToContent(expectedTileBounds(acc.id, idx, cols, rows, w, h), w, h);
+    assertTileView(acc.id, v, bounds, true);
   }
+  ensureShownTilesTopmost('layout');
   if (!opts || opts.push !== false) pushState();
 }
 
-// v1.0.23 tile-view recovery, extended v1.0.28 (Hermes live v1.0.27:
-// 3 shown tiles reported Loaded while the window capture showed the
-// "Muse is running in this tile." placeholder). Root cause: the old
-// watchdog only repaired BOUNDS DRIFT vs the last asserted bounds —
-// when layout had asserted zero/invisible (or the view was detached /
-// crashed / on an error page) expected == actual, so it did nothing
-// and merely re-asserted setVisible(true). The renderer also deduped
-// tile-rect reports without placeholderMs, so main never saw the
-// placeholder age. Now the watchdog verifies every shown tile
-// actually painted: view exists + attached to the window, bounds
-// correct and non-zero, visible asserted, webContents alive (not
-// crashed/destroyed), URL is muse.ai (not an error page). A
-// placeholder exposed >5s, or any broken invariant, recreates /
-// reattaches the view and reloads the verified last-good URL.
-// [tile-view] state is logged per shown tile (account, bounds,
-// visible, URL host/path only, crashed) on change and at least
-// every 60s, and rides in the diagnostics doc (tileViews).
+// v1.0.29 tile-paint fix (Hermes live v1.0.28: ALL 4 shown tiles sat on
+// the shell placeholder "Muse is running in this tile" for >100s while
+// logs said loaded/visible/attached and watchdog reattach/repaint did
+// nothing; tiles DID paint in the v1.0.21 screenshot). Two root causes
+// in v1.0.28 code:
+//  (1) Periodic/force reattach: 'watchdog-repaint' every 60s plus
+//      recoverAllTileViews(forceRepaint=true) on shell-load/enter-app/
+//      window events/layout/settings/ui-swap removed+re-added every
+//      shown WebContentsView and toggled setVisible(false)->bounds-1->
+//      bounds->true. On Windows remove/add of a child view can lose its
+//      compositor surface/paint. REMOVED entirely: a healthy shown tile
+//      is only asserted (bounds+visible, invalidate on change). Reattach
+//      happens only when truly detached or below the shell in z-order;
+//      recreate only when missing/crashed; zero-bounds/drift/invisible
+//      are fixed by asserting bounds+visibility, never remove/add.
+//  (2) Bogus placeholder detection: the renderer rendered the
+//      placeholder text in every loaded tile body (under the native
+//      view) and detected "placeholder exposed" by searching its own
+//      DOM text — always true once loaded, so placeholderMs grew
+//      forever (>100s in Hermes logs) and fed the recovery loop. Now a
+//      loaded tile body is EMPTY; placeholder/loading text exists only
+//      while loading/sleeping/failed, so placeholderMs is real (0 when
+//      loaded). Paint is verified in main instead: throttled
+//      webContents.capturePage() thumbnail blank-check (paint=ok/blank/
+//      unknown; capture failure = unknown, never a recreate loop) plus
+//      child-order/bounds invariants. Honest limit: capturePage proves
+//      the webContents rendered, not that the Windows compositor put it
+//      on screen — z-order/bounds/visible are the on-screen invariants.
+// [tile-view] state logs per shown tile: bounds, scaleFactor,
+// childIndex/childrenCount, attached, visible, placeholderMs (real),
+// paint. Same fields ride in diagnostics (tileViews).
 let tileViewStateLogAt = {}; // id -> last [tile-view] state log
 let tileViewStateSig = {}; // id -> last logged state signature
 let tileBadUrlReloads = {}; // id -> { count, at } watchdog reload cap (no loop)
@@ -1651,36 +1767,40 @@ function tileViewState(id) {
   let bounds = null;
   let url = '';
   let destroyed = !view;
-  let attached = false;
   if (view) {
     try { bounds = view.getBounds(); } catch {}
     try { destroyed = !view.webContents || view.webContents.isDestroyed(); } catch { destroyed = true; }
     try { url = destroyed ? '' : (view.webContents.getURL() || ''); } catch {}
-    try {
-      attached = !!(win && win.contentView && win.contentView.children
-        && win.contentView.children.includes(view));
-    } catch {}
   }
-  const expectedEntry = expectedTileViews.get(id);
+  const childIndex = viewChildIndex(view);
+  const paint = tilePaintState[id] || null;
   return {
     id,
     label: `Muse ${id}`,
     status: st.status,
     bounds,
-    visible: !!(expectedEntry && expectedEntry.visible),
-    attached,
+    visible: view ? viewActuallyVisible(view, id) : false,
+    attached: childIndex >= 0,
     crashed: destroyed,
     url: urlHostPath(url),
     urlGood: isGoodMuseUrl(url),
     placeholderMs: rect ? Math.round(rect.placeholderMs || 0) : 0,
     placeholder: !!(rect && rect.placeholder),
     loadedMs: st.status === 'loaded' && st.loadedAt ? Date.now() - st.loadedAt : 0,
+    childIndex,
+    childrenCount: contentChildren().length,
+    shellChildIndex: shellChildIndex(),
+    scaleFactor: displayScaleFactor(),
+    paint: paint ? paint.paint : 'unknown',
+    paintAt: paint ? paint.at : null,
+    removeCount: tileRemoveCounts[id] || 0,
   };
 }
 function logTileViewState(id, force) {
   const t = tileViewState(id);
   const b = t.bounds ? `${t.bounds.x},${t.bounds.y} ${t.bounds.width}x${t.bounds.height}` : 'none';
-  const sig = [t.status, b, t.visible, t.attached, t.crashed, t.url].join('|');
+  const sig = [t.status, b, t.visible, t.attached, t.crashed, t.url,
+    t.childIndex, t.childrenCount, t.scaleFactor, t.paint].join('|');
   const now = Date.now();
   if (!force && tileViewStateSig[id] === sig && now - (tileViewStateLogAt[id] || 0) < 60000) return t;
   tileViewStateSig[id] = sig;
@@ -1688,6 +1808,8 @@ function logTileViewState(id, force) {
   logEvent('tile-view', id,
     `state Muse ${id}: status=${t.status} bounds=${b} visible=${t.visible ? 'yes' : 'no'}`
     + ` attached=${t.attached ? 'yes' : 'no'} crashed=${t.crashed ? 'yes' : 'no'}`
+    + ` childIndex=${t.childIndex}/${t.childrenCount} shellIndex=${t.shellChildIndex}`
+    + ` scaleFactor=${t.scaleFactor} paint=${t.paint} removeCount=${t.removeCount}`
     + ` url=${t.url || '(none)'} placeholderMs=${t.placeholderMs}`);
   return t;
 }
@@ -1698,20 +1820,29 @@ function tileViewProblems(id, t) {
   const [w, h] = win.getContentSize();
   const ids = visibleIds();
   const { cols, rows } = gridDims(ids.length);
-  const expected = expectedTileBounds(id, ids.indexOf(id), cols, rows, w, h);
+  const expected = clampBoundsToContent(
+    expectedTileBounds(id, ids.indexOf(id), cols, rows, w, h), w, h);
   if (!views.has(id)) problems.push('no-view');
   if (t.crashed) problems.push('crashed-or-destroyed');
   if (views.has(id) && !t.attached) problems.push('detached');
+  if (t.attached && t.shellChildIndex >= 0 && t.childIndex < t.shellChildIndex) {
+    problems.push('below-shell');
+  }
   if (!t.bounds || t.bounds.width < 80 || t.bounds.height < 80) problems.push('zero-bounds');
   else if (boundsDrifted(t.bounds, expected)) problems.push('bounds-drift');
   if (!t.visible) problems.push('not-visible');
   if (t.status === 'loaded' && !t.urlGood) problems.push('error-url');
   if (t.status === 'failed' && !t.urlGood) problems.push('failed-error-url');
-  const placeholderExposed = t.placeholder && t.placeholderMs > 5000 && t.loadedMs > 5000;
-  if (placeholderExposed && problems.length) problems.push('placeholder-exposed');
+  // v1.0.29: placeholder text no longer exists on a loaded tile, so it
+  // is never a recovery trigger (that was the v1.0.28 loop).
   return problems;
 }
-function recoverTileView(id, reason, forceRepaint, opts) {
+// forceRepaint is accepted for call-site compatibility and IGNORED:
+// v1.0.29 never force-reattaches a healthy tile (see header). Only a
+// truly detached/below-shell view is re-added (once, that view only),
+// only a missing/crashed view is recreated (same partition), and
+// bounds/visibility problems are asserted in place.
+function recoverTileView(id, reason, _forceRepaintIgnored, opts) {
   if (!win || !loggedIn || settingsOpen) return false;
   if (!visibleIds().includes(id)) return false;
   const o = opts || {};
@@ -1719,27 +1850,33 @@ function recoverTileView(id, reason, forceRepaint, opts) {
   const st = viewLoadState(id);
   const t = tileViewState(id);
   const problems = o.problems || tileViewProblems(id, t);
-  const placeholderExposed = t.placeholder && t.placeholderMs > 5000 && t.loadedMs > 5000;
-  const hardProblems = problems.filter(x => x !== 'placeholder-exposed');
-  if (!hardProblems.length && !forceRepaint && !placeholderExposed) {
+  const [w, h] = win.getContentSize();
+  const ids = visibleIds();
+  const { cols, rows } = gridDims(ids.length);
+  const expected = clampBoundsToContent(
+    expectedTileBounds(id, ids.indexOf(id), cols, rows, w, h), w, h);
+  if (!problems.length) {
+    // Healthy: assert bounds+visible only. No remove/add, no
+    // visibility toggle, no bounds-1 dance.
     const view = views.get(id);
-    if (view) { try { view.setVisible(true); } catch {} }
+    if (view) {
+      assertTileView(id, view, expected, true);
+      ensureShownTilesTopmost(reason || 'assert');
+    }
     return false;
   }
-  // A genuinely failed tile shows its error + Retry overlay (not the
-  // placeholder). Only an error-page URL gets a watchdog reload of
-  // last-good/home, capped so a dead network cannot loop.
+  // A genuinely failed tile shows its error + Retry overlay. Only an
+  // error-page URL gets a watchdog reload of last-good/home, capped so
+  // a dead network cannot loop.
   if (st.status === 'failed' && !problems.includes('failed-error-url')
       && !problems.includes('crashed-or-destroyed') && !problems.includes('no-view')) {
     return false;
   }
   if (st.status === 'sleeping' && !problems.includes('no-view')) return false;
-  const [w, h] = win.getContentSize();
-  const ids = visibleIds();
-  const { cols, rows } = gridDims(ids.length);
-  const expected = expectedTileBounds(id, ids.indexOf(id), cols, rows, w, h);
   const needsRecreate = problems.includes('no-view')
     || problems.includes('crashed-or-destroyed');
+  const needsReattach = !needsRecreate
+    && (problems.includes('detached') || problems.includes('below-shell'));
   const needsReload = needsRecreate || problems.includes('error-url')
     || problems.includes('failed-error-url');
   if (needsReload && st.status !== 'loading') {
@@ -1759,6 +1896,8 @@ function recoverTileView(id, reason, forceRepaint, opts) {
   const wasFocused = (() => {
     try { return !!(view && view.webContents && view.webContents.isFocused()); } catch { return false; }
   })();
+  const childBefore = t.childIndex;
+  let action = 'bounds+visibility asserted in place (no reattach)';
   if (needsRecreate) {
     // Recreate the native view in the SAME partition (login kept);
     // partition names never change.
@@ -1766,55 +1905,103 @@ function recoverTileView(id, reason, forceRepaint, opts) {
     removeView(id);
     view = ensureView(acc);
     if (savedRect) rendererTileRects.set(id, savedRect);
-  } else if (view) {
-    // Reattach: remove + add puts the view back on top of the shell
-    // (z-order loss after shell reload/hot-swap shows the placeholder
-    // even with correct bounds).
+    action = 'view recreated in same partition';
+  } else if (needsReattach && view) {
+    tileRemoveCounts[id] = (tileRemoveCounts[id] || 0) + 1;
     try { win.contentView.removeChildView(view); } catch {}
     try { win.contentView.addChildView(view); } catch {}
+    action = `view reattached once (childIndex ${childBefore} -> ${viewChildIndex(view)})`;
   }
   if (!view) return false;
-  try { view.setVisible(false); } catch {}
-  try { view.setBounds({ ...expected, height: Math.max(1, expected.height - 1) }); } catch {}
-  try { view.setBounds(expected); } catch {}
-  try { view.setVisible(true); } catch {}
-  expectedTileViews.set(id, { bounds: expected, visible: true });
-  try { view.webContents.setBackgroundThrottling(false); } catch {}
-  if (wasFocused) {
+  // Force the assert after recreate/reattach (fresh view starts hidden);
+  // for in-place repair this only touches what actually drifted.
+  if (needsRecreate || needsReattach) expectedTileViews.delete(id);
+  assertTileView(id, view, expected, true);
+  try { if (view.webContents.invalidate) view.webContents.invalidate(); } catch {}
+  if (wasFocused && (needsRecreate || needsReattach)) {
     try { win.webContents.focus(); } catch {}
     try { view.webContents.focus(); } catch {}
   }
-  tileRepaintAt[id] = Date.now();
   if (needsReload && st.status !== 'loading' && !navLocks.has(id)) {
     beginTileLoad(id, lastGoodOrHome(id),
       { kind: 'return', timeoutMs: RETURN_TIMEOUT_MS });
   }
-  if (hardProblems.length) {
-    const now = Date.now();
-    if (now - (tileRecoverLogAt[id] || 0) > 5000) {
-      tileRecoverLogAt[id] = now;
-      recordEvent('tile_view_recovered', id, String(reason || 'watchdog').slice(0, 40));
-      logEvent('tile-view', id,
-        `recover Muse ${id} (${reason || 'watchdog'}): problems=[${problems.join(',') || 'placeholder'}]`
-        + ` bounds ${t.bounds ? `${t.bounds.x},${t.bounds.y} ${t.bounds.width}x${t.bounds.height}` : 'none'}`
-        + ` -> ${expected.x},${expected.y} ${expected.width}x${expected.height},`
-        + ` ${needsRecreate ? 'view recreated in same partition, ' : 'view reattached, '}setVisible(true)`
-        + `${needsReload ? `, reloading ${urlHostPath(lastGoodOrHome(id))}` : ''}`
-        + `${placeholderExposed ? ', placeholder was exposed on a loaded tile' : ''}`);
-    }
-    logTileViewState(id, true);
-    return true;
+  const now = Date.now();
+  if (now - (tileRecoverLogAt[id] || 0) > 5000) {
+    tileRecoverLogAt[id] = now;
+    recordEvent('tile_view_recovered', id, String(reason || 'watchdog').slice(0, 40));
+    logEvent('tile-view', id,
+      `recover Muse ${id} (${reason || 'watchdog'}): problems=[${problems.join(',')}]`
+      + ` bounds ${t.bounds ? `${t.bounds.x},${t.bounds.y} ${t.bounds.width}x${t.bounds.height}` : 'none'}`
+      + ` -> ${expected.x},${expected.y} ${expected.width}x${expected.height}, ${action}`
+      + `${needsReload ? `, reloading ${urlHostPath(lastGoodOrHome(id))}` : ''}`);
   }
-  return false;
+  logTileViewState(id, true);
+  return true;
 }
-function recoverAllTileViews(reason, forceRepaint) {
+function recoverAllTileViews(reason, _forceRepaintIgnored) {
   if (!loggedIn) return;
   layoutViews({ push: false });
-  for (const id of visibleIds()) recoverTileView(id, reason, forceRepaint);
+  for (const id of visibleIds()) recoverTileView(id, reason, false);
 }
-// Watchdog: every 10s verify each shown tile actually painted (see
-// tileViewProblems). Healthy tiles get a silent repaint/reattach
-// nudge at most once a minute; broken invariants recover at once.
+// Paint verification (v1.0.29): throttled capturePage thumbnail of each
+// shown loaded tile. Blank = uniform near-white/near-black/transparent
+// thumbnail (a solid-colour page is painted, not blank). A blank or
+// failed capture NEVER recreates/reattaches in a loop — blank gets one
+// invalidate nudge, failure is paint=unknown.
+const TILE_PAINT_CHECK_MS = Number(process.env.MUSE_MULTI_PAINT_CHECK_MS) || 30000;
+async function checkTilePaint(id, force) {
+  if (!win || !loggedIn || settingsOpen) return 'unknown';
+  if (!visibleIds().includes(id)) return 'unknown';
+  const view = views.get(id);
+  const st = viewLoadState(id);
+  if (!view || st.status !== 'loaded' || tilePaintInFlight.has(id)) return 'unknown';
+  try { if (win.isMinimized() || !win.isVisible()) return 'unknown'; } catch {}
+  const now = Date.now();
+  if (!force && now - (tilePaintCheckAt[id] || 0) < TILE_PAINT_CHECK_MS) {
+    return (tilePaintState[id] || {}).paint || 'unknown';
+  }
+  tilePaintCheckAt[id] = now;
+  tilePaintInFlight.add(id);
+  let paint = 'unknown';
+  try {
+    const img = await view.webContents.capturePage();
+    const thumb = img && !img.isEmpty() ? img.resize({ width: 64 }) : null;
+    const bmp = thumb && !thumb.isEmpty() ? thumb.toBitmap() : null; // BGRA
+    if (bmp && bmp.length >= 16) {
+      let min = 255; let max = 0; let sum = 0; let n = 0; let alpha = 0;
+      for (let i = 0; i + 3 < bmp.length; i += 16) { // every 4th pixel
+        const lum = (bmp[i] + bmp[i + 1] + bmp[i + 2]) / 3;
+        if (lum < min) min = lum;
+        if (lum > max) max = lum;
+        sum += lum; alpha += bmp[i + 3]; n++;
+      }
+      const mean = n ? sum / n : 0;
+      const uniform = (max - min) < 8;
+      paint = (uniform && (mean > 247 || mean < 8 || (n && alpha / n < 8)))
+        ? 'blank' : 'ok';
+    }
+  } catch { paint = 'unknown'; }
+  tilePaintInFlight.delete(id);
+  const prev = (tilePaintState[id] || {}).paint;
+  tilePaintState[id] = { paint, at: new Date().toISOString() };
+  if (paint === 'blank') {
+    try { if (view.webContents.invalidate) view.webContents.invalidate(); } catch {}
+  }
+  if (prev !== paint || force) {
+    const t = tileViewState(id);
+    logEvent('tile-view', id,
+      `paint Muse ${id}: paint=${paint} childIndex=${t.childIndex}/${t.childrenCount}`
+      + ` scaleFactor=${t.scaleFactor} bounds=${t.bounds ? `${t.bounds.x},${t.bounds.y} ${t.bounds.width}x${t.bounds.height}` : 'none'}`
+      + ` placeholderMs=${t.placeholderMs} removeCount=${t.removeCount}`
+      + `${paint === 'blank' ? ' — invalidate nudge only, no recreate loop' : ''}`);
+  }
+  return paint;
+}
+// Watchdog: every 10s verify each shown tile's invariants (attached,
+// above shell, bounds, visible, alive, muse.ai URL) and repair only
+// what is actually broken. Healthy tiles are asserted in place —
+// NO periodic reattach/repaint (that was the v1.0.28 paint killer).
 const TILE_WATCHDOG_MS = Number(process.env.MUSE_MULTI_TILE_WATCHDOG_MS) || 10000;
 function startTileViewWatchdog() {
   if (tileViewWatchdogTimer) return;
@@ -1824,13 +2011,10 @@ function startTileViewWatchdog() {
       const t = logTileViewState(id, false);
       const problems = tileViewProblems(id, t);
       if (problems.length) {
-        recoverTileView(id, 'watchdog', true, { problems });
-      } else if (t.status === 'loaded' && t.loadedMs > 5000
-          && Date.now() - (tileRepaintAt[id] || 0) > 60000) {
-        recoverTileView(id, 'watchdog-repaint', true, { problems: [] });
+        recoverTileView(id, 'watchdog', false, { problems });
       } else {
-        const view = views.get(id);
-        if (view) { try { view.setVisible(true); } catch {} }
+        recoverTileView(id, 'watchdog-assert', false, { problems: [] });
+        if (t.status === 'loaded' && t.loadedMs > 5000) checkTilePaint(id, false);
       }
     }
   }, TILE_WATCHDOG_MS);
@@ -1854,7 +2038,7 @@ function ensureView(acc) {
     // for shown tiles and re-enables throttling only for hidden ones.
     webPreferences: { backgroundThrottling: false, contextIsolation: true, partition: acc.partition, preload: path.join(__dirname, 'preload-allow.js') },
   });
-  try { view.setBackgroundColor('#0f1115'); } catch {} // dark until first paint, no white flash
+  try { view.setBackgroundColor('#ffffff'); } catch {} // v1.0.29 white tile background (muse.ai is light; no dark placeholder surface)
   // Simple load tracking (v1.0.2 model): the view is already on screen;
   // did-finish-load just flips the pill to Loaded. A failed tile stays
   // failed until Retry (did-start-loading never resurrects it).
@@ -1944,6 +2128,8 @@ function ensureView(acc) {
 function removeView(id) {
   const view = views.get(id);
   if (!view) return;
+  tileRemoveCounts[id] = (tileRemoveCounts[id] || 0) + 1;
+  delete tilePaintState[id];
   try { win.contentView.removeChildView(view); view.webContents.destroy(); } catch {}
   views.delete(id);
   rendererTileRects.delete(id);
@@ -2083,7 +2269,7 @@ function onShellReady() {
   if (win) win.webContents.send('ui-updated', lastUiUpdate);
   pushState();
   layoutViews();
-  setTimeout(() => recoverAllTileViews('ui-swap', true), 500); // v1.0.23 shell swap must not strand tiles
+  setTimeout(() => recoverAllTileViews('ui-swap'), 500); // v1.0.23 shell swap must not strand tiles
 }
 async function checkUiUpdate(reason) {
   if (!instantUiUpdates || uiCheckInFlight) return;
@@ -2137,7 +2323,7 @@ function enterApp(enterReason) {
   ensureHiddenAlwaysAllowViews('enter-app');
   // Update-restart / first entry: re-assert every shown tile once the
   // renderer has reported rects, so no tile sits on its placeholder.
-  setTimeout(() => recoverAllTileViews('enter-app', true), 1500);
+  setTimeout(() => recoverAllTileViews('enter-app'), 1500);
   startDiagnosticsTimer();
   // v1.0.23: diagnostics upload on every app entry (login, resume,
   // update restart), forced past debounce/change-hash; version-change
@@ -2228,7 +2414,7 @@ function createWindow() {
   win.on('resize', layoutViews);
   // v1.0.23: window state changes are classic view-drift moments.
   for (const ev of ['maximize', 'unmaximize', 'restore', 'show']) {
-    win.on(ev, () => setTimeout(() => recoverAllTileViews(`window-${ev}`, true), 300));
+    win.on(ev, () => setTimeout(() => recoverAllTileViews(`window-${ev}`), 300));
   }
   win.on('focus', () => {
     maybeCheckUpdatesOnFocus(); // v1.0.17
@@ -2258,7 +2444,7 @@ function createWindow() {
   if (resumeMeta) { tryResumeAfterUpdate(resumeMeta); }
   // First state push once the renderer is up, so the login gate renders
   // with the right mode (create vs log in, Firebase vs local) and theme.
-  win.webContents.on('did-finish-load', () => { pushState(); layoutViews(); setTimeout(() => recoverAllTileViews('shell-load', true), 500); });
+  win.webContents.on('did-finish-load', () => { pushState(); layoutViews(); setTimeout(() => recoverAllTileViews('shell-load'), 500); });
   win.webContents.on('did-fail-load', (_e, code, desc, _url, isMainFrame) => {
     if (!isMainFrame) return;
     if (shellAckWait) { rollbackShell(`UI ${shellAckWait.version} shell failed to load (${desc || code})`); return; }
@@ -4209,7 +4395,7 @@ async function returnTileToOriginal(id, original, logType, lockToken) {
   if (lockToken && navLocks.get(id) !== lockToken && !ownToken) return false;
   try {
     let state = await pageState(id);
-    if (isChatState(state, target)) { recoverTileView(id, 'return', true); return true; }
+    if (isChatState(state, target)) { recoverTileView(id, 'return'); return true; }
     const deadline = Date.now() + RETURN_TIMEOUT_MS;
     const left = () => Math.max(0, deadline - Date.now());
     // Bottom-nav chat only helps from a real Muse page; from an error
@@ -4219,7 +4405,7 @@ async function returnTileToOriginal(id, original, logType, lockToken) {
       if (viaChat.ok) {
         logEvent(type, id, `${name}: returning via bottom-nav chat button (${viaChat.mode}${viaChat.label ? ` "${viaChat.label}"` : ''})`);
         state = await waitForChatReturn(id, target, Math.min(3000, left()), 900);
-        if (isChatState(state, target)) { recoverTileView(id, 'return', true); return true; }
+        if (isChatState(state, target)) { recoverTileView(id, 'return'); return true; }
       }
     }
     if (navigateTileTo(id, target.href)) {
@@ -4227,10 +4413,10 @@ async function returnTileToOriginal(id, original, logType, lockToken) {
       const ok = isChatState(state, target)
         || (state && isGoodMuseUrl(state.href) && state.hasComposer && !state.permissionOnly);
       logEvent(type, id, `${name}: ${ok ? 'back on original chat (composer verified)' : 'could NOT verify return to original chat'} ${urlHostPath(target.href)}`);
-      recoverTileView(id, 'return', true);
+      recoverTileView(id, 'return');
       return ok;
     }
-    recoverTileView(id, 'return', true);
+    recoverTileView(id, 'return');
     return false;
   } finally {
     releaseNavLock(id, ownToken);
@@ -4252,7 +4438,7 @@ async function recoverTileFromBadPage(id, state, where) {
   const ok = !!(after && isGoodMuseUrl(after.href));
   logEvent('return-to-chat', id,
     `Muse ${id} recovery ${ok ? `reached ${urlHostPath(after.href)}` : 'did not reach muse.ai yet (home load continues, Failed clears on load)'}`);
-  recoverTileView(id, 'bad-page-recovery', true);
+  recoverTileView(id, 'bad-page-recovery');
   return ok;
 }
 
@@ -4502,7 +4688,7 @@ async function huntApproval(id, reason) {
       }
     }
     releaseNavLock(id, navToken);
-    recoverTileView(id, 'hunt', true); // v1.0.23 re-assert bounds+visibility
+    recoverTileView(id, 'hunt'); // v1.0.29 assert only, never reattach healthy
   }
 }
 
@@ -4954,7 +5140,7 @@ async function sweepApproval(id, reason) {
       logEvent('hidden-account', id, `approved ${name}: ${approved} approval(s) in background; account sleeps again after its Lite wake check`);
       layoutViews({ push: false }); // re-park offscreen, shown tiles untouched
     } else {
-      recoverTileView(id, 'sweep', true); // v1.0.23 re-assert bounds+visibility
+      recoverTileView(id, 'sweep'); // v1.0.29 assert only, never reattach healthy
     }
     pushState();
   }
@@ -5583,7 +5769,7 @@ async function returnToChatAfterApprove(id, via) {
   if (returnedToGrid) logEvent('approve-returned', id, `${name}: returned to grid view`);
   syncTileLoading();
   layoutViews();
-  recoverTileView(id, 'approve-return', true); // v1.0.23
+  recoverTileView(id, 'approve-return'); // v1.0.29 assert only
 }
 
 // Wait for an in-progress return-to-chat before clicking approval
@@ -6819,7 +7005,7 @@ onApp('set-layout', (_e, n) => {
   if (layout === 1 && !wasFullscreen) recordEvent('fullscreen_enter', focusedId);
   if (layout !== 1 && wasFullscreen) recordEvent('fullscreen_exit', focusedId);
   saveState(); syncTileLoading(); layoutViews();
-  setTimeout(() => recoverAllTileViews('layout-change', true), 300); // v1.0.23
+  setTimeout(() => recoverAllTileViews('layout-change'), 300); // v1.0.23
 });
 onApp('toggle-event-recording', (_e, value) => {
   eventStore.enabled = !!value;
@@ -7034,7 +7220,7 @@ onApp('schedule-comment', (_e, { accountId, at, text }) => {
 });
 onApp('set-language', (_e, lang) => { language = lang; saveState(); layoutViews(); });
 onApp('settings-opened', () => { if (!settingsOpen) recordEvent('settings_opened'); settingsOpen = true; layoutViews(); });
-onApp('settings-closed', () => { settingsOpen = false; layoutViews(); recoverAllTileViews('settings-closed', true); });
+onApp('settings-closed', () => { settingsOpen = false; layoutViews(); recoverAllTileViews('settings-closed'); });
 onApp('set-theme', (_e, t) => { theme = t; saveState(); layoutViews(); });
 // v1.0.5: the old optional PIN lock is removed — the mandatory login gate
 // is the one and only entry requirement.
@@ -7123,22 +7309,13 @@ if (process.env.MUSE_MULTI_TEST_HOOKS === '1') {
         }
       } else if (action === 'tile-state') {
         logTileViewState(id, true);
-      } else if (action === 'name-scan') {
-        accountNameScanAt[id] = 0;
-        await scanAccountName(id);
-        const scan = await scanTileLabels(id);
-        if (scan) applyComposerAdjacentName(id, scan.labels || [], `test-${++nameScanCounter}`);
-      } else if (action === 'slow-return') {
-        // Return navigation to a slow page, then a newer navigation
-        // must cancel the stale return timer (no late navigation).
-        navigateTileTo(id, `${museHomeUrl()}slow?ms=8000`);
-        await sleep(300);
-        beginTileLoad(id, museHomeUrl(), { kind: 'load' });
-      } else if (action === 'slow-return-timeout') {
-        navigateTileTo(id, `${museHomeUrl()}slow?ms=30000`);
-      } else if (action === 'goto') {
-        const view = views.get(id);
-        if (view && d.url) view.webContents.loadURL(String(d.url));
+      } else if (action === 'paint-check') {
+        await checkTilePaint(id, true);
+        logTileViewState(id, true);
+      } else if (action === 'recover-all') {
+        recoverAllTileViews('test-recover-all');
+      } else if (action === 'layout') {
+        layoutViews({ push: false });
       }
     } catch (e) {
       logEvent('test-hook', id, `test action ${action} failed: ${(e && e.message) || e}`);
