@@ -41,3 +41,19 @@ with one stable QA key (keystore outside the repo, never committed), cert
 SHA-256 `017f8d3db04aebf5ff167e97dacb529ad22aa948445a6a969973a05c07f6fa06` — verify with `apksigner verify --print-certs`. First
 install over a differently-signed local build needs that test build
 uninstalled first (your call); later QA upgrades use `adb install -r`.
+
+## Offline behaviour + emulator vs real phone (v1.0.33+)
+
+If the laptop server is off/unreachable, Connect shows plain
+"Server unreachable / সার্ভার পাওয়া যাচ্ছে না" + Retry and it STAYS
+(failed main navigation is tracked; the error clears only after a
+confirmed successful load). The URL field stays editable — fix it and
+tap Retry. Loads that don't finish in ~8s surface the same Retry.
+
+Emulator: `http://10.0.2.2:4780/mirror` — 10.0.2.2 is the emulator's
+alias for the host PC loopback, so it reaches the localhost-only server
+with LAN OFF in laptop Settings. Real phone: the APK hides the emulator
+URL; turn LAN ON in Settings, same Wi-Fi, allow Private networks if
+Windows Firewall asks, enter the Wi-Fi URL shown in Settings.
+versionName 1.0.33 / versionCode 1033 (1000+patch), same QA signer —
+`adb install -r` upgrades in place.

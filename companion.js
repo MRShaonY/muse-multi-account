@@ -71,7 +71,7 @@ label{font-size:13px;color:#9ca3af}.hint{font-size:13px;color:#9ca3af}.err{color
 #results{font-size:13px;white-space:pre-wrap;word-break:break-word}
 </style></head><body>
 <h1>Muse <span>Multi</span> Mirror${version ? ' v' + esc(version) : ''}</h1>
-<div id="offlineBox" class="card" style="display:none;border-color:#f59e0b"><b>Server unreachable / সার্ভার পাওয়া যাচ্ছে না</b><p class="hint">Check Muse Multi is open and logged in on the laptop, same Wi-Fi for a real phone. Emulator: http://10.0.2.2:4780/mirror</p><button onclick="retryNow()">Retry</button> <span id="pendingNote" class="hint"></span></div>
+<div id="offlineBox" class="card" style="display:none;border-color:#f59e0b"><b>Server unreachable / সার্ভার পাওয়া যাচ্ছে না</b><p class="hint">Check Muse Multi is open and logged in on the laptop and Listening in Settings. Real phone: same Wi-Fi + LAN on. Emulator: http://10.0.2.2:4780/mirror reaches laptop loopback, LAN can stay OFF.</p><button onclick="retryNow()">Retry</button> <span id="pendingNote" class="hint"></span></div>
 <div class="row"><button class="ghost small" onclick="setLang('en')">EN</button><button class="ghost small" onclick="setLang('bn')">বাংলা</button><span id="conn" class="hint"></span></div>
 <div id="pairBox" class="card">
  <p class="hint" data-t="pairHint"></p>

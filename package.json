@@ -82,5 +82,5 @@
     "start": "electron .",
     "make-ui-bundle": "node scripts/make-ui-bundle.js"
   },
-  "version": "1.0.32"
+  "version": "1.0.33"
 }

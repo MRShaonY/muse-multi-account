@@ -1118,8 +1118,8 @@ window.museMulti.onCompanionInfo((d) => {
   $('companionBox').innerHTML =
     `<b>Mirror: Listening</b> on <b>${esc(d.host)}:${d.port}</b>${d.testMode ? ' · <b>TEST MODE</b> (Sample 1–3 only, real accounts hidden)' : ''}${d.lan ? ' · LAN on' : ' · localhost only'}<br>`
     + `This PC / Chrome: <b>${esc(d.mirrorUrl)}</b><br>`
-    + `Android emulator: <b>${esc(d.emulatorUrl)}</b> (needs LAN on, or adb reverse tcp:${d.port} tcp:${d.port})<br>`
-    + ((d.lanUrls || []).length ? `Real phone (same Wi-Fi): <b>${d.lanUrls.map(esc).join('</b> · <b>')}</b><br>` : 'Real phone: turn on LAN above, then use the Wi-Fi URL shown here.<br>')
+    + `Android emulator: <b>${esc(d.emulatorUrl)}</b> (10.0.2.2 reaches this PC's loopback — LAN can stay OFF; adb reverse tcp:${d.port} tcp:${d.port} also works)<br>`
+    + ((d.lanUrls || []).length ? `Real phone (same Wi-Fi): <b>${d.lanUrls.map(esc).join('</b> · <b>')}</b><br>` : 'Real phone: turn on LAN above, same Wi-Fi, allow Private networks if Firewall asks, then use the Wi-Fi URL shown here.<br>')
     + `Pair with Muse Multi ID <code>${esc(d.userId || '—')}</code> and pairing code <code style="font-size:16px">${esc(d.pairingCode || '—')}</code>`
     + `${exp ? ` (expires ${exp}, one-time)` : ''}.<br>`
     + `<span class="hint">Work runs on this PC — no Muse login is copied to the phone. `

@@ -181,6 +181,26 @@ const listen = srv => new Promise(r => srv.listening ? r() : srv.once('listening
       && /Select an account/.test(r.els.sendBtn.textContent));
   }
 
+  // v1.0.33: Android offline/retry — failed main navigation tracked,
+  // onPageFinished clears error UI only after confirmed success; timeout
+  // surfaces Retry; URL editable; emulator hint hidden on real phones;
+  // 10.0.2.2 reaches loopback with LAN OFF (instructions corrected).
+  {
+    const fs = require('fs'); const path = require('path');
+    const main = fs.readFileSync(path.join(__dirname, '..', 'android/app/src/main/java/com/exandata/musemulti/MainActivity.java'), 'utf8');
+    ok('android tracks failed main navigation', main.includes('LoadTracker') && main.includes('onMainFrameError') && main.includes('FINISH_FAILED'));
+    ok('android http error handled', main.includes('onReceivedHttpError') && main.includes('onMainFrameHttpError'));
+    ok('android load timeout + retry UI', main.includes('LOAD_TIMEOUT_MS') && main.includes('Server unreachable') && main.includes('showOffline'));
+    ok('android retry uses editable URL field', main.includes('retry.setOnClickListener(v -> connectFromInput())'));
+    ok('android emulator detection hides 10.0.2.2 hint on real phones',
+      main.includes('isEmulator()') && main.includes('Build.FINGERPRINT') && main.includes('192.168.x.x'));
+    ok('android emulator LAN OFF instruction', main.includes('LAN can stay OFF'));
+    const renderer = fs.readFileSync(path.join(__dirname, '..', 'renderer/renderer.js'), 'utf8');
+    ok('settings emulator LAN OFF instruction', renderer.includes('LAN can stay OFF') && !renderer.includes('needs LAN on, or adb reverse'));
+    const page33 = (await req(pA, '/mirror')).text;
+    ok('mirror offline text LAN guidance', page33.includes('LAN can stay OFF') && page33.includes('offlineBox'));
+  }
+
   [srvA, srvB, srvC, srvD].forEach(s => s.close());
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
