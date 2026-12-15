@@ -1,7 +1,16 @@
-# Muse Multi — v1.0.27 (Windows)
+# Muse Multi — v1.0.28 (Windows)
 
 Up to 100 saved Muse accounts in one Windows window, behind one mandatory login. Lite: 1 or 4 shown tiles, other profiles sleep (login kept on disk), per-account Always Allow with 3/4/5-second delay, Always Allow All button, Firebase login + cloud profile sync (optional), per-account usage analysis, Chrome + Mobile Mirror companions, fully automatic updates (download, install and restart by itself, 10s cancel grace), and an account-wide pending-approval finder for cards waiting in another chat.
 
+
+## What's new in v1.0.28
+
+Desktop priority fix (Hermes live v1.0.27: Muse 1 Failed with repeated 60s return-to-chat timeouts restoring `chrome-error://chromewebdata/`; 3 shown tiles Loaded but showing the "Muse is running in this tile." placeholder; Muse 4 labelled "Term"):
+
+- **Never restore an error page.** Only a verified https muse.ai URL from a successful load is remembered as last-good (chat URL preferred). `chrome-error://`, `chrome://`, `about:blank`, `data:`, `devtools:` and any non-muse.ai URL are refused everywhere a return target is captured or restored. A sweep/hunt that finds the tile on a bad page recovers to last-good/home and aborts that cycle instead of looping. One navigation at a time per account (sweep/hunt/return lock, skips logged), return timeout max 20s then plain log + home recovery, stale timers cancelled, and a successful muse.ai load always clears Failed.
+- **Placeholder tiles repair themselves.** The tile watchdog now verifies each shown tile actually painted — view attached, bounds correct, visible, webContents alive, URL is muse.ai — not just bounds drift. A placeholder exposed over 5 seconds (or any broken check) recreates/reattaches the view in the same partition and reloads the last-good URL. `[tile-view] state` lines (bounds/visible/URL host+path/crashed) go to the log and diagnostics.
+- **Generic words are not account names.** "Term"/"terms" and short generic nouns are blocklisted; the composer-adjacent label must be distinctive (contains a digit like MD 02, mixed-case like AiSolution, or length ≥5 with a capital) and stable across 2 scans. Every accepted name logs its source. Cached false names clear on startup; manual renames untouched; otherwise the honest "Muse N" shows.
+- Honest caveat: proven on the VM fake-Muse harness (31/31) only — muse.ai is proxy-blocked there. Real Windows/muse.ai proof is the Hermes regression on the user PC. This build was NOT published by the builder; parent publishes with user permission.
 
 ## What's new in v1.0.27
 

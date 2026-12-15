@@ -24,6 +24,7 @@ contextBridge.exposeInMainWorld('museMulti', {
   // WebContentsView exactly over it (see main.js layoutViews/watchdog).
   tileRects: (rects) => ipcRenderer.send('tile-rects', rects),
   testTileDrift: (id) => ipcRenderer.send('test-tile-drift', id), // main honours only with MUSE_MULTI_TEST_HOOKS=1
+  testAction: (d) => ipcRenderer.send('test-action', d), // ditto (VM harness only)
   testMinimize: () => ipcRenderer.send('test-minimize'),
   testRestore: () => ipcRenderer.send('test-restore'),
   onUiUpdated: (cb) => ipcRenderer.on('ui-updated', (_e, d) => cb(d)),

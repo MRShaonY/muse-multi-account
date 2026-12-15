@@ -340,12 +340,18 @@ function reportTileRects() {
       placeholderMs: placeholder ? Date.now() - placeholderSince[id] : 0,
     });
   });
-  const sig = rects.map(r => [r.id, r.x, r.y, r.width, r.height, r.status, r.placeholder].join(':')).join('|');
+  // v1.0.28: placeholder age is part of the signature (bucketed) —
+  // the old dedupe excluded placeholderMs, so main only ever saw ~0
+  // and the watchdog could not tell a placeholder exposed >5s.
+  const sig = rects.map(r => [r.id, r.x, r.y, r.width, r.height, r.status,
+    r.placeholder, r.placeholderMs > 5000 ? 'ph5' : 'ph0'].join(':')).join('|');
   if (sig === lastTileRectSig) return;
   lastTileRectSig = sig;
   try { window.museMulti.tileRects(rects); } catch {}
 }
 window.addEventListener('resize', () => { lastTileRectSig = ''; reportTileRects(); });
+// Keep placeholderMs fresh even when nothing re-renders.
+setInterval(reportTileRects, 2000);
 
 // Update control (v1.0.12): ALWAYS visible in the main-screen top bar,
 // left of the Settings gear — the user asked for the update option on

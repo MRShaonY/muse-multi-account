@@ -1,4 +1,4 @@
-// Muse Multi v1.0.27 — Windows Electron app.
+// Muse Multi v1.0.28 — Windows Electron app.
 // One isolated WebContentsView per Muse account, each with its own session
 // partition persist:muse-<id>. Logins live in the partition (Electron
 // userData), NOT in the app folder, so updating the app never logs anyone out.
@@ -232,6 +232,105 @@ let huntLastAt = {}; // id -> { strong, weak } last approval-hunt timestamps (co
 let huntReturnLock = {}; // id -> { href } original chat a hunt must return to (capture must not overwrite)
 let huntWeakSig = {}; // id -> last weak-indicator label set a hunt ran for
 let returnInProgress = new Set(); // ids currently returning to chat after an approve
+// v1.0.28 (Hermes live v1.0.27): Muse 1 sat Failed while the sweep kept
+// trying to restore chrome-error://chromewebdata/ as the "original chat",
+// timing out after 60s every cycle. Internal/error pages must NEVER be
+// cached or restored as a return target. Only a verified https muse.ai
+// URL (set after a successful load) is a last-good URL; every capture /
+// restore path sanitizes through here, and navigateTileTo refuses
+// anything else as a final guard.
+let lastGoodMuseUrl = {}; // id -> verified https muse.ai URL (successful load only)
+let lastGoodChatUrl = {}; // id -> verified muse.ai CHAT url (composer seen); preferred return target
+let navLocks = new Map(); // id -> { owner, since } one sweep/hunt/return navigation at a time
+let navLoadTimers = {}; // id -> { timer, gen, kind } cancellable load/return timeout
+const RETURN_TIMEOUT_MS = Math.min(20000,
+  Number(process.env.MUSE_MULTI_RETURN_TIMEOUT_MS) || 20000); // return cap: 20s max, never 60s
+function museHomeUrl() {
+  // Real app: https://muse.ai/ . VM fake-Muse hook: the fake origin.
+  try {
+    const u = new URL(MUSE_URL);
+    return u.origin + '/';
+  } catch { return 'https://muse.ai/'; }
+}
+function isGoodMuseUrl(raw) {
+  let u;
+  try { u = new URL(String(raw || '')); } catch { return false; }
+  // Explicitly never: chrome-error://, chrome://, about:blank, data:,
+  // devtools:, file:, blob:, javascript: — anything non-https muse.ai.
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+  let home;
+  try { home = new URL(MUSE_URL); } catch { home = null; }
+  const fakeHook = home && home.hostname !== 'muse.ai'
+    && !home.hostname.endsWith('.muse.ai');
+  if (fakeHook) return u.origin === home.origin; // VM fake Muse only
+  return u.protocol === 'https:'
+    && (u.hostname === 'muse.ai' || u.hostname.endsWith('.muse.ai'));
+}
+function urlHostPath(raw) {
+  try { const u = new URL(String(raw || '')); return u.host + u.pathname; }
+  catch { return String(raw || '').slice(0, 80); }
+}
+function noteLastGoodUrl(id, raw, source) {
+  if (!isGoodMuseUrl(raw)) return false;
+  const clean = normalizeUrl(raw);
+  if (lastGoodMuseUrl[id] !== clean) {
+    lastGoodMuseUrl[id] = clean;
+    logEvent('last-good-url', id,
+      `Muse ${id} last-good URL verified (${source || 'load'}): ${urlHostPath(clean)}`);
+  }
+  return true;
+}
+function noteLastGoodChatUrl(id, raw, source) {
+  if (!isGoodMuseUrl(raw)) return false;
+  lastGoodChatUrl[id] = normalizeUrl(raw);
+  return noteLastGoodUrl(id, raw, source || 'chat verified');
+}
+function lastGoodOrHome(id) {
+  if (lastGoodChatUrl[id] && isGoodMuseUrl(lastGoodChatUrl[id])) return lastGoodChatUrl[id];
+  return (lastGoodMuseUrl[id] && isGoodMuseUrl(lastGoodMuseUrl[id]))
+    ? lastGoodMuseUrl[id] : museHomeUrl();
+}
+// Sanitize a remembered/original target: a good muse.ai URL stays, any
+// internal/error/non-muse URL is replaced by last-good/home and logged.
+function sanitizeReturnTarget(id, original, where) {
+  const href = original && original.href;
+  if (href && isGoodMuseUrl(href)) {
+    return { ...original, href: normalizeUrl(href) };
+  }
+  const fallback = lastGoodOrHome(id);
+  if (href) {
+    logEvent('return-target', id,
+      `Muse ${id} refused to restore non-Muse URL ${String(href).slice(0, 80)}`
+      + `${where ? ` (${where})` : ''} — using ${urlHostPath(fallback)} instead`);
+  }
+  return { href: fallback, historyLength: 1, capturedAt: Date.now(), sanitized: true };
+}
+function acquireNavLock(id, owner) {
+  const cur = navLocks.get(id);
+  if (cur) {
+    logEvent('nav-lock', id,
+      `skip ${owner} for Muse ${id} — ${cur.owner} navigation already in progress`
+      + ` (${Math.round((Date.now() - cur.since) / 1000)}s); no overlapping sweep/hunt/return`);
+    return null;
+  }
+  const token = { owner, since: Date.now() };
+  navLocks.set(id, token);
+  return token;
+}
+function releaseNavLock(id, token) {
+  if (token && navLocks.get(id) === token) navLocks.delete(id);
+}
+function cancelNavLoadTimer(id, reason) {
+  const entry = navLoadTimers[id];
+  if (!entry) return false;
+  clearTimeout(entry.timer);
+  delete navLoadTimers[id];
+  if (entry.kind === 'return') {
+    logEvent('nav-timer', id,
+      `Muse ${id} stale return timer cancelled (${reason || 'superseded'}) — no late navigation`);
+  }
+  return true;
+}
 // v1.0.23 tile-view recovery: renderer-reported tile-body rects, the
 // bounds/visibility main last asserted per view, and watchdog state. A
 // shown loaded tile whose view drifted to zero/wrong bounds showed the
@@ -791,28 +890,67 @@ function loadFailureMessage(id, description) {
 // watchdog remains: a page that NEVER finishes loading within 60s is a
 // real failure and shows Retry instead of spinning forever. It never
 // hides or blocks a page that is loading successfully.
+// One navigation primitive for initial load, manual Retry/reload and
+// return-to-chat. v1.0.28: the target is ALWAYS a verified muse.ai URL
+// (a non-Muse target is replaced by last-good/home here, whatever the
+// caller remembered), the timeout timer is stored per account and
+// cancelled on success / failure / any newer navigation (no stale
+// 60s timer firing late), and a return navigation caps at
+// RETURN_TIMEOUT_MS (20s) then recovers to Muse home instead of
+// sitting Failed. Initial load keeps the honest 60s cap.
+function beginTileLoad(id, rawUrl, opts) {
+  const acc = ACCOUNTS.find(a => a.id === id);
+  if (!acc || !loggedIn) return false;
+  const o = opts || {};
+  const target = isGoodMuseUrl(rawUrl) ? normalizeUrl(rawUrl) : lastGoodOrHome(id);
+  if (rawUrl && !isGoodMuseUrl(rawUrl)) {
+    logEvent('return-target', id,
+      `Muse ${id} refused to navigate to non-Muse URL ${String(rawUrl).slice(0, 80)}`
+      + ` — using ${urlHostPath(target)} instead`);
+  }
+  cancelNavLoadTimer(id, 'new navigation');
+  const view = ensureView(acc);
+  const st = viewLoadState(id);
+  const gen = (st.loadGen || 0) + 1;
+  viewLoad.set(id, { certInfo: null, error: null, everLoaded: st.everLoaded, lastError: null, loadGen: gen, loadStartedAt: Date.now(), status: 'loading', url: '' });
+  pushState();
+  layoutViews();
+  const timeoutMs = o.timeoutMs || LOAD_CAP_MS;
+  const timer = setTimeout(() => {
+    const cur = viewLoadState(id);
+    if (cur.loadGen !== gen || cur.status !== 'loading') return; // stale: superseded
+    delete navLoadTimers[id];
+    if (o.kind === 'return') {
+      logEvent('return-to-chat', id,
+        `Muse ${id} return timed out after ${Math.round(timeoutMs / 1000)}s — recovering to Muse home`);
+      if (normalizeUrl(target) !== normalizeUrl(museHomeUrl())) {
+        beginTileLoad(id, museHomeUrl(), { kind: 'return', timeoutMs: RETURN_TIMEOUT_MS });
+        return;
+      }
+      setViewLoad(id, 'failed', 'Muse is taking too long to load (the page never finished loading). Check your internet connection and press Retry.', 'timeout');
+      return;
+    }
+    logEvent('view-load-timeout', id, `page never finished loading within ${Math.round(timeoutMs / 1000)}s — marked failed so the tile shows Retry`);
+    setViewLoad(id, 'failed', 'Muse is taking too long to load (the page never finished loading). Check your internet connection and press Retry.', 'timeout');
+  }, timeoutMs);
+  if (timer.unref) timer.unref();
+  navLoadTimers[id] = { timer, gen, kind: o.kind || 'load' };
+  try { view.webContents.loadURL(target); return true; } catch (e) {
+    cancelNavLoadTimer(id, 'loadURL threw');
+    logEvent('view-load-failed', id, `loadURL threw: ${(e && e.message) || e}`);
+    setViewLoad(id, 'failed', 'Could not start loading Muse. Press Retry.', 'other');
+    return false;
+  }
+}
 function startLoad(id, force) {
   const acc = ACCOUNTS.find(a => a.id === id);
   if (!acc || !loggedIn) return;
   const st = viewLoadState(id);
   if (!force && ['loaded', 'loading', 'failed'].includes(st.status)) return;
-  const view = ensureView(acc);
-  const gen = (st.loadGen || 0) + 1;
-  viewLoad.set(id, { certInfo: null, error: null, everLoaded: st.everLoaded, lastError: null, loadGen: gen, loadStartedAt: Date.now(), status: 'loading', url: '' });
   logEvent('view-load-start', id, 'load started (shown immediately, all tiles together)');
-  pushState();
-  layoutViews();
-  setTimeout(() => {
-    const cur = viewLoadState(id);
-    if (cur.loadGen === gen && cur.status === 'loading') {
-      logEvent('view-load-timeout', id, `page never finished loading within ${Math.round(LOAD_CAP_MS / 1000)}s — marked failed so the tile shows Retry`);
-      setViewLoad(id, 'failed', 'Muse is taking too long to load (the page never finished loading). Check your internet connection and press Retry.', 'timeout');
-    }
-  }, LOAD_CAP_MS);
-  try { view.webContents.loadURL(MUSE_URL); } catch (e) {
-    logEvent('view-load-failed', id, `loadURL threw: ${(e && e.message) || e}`);
-    setViewLoad(id, 'failed', 'Could not start loading Muse. Press Retry.', 'other');
-  }
+  // Retry/reload returns to the verified last-good chat, else home —
+  // never an internal/error page.
+  beginTileLoad(id, lastGoodOrHome(id), { kind: 'load' });
 }
 // Wake every shown tile that has not loaded yet — all together, instantly.
 function syncTileLoading() {
@@ -1187,7 +1325,7 @@ function statePayload() {
     usageReport: usageReportPayload(),
     version: app.getVersion(),
     uiVersion: currentUiVersion(), uiSource: activeUiSource, lastUiUpdate,
-    diagnostics: { install: installInfo(), logPath: logFilePath(), recentLog: recentLogLines.slice(-30), tileScan: tileScanLatest, uploadStatus: diagUploadStatus, uploadInfo: { ...diagUploadInfo, configPresent: !!firebaseConfig, sessionPresent: !!firebaseSession, toggleOn: !!uploadDiagnostics, pending: !!diagState.pending }, ui: uiDiagnostics(), ram: lastRamMetrics },
+    diagnostics: { install: installInfo(), logPath: logFilePath(), recentLog: recentLogLines.slice(-30), tileScan: tileScanLatest, tileViews: visibleIds().map(id => tileViewState(id)), uploadStatus: diagUploadStatus, uploadInfo: { ...diagUploadInfo, configPresent: !!firebaseConfig, sessionPresent: !!firebaseSession, toggleOn: !!uploadDiagnostics, pending: !!diagState.pending }, ui: uiDiagnostics(), ram: lastRamMetrics },
     lite: liteStats(), // v1.0.27 saved/shown/live/sleeping counts
     viewLoad: Object.fromEntries([...viewLoad.entries()].map(([id, v]) => [id, { certInfo: v.certInfo, error: v.error, lastError: v.lastError, status: v.status, url: v.url }])),
   };
@@ -1486,36 +1624,156 @@ function layoutViews(opts) {
   if (!opts || opts.push !== false) pushState();
 }
 
-// v1.0.23 tile-view recovery. Re-assert one shown tile's bounds +
-// visibility and nudge a repaint (bounds reset + visibility toggle;
-// focus/blur cycle only when this tile holds focus, so recovery never
-// steals focus from the shell or another tile). Logs [tile-view] and
-// counts tile_view_recovered only when something was actually wrong:
-// bounds drifted from expected, or a loaded (>5s) tile's placeholder
-// was exposed because the view did not cover its tile body. A silent
-// repaint nudge after sweep/hunt/layout/update is not counted.
-function recoverTileView(id, reason, forceRepaint) {
-  if (!win || !loggedIn || settingsOpen) return false;
+// v1.0.23 tile-view recovery, extended v1.0.28 (Hermes live v1.0.27:
+// 3 shown tiles reported Loaded while the window capture showed the
+// "Muse is running in this tile." placeholder). Root cause: the old
+// watchdog only repaired BOUNDS DRIFT vs the last asserted bounds —
+// when layout had asserted zero/invisible (or the view was detached /
+// crashed / on an error page) expected == actual, so it did nothing
+// and merely re-asserted setVisible(true). The renderer also deduped
+// tile-rect reports without placeholderMs, so main never saw the
+// placeholder age. Now the watchdog verifies every shown tile
+// actually painted: view exists + attached to the window, bounds
+// correct and non-zero, visible asserted, webContents alive (not
+// crashed/destroyed), URL is muse.ai (not an error page). A
+// placeholder exposed >5s, or any broken invariant, recreates /
+// reattaches the view and reloads the verified last-good URL.
+// [tile-view] state is logged per shown tile (account, bounds,
+// visible, URL host/path only, crashed) on change and at least
+// every 60s, and rides in the diagnostics doc (tileViews).
+let tileViewStateLogAt = {}; // id -> last [tile-view] state log
+let tileViewStateSig = {}; // id -> last logged state signature
+let tileBadUrlReloads = {}; // id -> { count, at } watchdog reload cap (no loop)
+function tileViewState(id) {
   const view = views.get(id);
-  if (!view || !visibleIds().includes(id)) return false;
   const st = viewLoadState(id);
-  if (st.status === 'failed' || st.status === 'sleeping') return false;
+  const rect = rendererTileRects.get(id);
+  let bounds = null;
+  let url = '';
+  let destroyed = !view;
+  let attached = false;
+  if (view) {
+    try { bounds = view.getBounds(); } catch {}
+    try { destroyed = !view.webContents || view.webContents.isDestroyed(); } catch { destroyed = true; }
+    try { url = destroyed ? '' : (view.webContents.getURL() || ''); } catch {}
+    try {
+      attached = !!(win && win.contentView && win.contentView.children
+        && win.contentView.children.includes(view));
+    } catch {}
+  }
+  const expectedEntry = expectedTileViews.get(id);
+  return {
+    id,
+    label: `Muse ${id}`,
+    status: st.status,
+    bounds,
+    visible: !!(expectedEntry && expectedEntry.visible),
+    attached,
+    crashed: destroyed,
+    url: urlHostPath(url),
+    urlGood: isGoodMuseUrl(url),
+    placeholderMs: rect ? Math.round(rect.placeholderMs || 0) : 0,
+    placeholder: !!(rect && rect.placeholder),
+    loadedMs: st.status === 'loaded' && st.loadedAt ? Date.now() - st.loadedAt : 0,
+  };
+}
+function logTileViewState(id, force) {
+  const t = tileViewState(id);
+  const b = t.bounds ? `${t.bounds.x},${t.bounds.y} ${t.bounds.width}x${t.bounds.height}` : 'none';
+  const sig = [t.status, b, t.visible, t.attached, t.crashed, t.url].join('|');
+  const now = Date.now();
+  if (!force && tileViewStateSig[id] === sig && now - (tileViewStateLogAt[id] || 0) < 60000) return t;
+  tileViewStateSig[id] = sig;
+  tileViewStateLogAt[id] = now;
+  logEvent('tile-view', id,
+    `state Muse ${id}: status=${t.status} bounds=${b} visible=${t.visible ? 'yes' : 'no'}`
+    + ` attached=${t.attached ? 'yes' : 'no'} crashed=${t.crashed ? 'yes' : 'no'}`
+    + ` url=${t.url || '(none)'} placeholderMs=${t.placeholderMs}`);
+  return t;
+}
+function tileViewProblems(id, t) {
+  const problems = [];
+  if (!win || !loggedIn || settingsOpen) return problems;
+  if (!visibleIds().includes(id)) return problems;
   const [w, h] = win.getContentSize();
   const ids = visibleIds();
   const { cols, rows } = gridDims(ids.length);
   const expected = expectedTileBounds(id, ids.indexOf(id), cols, rows, w, h);
-  let actual = null;
-  try { actual = view.getBounds(); } catch {}
-  const drift = boundsDrifted(actual, expected);
-  const rect = rendererTileRects.get(id);
-  const loadedMs = st.status === 'loaded' && st.loadedAt ? Date.now() - st.loadedAt : 0;
-  const placeholderExposed = !!(rect && rect.placeholder && loadedMs > 5000
-    && (drift || !actual || actual.width < 80 || actual.height < 80));
-  if (!drift && !forceRepaint && !placeholderExposed) {
-    try { view.setVisible(true); } catch {} // visibility re-assert (no getter exists)
+  if (!views.has(id)) problems.push('no-view');
+  if (t.crashed) problems.push('crashed-or-destroyed');
+  if (views.has(id) && !t.attached) problems.push('detached');
+  if (!t.bounds || t.bounds.width < 80 || t.bounds.height < 80) problems.push('zero-bounds');
+  else if (boundsDrifted(t.bounds, expected)) problems.push('bounds-drift');
+  if (!t.visible) problems.push('not-visible');
+  if (t.status === 'loaded' && !t.urlGood) problems.push('error-url');
+  if (t.status === 'failed' && !t.urlGood) problems.push('failed-error-url');
+  const placeholderExposed = t.placeholder && t.placeholderMs > 5000 && t.loadedMs > 5000;
+  if (placeholderExposed && problems.length) problems.push('placeholder-exposed');
+  return problems;
+}
+function recoverTileView(id, reason, forceRepaint, opts) {
+  if (!win || !loggedIn || settingsOpen) return false;
+  if (!visibleIds().includes(id)) return false;
+  const o = opts || {};
+  const acc = ACCOUNTS.find(a => a.id === id);
+  const st = viewLoadState(id);
+  const t = tileViewState(id);
+  const problems = o.problems || tileViewProblems(id, t);
+  const placeholderExposed = t.placeholder && t.placeholderMs > 5000 && t.loadedMs > 5000;
+  const hardProblems = problems.filter(x => x !== 'placeholder-exposed');
+  if (!hardProblems.length && !forceRepaint && !placeholderExposed) {
+    const view = views.get(id);
+    if (view) { try { view.setVisible(true); } catch {} }
     return false;
   }
-  const wasFocused = (() => { try { return view.webContents.isFocused(); } catch { return false; } })();
+  // A genuinely failed tile shows its error + Retry overlay (not the
+  // placeholder). Only an error-page URL gets a watchdog reload of
+  // last-good/home, capped so a dead network cannot loop.
+  if (st.status === 'failed' && !problems.includes('failed-error-url')
+      && !problems.includes('crashed-or-destroyed') && !problems.includes('no-view')) {
+    return false;
+  }
+  if (st.status === 'sleeping' && !problems.includes('no-view')) return false;
+  const [w, h] = win.getContentSize();
+  const ids = visibleIds();
+  const { cols, rows } = gridDims(ids.length);
+  const expected = expectedTileBounds(id, ids.indexOf(id), cols, rows, w, h);
+  const needsRecreate = problems.includes('no-view')
+    || problems.includes('crashed-or-destroyed');
+  const needsReload = needsRecreate || problems.includes('error-url')
+    || problems.includes('failed-error-url');
+  if (needsReload && st.status !== 'loading') {
+    const now = Date.now();
+    const rec = tileBadUrlReloads[id] || { count: 0, at: 0 };
+    const throttleMs = Number(process.env.MUSE_MULTI_TILE_RELOAD_THROTTLE_MS) || 30000;
+    if (now - rec.at < throttleMs) return false;
+    if (rec.count >= 3 && now - rec.at < 5 * 60 * 1000) {
+      logEvent('tile-view', id,
+        `recover Muse ${id} paused — 3 watchdog reloads did not reach muse.ai; Retry/sweep will try again`);
+      tileBadUrlReloads[id] = { count: 0, at: now };
+      return false;
+    }
+    tileBadUrlReloads[id] = { count: rec.count + 1, at: now };
+  }
+  let view = views.get(id);
+  const wasFocused = (() => {
+    try { return !!(view && view.webContents && view.webContents.isFocused()); } catch { return false; }
+  })();
+  if (needsRecreate) {
+    // Recreate the native view in the SAME partition (login kept);
+    // partition names never change.
+    const savedRect = rendererTileRects.get(id);
+    removeView(id);
+    view = ensureView(acc);
+    if (savedRect) rendererTileRects.set(id, savedRect);
+  } else if (view) {
+    // Reattach: remove + add puts the view back on top of the shell
+    // (z-order loss after shell reload/hot-swap shows the placeholder
+    // even with correct bounds).
+    try { win.contentView.removeChildView(view); } catch {}
+    try { win.contentView.addChildView(view); } catch {}
+  }
+  if (!view) return false;
   try { view.setVisible(false); } catch {}
   try { view.setBounds({ ...expected, height: Math.max(1, expected.height - 1) }); } catch {}
   try { view.setBounds(expected); } catch {}
@@ -1523,23 +1781,28 @@ function recoverTileView(id, reason, forceRepaint) {
   expectedTileViews.set(id, { bounds: expected, visible: true });
   try { view.webContents.setBackgroundThrottling(false); } catch {}
   if (wasFocused) {
-    // Focus/blur cycle to force a repaint, ending focused on this tile.
     try { win.webContents.focus(); } catch {}
     try { view.webContents.focus(); } catch {}
   }
   tileRepaintAt[id] = Date.now();
-  if (drift || placeholderExposed) {
+  if (needsReload && st.status !== 'loading' && !navLocks.has(id)) {
+    beginTileLoad(id, lastGoodOrHome(id),
+      { kind: 'return', timeoutMs: RETURN_TIMEOUT_MS });
+  }
+  if (hardProblems.length) {
     const now = Date.now();
-    if (now - (tileRecoverLogAt[id] || 0) > 30000) {
+    if (now - (tileRecoverLogAt[id] || 0) > 5000) {
       tileRecoverLogAt[id] = now;
       recordEvent('tile_view_recovered', id, String(reason || 'watchdog').slice(0, 40));
-      const acc = ACCOUNTS.find(a => a.id === id);
       logEvent('tile-view', id,
-        `recover ${acc ? acc.name : 'Muse ' + id} (${reason || 'watchdog'}): bounds `
-        + `${actual ? `${actual.x},${actual.y} ${actual.width}x${actual.height}` : 'unknown'} -> `
-        + `${expected.x},${expected.y} ${expected.width}x${expected.height}, setVisible(true)`
+        `recover Muse ${id} (${reason || 'watchdog'}): problems=[${problems.join(',') || 'placeholder'}]`
+        + ` bounds ${t.bounds ? `${t.bounds.x},${t.bounds.y} ${t.bounds.width}x${t.bounds.height}` : 'none'}`
+        + ` -> ${expected.x},${expected.y} ${expected.width}x${expected.height},`
+        + ` ${needsRecreate ? 'view recreated in same partition, ' : 'view reattached, '}setVisible(true)`
+        + `${needsReload ? `, reloading ${urlHostPath(lastGoodOrHome(id))}` : ''}`
         + `${placeholderExposed ? ', placeholder was exposed on a loaded tile' : ''}`);
     }
+    logTileViewState(id, true);
     return true;
   }
   return false;
@@ -1549,35 +1812,25 @@ function recoverAllTileViews(reason, forceRepaint) {
   layoutViews({ push: false });
   for (const id of visibleIds()) recoverTileView(id, reason, forceRepaint);
 }
-// Watchdog: every 10s compare each shown tile's actual bounds with the
-// expected rect and repair drift; a loaded tile whose placeholder is
-// exposed (>5s) gets the same recovery. Also a silent repaint nudge at
-// most once a minute per shown loaded tile (bounds reset only, no focus
-// steal) so a view that stopped painting without drifting recovers too.
+// Watchdog: every 10s verify each shown tile actually painted (see
+// tileViewProblems). Healthy tiles get a silent repaint/reattach
+// nudge at most once a minute; broken invariants recover at once.
 const TILE_WATCHDOG_MS = Number(process.env.MUSE_MULTI_TILE_WATCHDOG_MS) || 10000;
 function startTileViewWatchdog() {
   if (tileViewWatchdogTimer) return;
   tileViewWatchdogTimer = setInterval(() => {
     if (!loggedIn || settingsOpen || !win) return;
     for (const id of visibleIds()) {
-      const view = views.get(id);
-      if (!view) continue;
-      const st = viewLoadState(id);
-      if (st.status === 'failed' || st.status === 'sleeping') continue;
-      const expected = expectedTileViews.get(id);
-      let actual = null;
-      try { actual = view.getBounds(); } catch {}
-      const drift = !expected || !expected.visible || boundsDrifted(actual, expected.bounds);
-      const rect = rendererTileRects.get(id);
-      const loadedMs = st.status === 'loaded' && st.loadedAt ? Date.now() - st.loadedAt : 0;
-      const placeholderExposed = !!(rect && rect.placeholder && loadedMs > 5000 && drift);
-      if (drift || placeholderExposed) {
-        recoverTileView(id, 'watchdog', true);
-      } else if (st.status === 'loaded' && loadedMs > 5000
+      const t = logTileViewState(id, false);
+      const problems = tileViewProblems(id, t);
+      if (problems.length) {
+        recoverTileView(id, 'watchdog', true, { problems });
+      } else if (t.status === 'loaded' && t.loadedMs > 5000
           && Date.now() - (tileRepaintAt[id] || 0) > 60000) {
-        recoverTileView(id, 'watchdog-repaint', true);
+        recoverTileView(id, 'watchdog-repaint', true, { problems: [] });
       } else {
-        try { view.setVisible(true); } catch {}
+        const view = views.get(id);
+        if (view) { try { view.setVisible(true); } catch {} }
       }
     }
   }, TILE_WATCHDOG_MS);
@@ -1607,18 +1860,47 @@ function ensureView(acc) {
   // failed until Retry (did-start-loading never resurrects it).
   view.webContents.on('did-finish-load', () => {
     const st = viewLoadState(acc.id);
-    if (st.status === 'failed') return; // error page finishing after did-fail-load
     let url = '';
     try { url = view.webContents.getURL() || ''; } catch {}
-    if (url.startsWith('chrome-error://')) {
-      setViewLoad(acc.id, 'failed', loadFailureMessage(acc.id, (st.lastError && st.lastError.description) || 'the page failed to load'));
-      logEvent('view-load-failed', acc.id, `error page shown (${url}) — kept failed so the tile shows Retry`);
+    if (!isGoodMuseUrl(url)) {
+      // Internal/error page (chrome-error:// etc.): never a last-good
+      // URL, never "Loaded". Keep/show Failed + Retry.
+      cancelNavLoadTimer(acc.id, 'error page finished');
+      if (st.status !== 'failed') {
+        setViewLoad(acc.id, 'failed', loadFailureMessage(acc.id, (st.lastError && st.lastError.description) || 'the page failed to load'));
+      }
+      logEvent('view-load-failed', acc.id, `error page shown (${String(url).slice(0, 80)}) — kept failed so the tile shows Retry; not cached as a return target`);
       return;
     }
+    // v1.0.28: a successful muse.ai load ALWAYS clears Failed (the old
+    // early-return left the tile stuck Failed after home loaded) and
+    // cancels any pending return/load timer (no stale late firing).
+    cancelNavLoadTimer(acc.id, 'successful muse.ai load');
+    noteLastGoodUrl(acc.id, url, 'did-finish-load');
     viewLoad.set(acc.id, { ...viewLoadState(acc.id), url });
     setViewLoad(acc.id, 'loaded');
     flushOfflineQueue(acc.id);
+    setTimeout(async () => {
+      const st2 = await pageState(acc.id).catch(() => null);
+      if (st2 && st2.hasComposer && !st2.permissionOnly) {
+        noteLastGoodChatUrl(acc.id, st2.href, 'composer verified after load');
+      }
+    }, 800);
     setTimeout(() => scanAccountName(acc.id), 2500); // v1.0.23 Muse display name
+  });
+  // SPA route changes after a successful load keep last-good current
+  // (chat-to-chat navigation inside muse.ai). Only while Loaded, and
+  // only a verified muse.ai URL — error/internal routes never count.
+  view.webContents.on('did-navigate-in-page', (_e, url, isMainFrame) => {
+    if (!isMainFrame) return;
+    if (viewLoadState(acc.id).status !== 'loaded') return;
+    if (noteLastGoodUrl(acc.id, url, 'in-page navigation')) {
+      viewLoad.set(acc.id, { ...viewLoadState(acc.id), url: normalizeUrl(url) });
+    }
+  });
+  view.webContents.on('destroyed', () => {
+    cancelNavLoadTimer(acc.id, 'view destroyed');
+    logEvent('tile-view', acc.id, `Muse ${acc.id} view webContents destroyed`);
   });
   // A failed load used to stay blank white forever with no error at all.
   // Now the tile shows a plain-words error + Retry. Only the main frame
@@ -1626,6 +1908,7 @@ function ensureView(acc) {
   // navigation that was interrupted, not a failure.
   view.webContents.on('did-fail-load', (_e, errorCode, errorDescription, _url, isMainFrame) => {
     if (!isMainFrame || errorCode === -3) return;
+    cancelNavLoadTimer(acc.id, 'load failed');
     const prev = viewLoadState(acc.id);
     viewLoad.set(acc.id, { ...prev, lastError: { code: errorCode, description: errorDescription || '' } });
     setViewLoad(acc.id, 'failed', loadFailureMessage(acc.id, errorDescription));
@@ -2522,6 +2805,19 @@ const BLOCKED_ACCOUNT_NAMES = new Set([
   'says', 'see', 'set', 'show', 'since', 'still', 'sure', 'thank',
   'thanks', 'thing', 'think', 'through', 'time', 'try', 'under',
   'until', 'upon', 'via', 'work', 'working', 'year', 'years',
+  // v1.0.28 Hermes live v1.0.27: Muse 4 was labelled "Term" (a short
+  // generic noun from page UI). Generic nouns are never account names.
+  'term', 'terms', 'page', 'panel', 'window', 'view', 'list', 'item',
+  'items', 'file', 'files', 'note', 'notes', 'detail', 'details',
+  'result', 'results', 'status', 'info', 'data', 'text', 'content',
+  'section', 'header', 'footer', 'sidebar', 'toolbar', 'button',
+  'link', 'image', 'video', 'audio', 'document', 'report', 'summary',
+  'option', 'options', 'action', 'actions', 'event', 'events',
+  'error', 'warning', 'loading', 'loaded', 'failed', 'pending',
+  'complete', 'completed', 'done', 'ready', 'start', 'stop', 'end',
+  'begin', 'close', 'type', 'kind', 'mode', 'level', 'hello',
+  'welcome', 'please wait', 'untitled', 'unknown', 'none', 'null',
+  'true', 'false', 'on', 'off', 'enabled', 'disabled',
 ]);
 const BLOCKED_NAME_WORDS = /\b(task|tasks|chat|chats|review|approval|approvals)\b/i;
 function validAccountDisplayName(raw, src) {
@@ -2567,6 +2863,31 @@ function isDistinctiveAccountName(raw, src) {
     return null; // reads like a sentence, not a name
   }
   return s;
+}
+// v1.0.28: composer-adjacent acceptance needs a DISTINCTIVE label, not
+// just any capitalised UI word ("Term" passed the old rule: 4 chars,
+// capital, not blocklisted then). Distinctive = contains a digit
+// (MD 02), OR a mixed-case proper name (AiSolution), OR length >= 5
+// with a capital (Rahim, LinkedIn). "Term"/"for"/"you" all fail.
+// Identity sources (profile/tooltip/...) keep the base rule above;
+// the blocklist still rejects generic nouns from every source.
+function isComposerDistinctiveName(raw) {
+  const s = isDistinctiveAccountName(raw, 'composer');
+  if (!s) return null;
+  if (/\d/.test(s)) return s;
+  const words = s.split(' ');
+  if (words.some(w => /\p{Ll}/u.test(w) && /\p{Lu}/u.test(w.slice(1)))) return s;
+  if (s.replace(/[^\p{L}]/gu, '').length >= 5 && /\p{Lu}/u.test(s)) return s;
+  return null;
+}
+let acceptedNameLogged = {}; // id -> "name|source" already source-logged this run
+function logAcceptedName(id, name, src, streak) {
+  const key = `${name}|${src}`;
+  if (acceptedNameLogged[id] === key) return;
+  acceptedNameLogged[id] = key;
+  // Identity-source logging: every accepted name names its source.
+  logEvent('account-name', id,
+    `Muse ${id} -> ${name} (source: ${src}${streak ? `, streak ${streak}` : ''})`);
 }
 let accountNameSightings = {}; // id -> Map(name -> {first,last,sources:Set,scanIds:Set,streak})
 let accountNameScanState = {}; // id -> {scanId, names:Set, streaks:Map, prevNames:Set, prevStreaks:Map}
@@ -2628,7 +2949,8 @@ function nameCorroborated(id, name) {
   // distinctive AND stable across scans (AiSolution / MD 02 pattern):
   // seen in 2 consecutive tile-scans.
   if ((e.streak || 0) >= 2
-      && [...e.sources].some(src => src === 'composer' || src === 'header')) return true;
+      && [...e.sources].some(src => src === 'composer' || src === 'header')
+      && isComposerDistinctiveName(name)) return true;
   // Extra legacy path: same label stable over time.
   return Date.now() - e.first >= nameStableMs();
 }
@@ -2648,11 +2970,13 @@ function scheduleNameRescan(id) {
   accountNameRescanTimers[id] = timer;
 }
 // Clear false auto names saved by older versions (manual untouched).
+const FALSE_AUTO_NAMES = new Set(['term', 'terms', 'for', 'scheduled task', 'you']);
 function clearFalseAutoNames(reason) {
   let cleared = 0;
   for (const acc of ACCOUNTS) {
     if (acc.nameSource === 'manual' || !acc.autoName) continue;
-    if (!isDistinctiveAccountName(acc.autoName, 'composer')) {
+    if (FALSE_AUTO_NAMES.has(String(acc.autoName).trim().toLowerCase())
+        || !isDistinctiveAccountName(acc.autoName, 'composer')) {
       logEvent('account-name', acc.id,
         `Muse ${acc.id} false auto name "${acc.autoName}" cleared (${reason || 'upgrade'}) — back to Muse ${acc.id}`);
       acc.autoName = null;
@@ -2721,8 +3045,10 @@ async function scanAccountName(id, scanId) {
         labels.forEach((l, i) => {
           if (/^(message|attach.*|dictate.*)$/i.test(l)) lastComposer = i;
         });
+        // v1.0.28: ONLY the label right after a composer anchor counts
+        // as composer-adjacent. The old last-label fallback let stray
+        // page UI ("Term") become a name.
         if (lastComposer >= 0 && labels[lastComposer + 1]) push(labels[lastComposer + 1], 'composer');
-        if (labels.length) push(labels[labels.length - 1], 'composer');
       } catch {}
       // 3) Profile-shaped elements (testid / class / id), short text.
       for (const el of document.querySelectorAll(
@@ -2778,7 +3104,10 @@ async function scanAccountName(id, scanId) {
   const rank = { profile: 0, tooltip: 1, element: 2, header: 3, composer: 4, storage: 5, meta: 6, title: 7 };
   const valid = [];
   for (const cand of found || []) {
-    const name = isDistinctiveAccountName(cand && cand.v, cand && cand.src);
+    const src0 = (cand && cand.src) || '';
+    const name = (src0 === 'composer' || src0 === 'header')
+      ? isComposerDistinctiveName(cand && cand.v)
+      : isDistinctiveAccountName(cand && cand.v, src0);
     if (!name) continue;
     const src = (cand && cand.src) || '?';
     const existing = valid.find(v => v.name === name);
@@ -2824,6 +3153,7 @@ async function scanAccountName(id, scanId) {
   // false-name cleanup, changes it).
   if (acc.autoName && acc.autoName !== best.name
       && isDistinctiveAccountName(acc.autoName, 'profile')) {
+    logAcceptedName(id, acc.autoName, 'preserved', best.streak || 1);
     return acc.autoName;
   }
   if (acc.autoName !== best.name) {
@@ -2831,8 +3161,10 @@ async function scanAccountName(id, scanId) {
     if (acc.nameSource !== 'manual') acc.nameSource = 'auto';
     saveAccounts();
     scheduleProfileUpload();
-    logEvent('account-name', id, `Muse ${id} -> ${best.name} (${best.src}, streak ${best.streak || 1})`);
+    logAcceptedName(id, best.name, best.src, best.streak || 1);
     pushState();
+  } else {
+    logAcceptedName(id, best.name, best.src, best.streak || 1);
   }
   return best.name;
 }
@@ -3444,8 +3776,11 @@ function applyComposerAdjacentName(id, labels, scanId) {
   list.forEach((l, i) => {
     if (/^(message|attach.*|dictate.*)$/i.test(l)) lastComposer = i;
   });
-  const cand = lastComposer >= 0 ? list[lastComposer + 1] : list[list.length - 1];
-  const name = isDistinctiveAccountName(cand, 'composer');
+  // v1.0.28: anchor required (no last-label fallback) + distinctive
+  // label only (digit / mixed-case proper / length>=5 with capital).
+  if (lastComposer < 0) return;
+  const cand = list[lastComposer + 1];
+  const name = isComposerDistinctiveName(cand);
   if (!name) return;
   // v1.0.27: distinctive composer-adjacent label applies on identity
   // agreement or the 2nd consecutive tile-scan — no profile source
@@ -3456,7 +3791,7 @@ function applyComposerAdjacentName(id, labels, scanId) {
   acc.nameSource = 'auto';
   saveAccounts();
   scheduleProfileUpload();
-  logEvent('account-name', id, `Muse ${id} -> ${name} (composer, streak ${e.streak || 1})`);
+  logAcceptedName(id, name, 'composer', e.streak || 1);
   pushState();
 }
 async function scanTileLabels(id) {
@@ -3861,30 +4196,64 @@ async function countPendingEntries(id, opts) {
 // Return a tile to its original chat: bottom-nav chat button first,
 // then the original URL; verify the composer is visible. Used after
 // every sweep/hunt place and on any abort.
-async function returnTileToOriginal(id, original, logType) {
+async function returnTileToOriginal(id, original, logType, lockToken) {
   const acc = ACCOUNTS.find(a => a.id === id);
   const name = acc ? acc.name : 'Muse ' + id;
   const type = logType || 'approval-sweep';
-  if (!original || !original.href) { recoverTileView(id, 'return', true); return false; }
-  let state = await pageState(id);
-  if (isChatState(state, original)) { recoverTileView(id, 'return', true); return true; }
-  const viaChat = await bottomNavClick(id, 'chat');
-  if (viaChat.ok) {
-    logEvent(type, id, `${name}: returning via bottom-nav chat button (${viaChat.mode}${viaChat.label ? ` "${viaChat.label}"` : ''})`);
-    state = await waitForChatReturn(id, original, 3000, 900);
-    if (isChatState(state, original)) { recoverTileView(id, 'return', true); return true; }
-    // Chat button may land on the main chat, not the original side
-    // chat — composer visible but wrong URL still needs the original.
-  }
-  if (navigateTileTo(id, original.href)) {
-    state = await waitForChatReturn(id, original, 8000);
-    const ok = isChatState(state, original);
-    logEvent(type, id, `${name}: ${ok ? 'back on original chat (composer verified)' : 'could NOT verify return to original chat'} ${original.href}`);
+  // v1.0.28: never restore an internal/error URL; one navigation at a
+  // time per account (sweep/hunt pass their lock token for this leg).
+  const target = sanitizeReturnTarget(id, original, 'return-to-original');
+  const ownToken = (lockToken && navLocks.get(id) === lockToken)
+    ? null : acquireNavLock(id, 'return-tile');
+  if (!lockToken && !ownToken) return false; // another navigation owns the tile
+  if (lockToken && navLocks.get(id) !== lockToken && !ownToken) return false;
+  try {
+    let state = await pageState(id);
+    if (isChatState(state, target)) { recoverTileView(id, 'return', true); return true; }
+    const deadline = Date.now() + RETURN_TIMEOUT_MS;
+    const left = () => Math.max(0, deadline - Date.now());
+    // Bottom-nav chat only helps from a real Muse page; from an error
+    // page go straight to last-good/home.
+    if (state && isGoodMuseUrl(state.href)) {
+      const viaChat = await bottomNavClick(id, 'chat');
+      if (viaChat.ok) {
+        logEvent(type, id, `${name}: returning via bottom-nav chat button (${viaChat.mode}${viaChat.label ? ` "${viaChat.label}"` : ''})`);
+        state = await waitForChatReturn(id, target, Math.min(3000, left()), 900);
+        if (isChatState(state, target)) { recoverTileView(id, 'return', true); return true; }
+      }
+    }
+    if (navigateTileTo(id, target.href)) {
+      state = await waitForChatReturn(id, target, Math.min(8000, left()));
+      const ok = isChatState(state, target)
+        || (state && isGoodMuseUrl(state.href) && state.hasComposer && !state.permissionOnly);
+      logEvent(type, id, `${name}: ${ok ? 'back on original chat (composer verified)' : 'could NOT verify return to original chat'} ${urlHostPath(target.href)}`);
+      recoverTileView(id, 'return', true);
+      return ok;
+    }
     recoverTileView(id, 'return', true);
-    return ok;
+    return false;
+  } finally {
+    releaseNavLock(id, ownToken);
   }
-  recoverTileView(id, 'return', true);
-  return false;
+}
+// v1.0.28: sweep/hunt starting on an error/internal page (or unknown
+// state) recovers to last-good/home once and aborts that cycle — it
+// must never capture chrome-error:// as the "original chat" and then
+// restore it every cycle with a 60s timeout (Hermes Muse 1).
+async function recoverTileFromBadPage(id, state, where) {
+  const href = state && state.href;
+  logEvent('return-to-chat', id,
+    `Muse ${id} ${where} found tile on ${href ? String(href).slice(0, 80) : 'unknown page'}`
+    + ` — recovering to ${urlHostPath(lastGoodOrHome(id))}, aborting this cycle`);
+  if (!views.has(id)) return false;
+  navigateTileTo(id, lastGoodOrHome(id));
+  const target = { href: lastGoodOrHome(id) };
+  const after = await waitForChatReturn(id, target, Math.min(8000, RETURN_TIMEOUT_MS));
+  const ok = !!(after && isGoodMuseUrl(after.href));
+  logEvent('return-to-chat', id,
+    `Muse ${id} recovery ${ok ? `reached ${urlHostPath(after.href)}` : 'did not reach muse.ai yet (home load continues, Failed clears on load)'}`);
+  recoverTileView(id, 'bad-page-recovery', true);
+  return ok;
 }
 
 // ------------------------------------- account-wide approval hunt
@@ -4039,6 +4408,8 @@ async function huntClickPendingRow(id, opts) {
 
 async function huntApproval(id, reason) {
   if (huntInProgress.has(id) || sweepInProgress.has(id)) return;
+  const navToken = acquireNavLock(id, 'hunt');
+  if (!navToken) return;
   huntInProgress.add(id);
   recordEvent('approval_hunt_start', id);
   const acc = ACCOUNTS.find(a => a.id === id);
@@ -4048,18 +4419,21 @@ async function huntApproval(id, reason) {
   let handedOver = false;
   try {
     const state = await pageState(id);
-    if (!state || !state.href) {
-      logEvent('approval-hunt', id, `${name}: hunt aborted — tile page state unknown (${reason})`);
+    if (!state || !isGoodMuseUrl(state.href)) {
+      await recoverTileFromBadPage(id, state, 'hunt');
+      logEvent('approval-hunt', id, `${name}: hunt aborted — tile was not on muse.ai (${reason})`);
       return;
     }
+    noteLastGoodUrl(id, state.href, 'hunt capture');
     if (state.hasReview || state.hasApprove) {
       logEvent('approval-hunt', id, `${name}: hunt skipped — approval card already in this chat (${reason})`);
       return;
     }
-    original = { href: state.href, historyLength: state.historyLength, capturedAt: Date.now() };
+    original = sanitizeReturnTarget(id,
+      { href: state.href, historyLength: state.historyLength, capturedAt: Date.now() }, 'hunt capture');
     huntReturnLock[id] = original;
     chatReturnState[id] = original;
-    logEvent('approval-hunt', id, `${name}: hunting pending approval in another chat (${reason}); original chat ${original.href}`);
+    logEvent('approval-hunt', id, `${name}: hunting pending approval in another chat (${reason}); original chat ${urlHostPath(original.href)}`);
     focusTileView(id);
     // v1.0.23: bottom-nav approval/history button first (the real Muse
     // UI control the user pointed at), verified before clicking rows;
@@ -4073,7 +4447,7 @@ async function huntApproval(id, reason) {
         openedVia = `bottom-nav approval/history (${nav.mode}${nav.label ? ` "${nav.label}"` : ''}, verified: ${verify.markers.join(', ')})`;
       } else {
         logEvent('approval-hunt', id, `${name}: bottom-nav button did not land on an approval/history page — aborting that place, returning, then trying the chats list`);
-        await returnTileToOriginal(id, original, 'approval-hunt');
+        await returnTileToOriginal(id, original, 'approval-hunt', navToken);
       }
     } else {
       logEvent('approval-hunt', id, `${name}: no bottom-nav approval/history button (${nav.reason}; labels=[${(nav.labels || []).map(l => JSON.stringify(l)).join(',')}]) — trying the chats list`);
@@ -4124,9 +4498,10 @@ async function huntApproval(id, reason) {
     if (!handedOver) {
       delete huntReturnLock[id];
       if (original && original.href) {
-        await returnTileToOriginal(id, original, 'approval-hunt');
+        await returnTileToOriginal(id, original, 'approval-hunt', navToken);
       }
     }
+    releaseNavLock(id, navToken);
     recoverTileView(id, 'hunt', true); // v1.0.23 re-assert bounds+visibility
   }
 }
@@ -4297,6 +4672,8 @@ async function sweepApproval(id, reason) {
   const acc = ACCOUNTS.find(a => a.id === id);
   if (!acc || pendingCountdowns.has(id)
       || allowClickInProgress.has(id) || returnInProgress.has(id)) return false;
+  const navToken = acquireNavLock(id, 'sweep');
+  if (!navToken) return false;
   // A card already flagged in this chat with no countdown running is
   // exactly what place=chat approves; a running countdown is left alone
   // (guard above). needsAllow alone no longer skips the sweep.
@@ -4354,7 +4731,7 @@ async function sweepApproval(id, reason) {
   }
   async function backToOriginal(place) {
     if (stopSweep) return false;
-    const ok = await returnTileToOriginal(id, original, 'approval-sweep');
+    const ok = await returnTileToOriginal(id, original, 'approval-sweep', navToken);
     if (!ok) {
       logEvent('approval-sweep', id, `${name}: sweep aborted after place=${place} — could not verify return to original chat`);
       stopSweep = true;
@@ -4429,21 +4806,24 @@ async function sweepApproval(id, reason) {
   }
   try {
     const state = await pageState(id);
-    if (!state || !state.href) {
-      logEvent('approval-sweep', id, `${name}: sweep aborted — tile page state unknown (${reason})`);
+    if (!state || !isGoodMuseUrl(state.href)) {
+      await recoverTileFromBadPage(id, state, 'sweep');
+      logEvent('approval-sweep', id, `${name}: sweep aborted — tile was not on muse.ai (${reason}); recovered to last-good/home, no error-page restore`);
       outcome = 'abort';
       return true;
     }
+    noteLastGoodUrl(id, state.href, 'sweep capture');
     if (state.typing) {
       logEvent('approval-sweep', id, `${name}: sweep skipped — user is typing in this tile (${reason})`);
       return true;
     }
     recordEvent('approval_sweep_start', id, reason.startsWith('weak') ? 'weak-indicator' : 'periodic');
-    original = { href: state.href, historyLength: state.historyLength, capturedAt: Date.now() };
+    original = sanitizeReturnTarget(id,
+      { href: state.href, historyLength: state.historyLength, capturedAt: Date.now() }, 'sweep capture');
     huntReturnLock[id] = original;
     chatReturnState[id] = original;
     logEvent('approval-sweep', id,
-      `${name}: sweep start (${reason}); checking chat, bottom-nav, side-chats, activity; max ${SWEEP_MAX_APPROVALS} approvals, ${Math.round(SWEEP_TIMEOUT_MS / 1000)}s; original chat ${original.href}`);
+      `${name}: sweep start (${reason}); checking chat, bottom-nav, side-chats, activity; max ${SWEEP_MAX_APPROVALS} approvals, ${Math.round(SWEEP_TIMEOUT_MS / 1000)}s; original chat ${urlHostPath(original.href)}`);
     focusTileView(id);
     // Repeat passes until a full pass finds zero pending, or the
     // approval cap / timeout is hit.
@@ -4566,8 +4946,9 @@ async function sweepApproval(id, reason) {
     if (outcome === 'abort') recordEvent('approval_sweep_abort', id);
     delete huntReturnLock[id];
     if (original && original.href && !stopSweep) {
-      await returnTileToOriginal(id, original, 'approval-sweep');
+      await returnTileToOriginal(id, original, 'approval-sweep', navToken);
     }
+    releaseNavLock(id, navToken);
     if (hiddenAccount) {
       if (approved) recordEvent('hidden_account_approved', id, `approved ${approved}`);
       logEvent('hidden-account', id, `approved ${name}: ${approved} approval(s) in background; account sleeps again after its Lite wake check`);
@@ -4672,6 +5053,9 @@ function buildCurrentDiagnosticsDoc() {
     lines: readLogTailLines(),
     eventSummaryToday,
     ram: (Date.now() - lastRamAt > 60000 ? collectRamMetrics('diagnostics') : lastRamMetrics),
+    // v1.0.28: shown-tile native-view state (bounds/visible/attached/
+    // crashed/URL host+path only) so placeholder tiles are diagnosable.
+    tileViews: visibleIds().map(id => tileViewState(id)),
     recentEvents: eventCounts.recentEventLog(eventStore, 200),
     secrets: diagnosticsSecrets(),
   });
@@ -4969,7 +5353,8 @@ function normalizeUrl(u) {
 // not count as returned.
 function isChatState(state, remembered) {
   if (!state || !state.hasComposer || state.permissionOnly) return false;
-  if (!remembered || !remembered.href) return true;
+  if (!isGoodMuseUrl(state.href)) return false; // error/internal page is never "chat"
+  if (!remembered || !remembered.href || !isGoodMuseUrl(remembered.href)) return true;
   return normalizeUrl(state.href) === normalizeUrl(remembered.href);
 }
 
@@ -4978,11 +5363,20 @@ function isChatState(state, remembered) {
 // the remembered chat, so a second approval handled from the
 // permission page still returns to the original chat.
 async function captureChatReturnState(id) {
-  if (huntReturnLock[id]) return huntReturnLock[id]; // v1.0.18 hunt: original chat wins
+  if (huntReturnLock[id]) {
+    huntReturnLock[id] = sanitizeReturnTarget(id, huntReturnLock[id], 'hunt-return-lock');
+    return huntReturnLock[id]; // v1.0.18 hunt: original chat wins
+  }
   const state = await pageState(id);
-  if (state && state.hasComposer && !state.permissionOnly && state.href) {
-    chatReturnState[id] = { href: state.href, historyLength: state.historyLength, capturedAt: Date.now() };
+  if (state && state.hasComposer && !state.permissionOnly && isGoodMuseUrl(state.href)) {
+    chatReturnState[id] = { href: normalizeUrl(state.href), historyLength: state.historyLength, capturedAt: Date.now() };
+    noteLastGoodChatUrl(id, state.href, 'chat capture');
     return chatReturnState[id];
+  }
+  // Error/internal page: keep the previous verified target (sanitized),
+  // never overwrite it with chrome-error:// etc.
+  if (chatReturnState[id]) {
+    chatReturnState[id] = sanitizeReturnTarget(id, chatReturnState[id], 'remembered chat');
   }
   return chatReturnState[id] || null;
 }
@@ -5045,24 +5439,12 @@ async function clickReturnControl(id) {
 // startLoad (pill Loading… -> Loaded, 60s watchdog). Used only as the
 // last return-to-chat fallback.
 function navigateTileTo(id, url) {
-  const view = views.get(id);
-  if (!view) return false;
-  const st = viewLoadState(id);
-  const gen = (st.loadGen || 0) + 1;
-  viewLoad.set(id, { certInfo: null, error: null, everLoaded: st.everLoaded, lastError: null, loadGen: gen, loadStartedAt: Date.now(), status: 'loading', url: '' });
-  pushState();
-  layoutViews();
-  setTimeout(() => {
-    const cur = viewLoadState(id);
-    if (cur.loadGen === gen && cur.status === 'loading') {
-      logEvent('view-load-timeout', id, `return-to-chat navigation never finished loading within ${Math.round(LOAD_CAP_MS / 1000)}s — marked failed so the tile shows Retry`);
-      setViewLoad(id, 'failed', 'Muse is taking too long to load (the page never finished loading). Check your internet connection and press Retry.', 'timeout');
-    }
-  }, LOAD_CAP_MS);
-  try { view.webContents.loadURL(url); return true; } catch (e) {
-    logEvent('approve-return-failed', id, `loadURL(${url}) threw: ${(e && e.message) || e}`);
-    return false;
-  }
+  if (!views.has(id)) return false;
+  // v1.0.28: return navigation caps at 20s (was the 60s load cap —
+  // Hermes Muse 1 timed out at 60s four cycles in a row), the timer
+  // is cancelled on success/new navigation, a timeout recovers to
+  // Muse home, and a non-Muse target is refused inside beginTileLoad.
+  return beginTileLoad(id, url, { kind: 'return', timeoutMs: RETURN_TIMEOUT_MS });
 }
 
 // After a successful approve (auto, manual, or resolved in-page),
@@ -5074,7 +5456,11 @@ function navigateTileTo(id, url) {
 // clicking anything, so a new approval never races the return.
 async function returnToChatAfterApprove(id, via) {
   if (returnInProgress.has(id)) return;
+  const navToken = acquireNavLock(id, 'return');
+  if (!navToken) return; // sweep/hunt owns navigation and returns the tile itself
   returnInProgress.add(id);
+  const returnDeadline = Date.now() + RETURN_TIMEOUT_MS; // 20s max, plain log + home recovery
+  const returnLeft = () => Math.max(0, returnDeadline - Date.now());
   const acc = ACCOUNTS.find(a => a.id === id);
   const name = acc ? acc.name : 'Muse ' + id;
   const attempts = [];
@@ -5084,8 +5470,9 @@ async function returnToChatAfterApprove(id, via) {
     await sleep(1000); // let the approval settle before navigating
     const view = views.get(id);
     if (!view) { recordEvent('return_to_chat_fail', id); returnCounted = true; return; }
-    const remembered = chatReturnState[id] || null;
-    const targetUrl = (remembered && remembered.href) || MUSE_URL;
+    const remembered = sanitizeReturnTarget(id, chatReturnState[id] || null, 'return-to-chat');
+    chatReturnState[id] = remembered;
+    const targetUrl = remembered.href;
     let state = await pageState(id);
     logEvent('approve-return-start', id, `${name} approved (${via}) — returning to chat; now at ${state ? state.href : '(unknown)'} (composer: ${state ? state.hasComposer : '?'}, permission page: ${state ? state.permissionOnly : '?'}), target ${targetUrl}`);
     if (isChatState(state, remembered)) {
@@ -5100,7 +5487,7 @@ async function returnToChatAfterApprove(id, via) {
       const before = stateSignature(state);
       try { await view.webContents.executeJavaScript('history.back()'); } catch {}
       attempts.push(`history.back#${i + 1}`);
-      state = await waitForChatReturn(id, remembered, 2000, 800);
+      state = await waitForChatReturn(id, remembered, Math.min(2000, returnLeft()), 800);
       if (isChatState(state, remembered)) { returned = true; break; }
       if (stateSignature(state) === before) {
         attempts.push('history.back-noop');
@@ -5112,7 +5499,7 @@ async function returnToChatAfterApprove(id, via) {
       const label = await clickReturnControl(id);
       if (label) {
         attempts.push(`click:${label}`);
-        state = await waitForChatReturn(id, remembered, 2000, 800);
+        state = await waitForChatReturn(id, remembered, Math.min(2000, returnLeft()), 800);
         returned = isChatState(state, remembered);
       }
     }
@@ -5122,7 +5509,7 @@ async function returnToChatAfterApprove(id, via) {
         view.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
         view.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
         attempts.push('escape');
-        state = await waitForChatReturn(id, remembered, 1500, 700);
+        state = await waitForChatReturn(id, remembered, Math.min(1500, returnLeft()), 700);
         returned = isChatState(state, remembered);
       } catch {}
     }
@@ -5131,7 +5518,7 @@ async function returnToChatAfterApprove(id, via) {
       const viaChat = await bottomNavClick(id, 'chat');
       if (viaChat.ok) {
         attempts.push(`bottom-nav-chat:${viaChat.mode}`);
-        state = await waitForChatReturn(id, remembered, 3000, 900);
+        state = await waitForChatReturn(id, remembered, Math.min(3000, returnLeft()), 900);
         returned = isChatState(state, remembered);
       }
     }
@@ -5141,7 +5528,7 @@ async function returnToChatAfterApprove(id, via) {
     if (!returned) {
       attempts.push('loadURL');
       if (navigateTileTo(id, targetUrl)) {
-        state = await waitForChatReturn(id, remembered, 8000);
+        state = await waitForChatReturn(id, remembered, Math.min(8000, returnLeft()));
         returned = isChatState(state, remembered);
       }
     }
@@ -5152,17 +5539,27 @@ async function returnToChatAfterApprove(id, via) {
     // reload the remembered chat once so the card reflects reality —
     // gone if approved, or the genuinely new request, whose different
     // fingerprint then triggers auto-allow normally.
-    if (returned && !attempts.includes('loadURL') && !attempts.includes('already-on-chat')) {
+    if (returned && !attempts.includes('loadURL') && !attempts.includes('already-on-chat')
+        && returnLeft() > 3500) {
       await sleep(3000);
       const stale = await pageState(id);
       if (stale && stale.hasReview && isChatState(stale, remembered)) {
         attempts.push('stale-card-refresh');
         logEvent('approve-return-stale', id, `${name}: Review card still visible after return — reloading remembered chat once to refresh it`);
         if (navigateTileTo(id, targetUrl)) {
-          state = await waitForChatReturn(id, remembered, 8000);
+          state = await waitForChatReturn(id, remembered, Math.min(8000, returnLeft()));
           returned = isChatState(state, remembered);
         }
       }
+    }
+    if (!returned && returnLeft() <= 0) {
+      attempts.push('timeout-home-recovery');
+      logEvent('return-to-chat', id,
+        `Muse ${id} return timed out after ${Math.round(RETURN_TIMEOUT_MS / 1000)}s — recovering to Muse home`);
+      navigateTileTo(id, museHomeUrl());
+    } else if (!returned && state && !isGoodMuseUrl(state.href)) {
+      attempts.push('bad-page-home-recovery');
+      navigateTileTo(id, lastGoodOrHome(id));
     }
     recordEvent(returned ? 'return_to_chat_success' : 'return_to_chat_fail', id);
     returnCounted = true;
@@ -5173,6 +5570,7 @@ async function returnToChatAfterApprove(id, via) {
     logEvent('approve-return-failed', id, `${name} approved (${via}) — return threw: ${(e && e.message) || e} via [${attempts.join(', ')}]`);
   } finally {
     returnInProgress.delete(id);
+    releaseNavLock(id, navToken);
     delete huntReturnLock[id]; // v1.0.18: hunt return done (or failed) — unlock
   }
   let returnedToGrid = false;
@@ -6694,6 +7092,59 @@ if (process.env.MUSE_MULTI_TEST_HOOKS === '1') {
     logEvent('tile-view', Number(id), 'test hook: simulated bounds drift (0x0, invisible)');
   });
   onApp('test-minimize', () => { if (win) win.minimize(); });
+  // v1.0.28 harness actions (env-gated only, never in normal use):
+  // drive the real internal paths the Hermes bugs lived in.
+  onApp('test-action', async (_e, d) => {
+    const id = Number(d && d.id) || 1;
+    const action = String((d && d.action) || '');
+    logEvent('test-hook', id, `test action ${action} Muse ${id}`);
+    try {
+      if (action === 'error-page') {
+        const view = views.get(id);
+        if (view) view.webContents.loadURL('http://127.0.0.1:9/unreachable');
+      } else if (action === 'set-return-error') {
+        chatReturnState[id] = { href: 'chrome-error://chromewebdata/', historyLength: 2, capturedAt: Date.now() };
+        huntReturnLock[id] = { href: 'chrome-error://chromewebdata/', historyLength: 2, capturedAt: Date.now() };
+      } else if (action === 'return') {
+        await returnToChatAfterApprove(id, 'test');
+      } else if (action === 'sweep') {
+        await sweepApproval(id, 'test');
+      } else if (action === 'sweep-and-return') {
+        const a = sweepApproval(id, 'test-overlap');
+        const b = returnToChatAfterApprove(id, 'test-overlap');
+        await Promise.allSettled([a, b]);
+      } else if (action === 'detach-tile') {
+        const view = views.get(id);
+        if (view) {
+          try { win.contentView.removeChildView(view); } catch {}
+          try { view.setBounds({ x: 0, y: 0, width: 0, height: 0 }); } catch {}
+          try { view.setVisible(false); } catch {}
+          expectedTileViews.set(id, { bounds: { x: 0, y: 0, width: 0, height: 0 }, visible: false });
+        }
+      } else if (action === 'tile-state') {
+        logTileViewState(id, true);
+      } else if (action === 'name-scan') {
+        accountNameScanAt[id] = 0;
+        await scanAccountName(id);
+        const scan = await scanTileLabels(id);
+        if (scan) applyComposerAdjacentName(id, scan.labels || [], `test-${++nameScanCounter}`);
+      } else if (action === 'slow-return') {
+        // Return navigation to a slow page, then a newer navigation
+        // must cancel the stale return timer (no late navigation).
+        navigateTileTo(id, `${museHomeUrl()}slow?ms=8000`);
+        await sleep(300);
+        beginTileLoad(id, museHomeUrl(), { kind: 'load' });
+      } else if (action === 'slow-return-timeout') {
+        navigateTileTo(id, `${museHomeUrl()}slow?ms=30000`);
+      } else if (action === 'goto') {
+        const view = views.get(id);
+        if (view && d.url) view.webContents.loadURL(String(d.url));
+      }
+    } catch (e) {
+      logEvent('test-hook', id, `test action ${action} failed: ${(e && e.message) || e}`);
+    }
+    pushState();
+  });
   onApp('test-restore', () => { if (win) { win.restore(); win.show(); } });
 }
 onApp('get-companion-info', () => { sendCompanionInfo(); });

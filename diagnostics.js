@@ -1,4 +1,4 @@
-// Muse Multi v1.0.23 — diagnostics log sanitizing for auto-upload.
+// Muse Multi v1.0.28 — diagnostics log sanitizing for auto-upload.
 //
 // The user asked (2026-12-14) for the app log to upload itself to his
 // Firebase so the assistant can read it without him relaying lines by
@@ -101,7 +101,7 @@ function sanitizeRecentEvents(entries, secrets) {
   }).filter(Boolean);
 }
 
-function buildDiagnosticsDoc({ version, uiVersion, platform, lines, eventSummaryToday, recentEvents, ram, secrets, now }) {
+function buildDiagnosticsDoc({ version, uiVersion, platform, lines, eventSummaryToday, recentEvents, ram, tileViews, secrets, now }) {
   const cleanLines = sanitizeLogLines(lines, secrets);
   return {
     version: String(version || ''),
@@ -111,6 +111,22 @@ function buildDiagnosticsDoc({ version, uiVersion, platform, lines, eventSummary
     lines: cleanLines,
     eventSummaryToday: eventSummaryToday || null,
     recentEvents: sanitizeRecentEvents(recentEvents, secrets),
+    // v1.0.28 shown-tile native-view state: bounds/visible/attached/
+    // crashed + URL host/path only (query/fragment stripped here too).
+    tileViews: Array.isArray(tileViews) ? tileViews.slice(0, 8).map(t => ({
+      id: Number(t && t.id) || null,
+      label: sanitizeLogLine(String((t && t.label) || '').slice(0, 24), secrets),
+      status: ['loaded', 'loading', 'failed', 'sleeping'].includes(t && t.status) ? t.status : 'sleeping',
+      bounds: t && t.bounds ? {
+        x: Number(t.bounds.x) || 0, y: Number(t.bounds.y) || 0,
+        width: Number(t.bounds.width) || 0, height: Number(t.bounds.height) || 0,
+      } : null,
+      visible: !!(t && t.visible),
+      attached: !!(t && t.attached),
+      crashed: !!(t && t.crashed),
+      url: sanitizeLogLine(String((t && t.url) || '').split(/[?#]/)[0].slice(0, 120), secrets),
+      placeholderMs: Math.max(0, Number(t && t.placeholderMs) || 0),
+    })) : [],
     // v1.0.23 per-tile RAM: numbers + Muse N labels + shown/hidden only.
     ram: ram && Array.isArray(ram.tiles) ? {
       at: String(ram.at || ''),
