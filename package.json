@@ -23,7 +23,8 @@
       "updater.js",
       "updater-apply.js",
       "diagnostics.js",
-      "ui-update.js"
+      "ui-update.js",
+      "assets/**/*"
     ],
     "mac": {
       "category": "public.app-category.productivity",
@@ -68,7 +69,7 @@
   "dependencies": {
     "electron-updater": "^6.3.0"
   },
-  "description": "Muse Multi v1.0.35 \u2014 up to 100 saved Muse accounts in one Windows window, Lite 1/4 shown tiles with sleeping profiles, per-account Always Allow with 3/4/5s delay, cloud profile sync (Firebase, optional), Chrome + Mobile Live Companions with real chat history/preview/unread sync via the laptop host, auto-update",
+  "description": "Muse Multi v1.0.36 \u2014 engine-first: phone/browser is main, desktop holds up to 100 profiles in tray with capped live pool (shown <=4 + hidden batch <=2), priority tiers (Auto-approve/Active/Low wake-check-sleep), per-account Always Allow, chat history sync via laptop host, auto-update",
   "devDependencies": {
     "electron": "^32.0.0",
     "electron-builder": "^25.0.0"
@@ -83,5 +84,5 @@
     "start": "electron .",
     "make-ui-bundle": "node scripts/make-ui-bundle.js"
   },
-  "version": "1.0.35"
+  "version": "1.0.36"
 }

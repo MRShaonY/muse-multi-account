@@ -97,8 +97,27 @@ function isApprovalLabel(s) {
 
 // Strict: returns the matched label, or '' when this is not a clickable
 // approval control of the given kind.
+
+// v1.0.36 NO-WRONG-CLICK safeguards: a real approval control sits in
+// an approval context (Decline/Deny beside it, or permission/review/
+// request text around it). A lone "Allow" elsewhere (notifications,
+// cookies, settings) is never clicked. Disabled controls never match.
+function isDisabledControl(el) {
+  return !!(el.disabled || (el.getAttribute && el.getAttribute('aria-disabled') === 'true'));
+}
+function hasApprovalContext(el) {
+  let node = el;
+  for (let depth = 0; depth < 7 && node; depth++, node = node.parentElement) {
+    const t = ((node.innerText || node.textContent || '') + '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (t.length > 700) break;
+    if (/decline|deny|permission|needs review|approval|requesting|wants to/.test(t)) return true;
+  }
+  return false;
+}
+
 function matchesKind(el, kind) {
-  if (!el || !isRendered(el)) return ''; // not rendered
+  if (!el || !isRendered(el) || isDisabledControl(el)) return ''; // not rendered/disabled
+  if (!hasApprovalContext(el)) return ''; // v1.0.36 lone Allow elsewhere = never
   for (const v of textsOf(el)) {
     const t = (v || '').trim().replace(/\s+/g, ' ').toLowerCase();
     if (kind === 'review') {

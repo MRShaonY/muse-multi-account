@@ -174,6 +174,21 @@ function applyI18n() {
   if ($('companionOn')) $('companionOn').checked = state.companionEnabled !== false;
   if ($('companionLanOn')) $('companionLanOn').checked = !!state.companionLan;
   if ($('companionTestOn')) $('companionTestOn').checked = !!state.companionTestMode;
+  if ($('engineModeOn')) $('engineModeOn').checked = state.engineMode !== false;
+  if ($('startInTrayOn')) $('startInTrayOn').checked = state.startInTray !== false;
+  if ($('autoApprovePausedOn')) $('autoApprovePausedOn').checked = !!state.autoApprovePaused;
+  if ($('idleSleepSel')) $('idleSleepSel').value = String(state.idleSleepMinutes != null ? state.idleSleepMinutes : 10);
+  if ($('lowTierSel')) $('lowTierSel').value = String(state.lowTierHours || 3);
+  if ($('autoCycleSel')) $('autoCycleSel').value = String(state.approvalSweepMinutes === 1 ? 1 : 2);
+  if ($('engineStatus') && state.engine) {
+    const e = state.engine;
+    $('engineStatus').textContent = (state.autoApprovePaused ? '⏸ Auto approve PAUSED · ' : '● Engine running — control from phone/browser · ')
+      + `${e.live} live · ${e.sleeping} sleeping · ${e.saved} saved`;
+  }
+  if ($('engineInfo') && state.engine) {
+    const e = state.engine; const tc = e.tiers || {};
+    $('engineInfo').textContent = `Tiers: Auto ${tc.auto || 0} · Active ${tc.active || 0} · Low ${tc.low || 0} (wake every ${e.lowTierHours || 3}h) · max ${e.maxLive || 6} live views`;
+  }
   $('themeBtn').textContent = state.theme === 'dark' ? '☀ Light' : '☾ Dark';
 }
 
@@ -838,6 +853,15 @@ if ($('advancedModeOn')) $('advancedModeOn').onchange = (e) => window.museMulti.
 if ($('companionOn')) $('companionOn').onchange = (e) => window.museMulti.toggleCompanion(e.target.checked);
 if ($('companionLanOn')) $('companionLanOn').onchange = (e) => window.museMulti.toggleCompanionLan(e.target.checked);
 if ($('companionTestOn')) $('companionTestOn').onchange = (e) => window.museMulti.toggleCompanionTest(e.target.checked);
+if ($('engineModeOn')) $('engineModeOn').onchange = (e) => window.museMulti.toggleEngineMode(e.target.checked);
+if ($('startInTrayOn')) $('startInTrayOn').onchange = (e) => window.museMulti.toggleStartInTray(e.target.checked);
+if ($('autoApprovePausedOn')) $('autoApprovePausedOn').onchange = (e) => window.museMulti.toggleAutoApprovePaused(e.target.checked);
+if ($('idleSleepSel')) $('idleSleepSel').onchange = (e) => window.museMulti.setIdleSleepMinutes(Number(e.target.value));
+if ($('lowTierSel')) $('lowTierSel').onchange = (e) => window.museMulti.setLowTierHours(Number(e.target.value));
+if ($('autoCycleSel')) $('autoCycleSel').onchange = (e) => window.museMulti.setApprovalSweepMinutes(Number(e.target.value));
+if ($('bulkTop5Btn')) $('bulkTop5Btn').onclick = () => window.museMulti.bulkTopTier(5);
+if ($('bulkTop10Btn')) $('bulkTop10Btn').onclick = () => window.museMulti.bulkTopTier(10);
+if ($('engineHideBtn')) $('engineHideBtn').onclick = () => window.museMulti.engineHide();
 $('approvalSweepMinutes').onchange = (e) => window.museMulti.setApprovalSweepMinutes(Number(e.target.value));
 $('instantUiUpdatesOn').onchange = (e) => window.museMulti.toggleInstantUiUpdates(e.target.checked);
 $('copyTileScanBtn').onclick = async () => {

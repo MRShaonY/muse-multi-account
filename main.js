@@ -5,7 +5,7 @@
 // Partition rule (NEVER break it): an existing account keeps its
 // persist:muse-<id> forever. Renaming a partition logs that account out.
 'use strict';
-const { app, BrowserWindow, WebContentsView, ipcMain, net, session, screen, Notification, dialog, safeStorage, clipboard, powerMonitor } = require('electron');
+const { app, BrowserWindow, WebContentsView, ipcMain, net, session, screen, Notification, dialog, safeStorage, clipboard, powerMonitor, Tray, Menu, nativeImage } = require('electron');
 // v1.0.29 tile-paint fix (Hermes v1.0.28: ALL 4 tiles showed the shell
 // placeholder while logs said loaded/visible/attached): Windows native
 // window occlusion can stop a WebContentsView painting when another
@@ -145,6 +145,25 @@ let companionStatus = { listening: false, host: '127.0.0.1', port: 4780, error: 
 // stay in the tile partitions; only whitelisted message text/role/time
 // is extracted. lastSeen hashes persist locally (never synced, no text).
 let mirrorShareOff = new Set();
+// v1.0.36 engine-first (user direction 2026-12-15): phone/browser is the
+// MAIN interface; this desktop app is the light engine/manage scope —
+// profiles + logins live here, auto approve always runs here, RAM stays
+// capped. Engine mode: tray icon, close = hide to tray (engine keeps
+// running), optional start-in-tray after login. Idle shown tiles sleep
+// while the window is hidden and join the hidden rotation, so auto
+// approve never stops. autoApprovePaused is runtime-only (tray/Settings)
+// so a restart never silently stays paused.
+let engineMode = true;
+let startInTray = true;
+let idleSleepMinutes = 10; // 0 = never, else 5|10|30
+let engineNoticeShown = false;
+let autoApprovePaused = false;
+let tray = null;
+let quitting = false;
+let windowHiddenSince = 0;
+let idleSleptShown = new Set(); // shown tiles slept for RAM while hidden
+let idleSleepTimer = null;
+let engineStartHideDone = false;
 const historyStore = new mirrorHistory.HistoryStore();
 let mirrorHistoryTimer = null;
 const mirrorHistoryLogSig = {}; // id -> last logged strategy/count signature
@@ -983,7 +1002,12 @@ function startLoad(id, force) {
 function syncTileLoading() {
   if (!loggedIn) return;
   const shown = visibleIds();
+  const windowVisible = !!(win && win.isVisible() && !win.isMinimized());
   for (const id of shown) {
+    // v1.0.36: an idle-slept shown tile stays asleep while the window
+    // is hidden (RAM); showing the window wakes shown tiles together.
+    if (idleSleptShown.has(id) && !windowVisible) continue;
+    if (idleSleptShown.has(id) && windowVisible) idleSleptShown.delete(id);
     if (viewLoadState(id).status === 'sleeping') startLoad(id);
   }
   // v1.0.27 Lite: a view that is no longer shown sleeps (destroyed)
@@ -1247,6 +1271,18 @@ function applyStateObject(s) {
   if (typeof s.companionLan === 'boolean') companionLan = s.companionLan;
   if (typeof s.companionTestMode === 'boolean' && process.env.MUSE_MULTI_MIRROR_TEST !== '1') companionTestMode = s.companionTestMode;
   if (Array.isArray(s.mirrorShareOff)) mirrorShareOff = new Set(s.mirrorShareOff.filter(id => known.has(id)));
+  if (typeof s.engineMode === 'boolean') engineMode = s.engineMode;
+  if (typeof s.startInTray === 'boolean') startInTray = s.startInTray;
+  if ([0, 5, 10, 30].includes(s.idleSleepMinutes)) idleSleepMinutes = s.idleSleepMinutes;
+  if (typeof s.engineNoticeShown === 'boolean') engineNoticeShown = s.engineNoticeShown;
+  if (s.accountTiers && typeof s.accountTiers === 'object') {
+    accountTiers = {};
+    for (const [k, v] of Object.entries(s.accountTiers)) {
+      if (known.has(Number(k)) && ['auto', 'active', 'low'].includes(v)) accountTiers[k] = v;
+    }
+  }
+  if ([1, 3, 5, 10].includes(s.lowTierHours)) lowTierHours = s.lowTierHours;
+  if (s.tierLastSyncAt && typeof s.tierLastSyncAt === 'object') tierLastSyncAt = s.tierLastSyncAt;
   if (s.mirrorSeen && typeof s.mirrorSeen === 'object') historyStore.restoreSeen(s.mirrorSeen);
   // v1.0.5: the old optional PIN is gone (superseded by the mandatory
   // login gate). A pinHash left in an older state file is simply ignored
@@ -1284,6 +1320,8 @@ function saveState() {
       language, layout, pinnedSets, priorityMode, priorityOrder,
       autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, instantUiUpdates, advancedMode, companionEnabled, companionLan, companionTestMode, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
       mirrorShareOff: [...mirrorShareOff], mirrorSeen: historyStore.serializeSeen(),
+      engineMode, startInTray, idleSleepMinutes, engineNoticeShown,
+      accountTiers, lowTierHours, tierLastSyncAt,
       nextAccountIdFloor,
     }, null, 2);
     const tmp = statePath() + '.tmp';
@@ -1342,11 +1380,11 @@ function statePayload() {
       auth: authPayload(), delays: {}, focusedId, history: [], language, layout,
       needsAllow: [], noButton: {}, pinnedSets: { A: null, B: null, C: null },
       priorityMode, priorityOrder: [], queue: [], scheduled: [], sleepInactive,
-      autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, instantUiUpdates, advancedMode, soundOn, starred: [], templates: [], theme, update: updateState, usageReport: null, version: app.getVersion(), uiVersion: currentUiVersion(), uiSource: activeUiSource, lastUiUpdate, viewLoad: {}, diagnostics: { logPath: '', recentLog: [], tileScan: {}, uploadStatus: '', ui: uiDiagnostics(), ram: null },
+      autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, instantUiUpdates, advancedMode, soundOn, starred: [], templates: [], theme, engineMode, startInTray, idleSleepMinutes, autoApprovePaused, update: updateState, usageReport: null, version: app.getVersion(), uiVersion: currentUiVersion(), uiSource: activeUiSource, lastUiUpdate, viewLoad: {}, diagnostics: { logPath: '', recentLog: [], tileScan: {}, uploadStatus: '', ui: uiDiagnostics(), ram: null },
     };
   }
   return {
-    accounts: ACCOUNTS.map(a => ({ autoName: a.autoName || null, baseName: `Muse ${a.id}`, color: a.color, group: a.group, id: a.id, name: accountDisplayName(a), nameSource: a.nameSource || null, partition: a.partition, mirrorShare: !mirrorShareOff.has(a.id) })),
+    accounts: ACCOUNTS.map(a => ({ autoName: a.autoName || null, baseName: `Muse ${a.id}`, color: a.color, group: a.group, id: a.id, name: accountDisplayName(a), nameSource: a.nameSource || null, partition: a.partition, mirrorShare: !mirrorShareOff.has(a.id), tier: tierOf(a.id) })),
     activity, allowDebug, alwaysAllow: [...alwaysAllow], autoAllowLog: autoAllowLog.slice(-20), autoFront,
     auth: authPayload(),
     delays, focusedId, history: history.slice(0, 30), language, layout,
@@ -1354,6 +1392,7 @@ function statePayload() {
     noButton,
     pinnedSets, priorityMode, priorityOrder, queue: queue.map(q => ({ at: q.at, id: q.id, snoozedUntil: q.snoozedUntil })),
     autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, instantUiUpdates, advancedMode, companionEnabled, companionLan, companionTestMode, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
+    engineMode, startInTray, idleSleepMinutes, autoApprovePaused, engine: engineStatus(), lowTierHours,
     update: updateState,
     usageReport: usageReportPayload(),
     version: app.getVersion(),
@@ -1395,17 +1434,23 @@ let liteWakeNextAt = {}; // id -> earliest next rotation wake
 let liteWakePriority = []; // ids to wake first (just turned ON / manual)
 let liteLastWakeAt = {}; // id -> last wake start (cycle estimate)
 function isHiddenAccount(id) {
-  return loggedIn && !visibleIds().includes(id);
+  return loggedIn && (!visibleIds().includes(id) || idleSleptShown.has(id));
 }
 function hiddenAlwaysAllowIds() {
   const shown = visibleIds();
   // Priority order first, so the accounts the user ranked highest are
   // checked earliest in each rotation cycle.
-  return priorityOrder.filter(id => alwaysAllow.has(id) && !shown.includes(id)
+  return priorityOrder.filter(id => alwaysAllow.has(id)
+    && (!shown.includes(id) || idleSleptShown.has(id))
     && ACCOUNTS.some(a => a.id === id));
 }
+// v1.0.36 hard live-pool cap: shown tiles (<=4) + hidden Always-Allow
+// rotation batch (<=2 concurrent wakes). Every other saved profile is
+// asleep with NO view (login only on disk) — 100 profiles cost the
+// same live RAM as 10.
+const MAX_HIDDEN_WAKE = 2;
 function liteSlots() {
-  return Math.max(1, MAX_SHOWN_VIEWS - visibleIds().length);
+  return MAX_HIDDEN_WAKE;
 }
 function liteStats() {
   const shown = visibleIds();
@@ -1419,6 +1464,8 @@ function liteStats() {
     maxShown: MAX_SHOWN_VIEWS,
     maxAccounts: MAX_ACCOUNTS,
     slots: liteSlots(),
+    maxLive: MAX_SHOWN_VIEWS + MAX_HIDDEN_WAKE,
+    idleSleptShown: [...idleSleptShown].filter(id => !views.has(id)).length,
   };
 }
 function accountBusy(id) {
@@ -1432,7 +1479,9 @@ function accountBusy(id) {
 // countdown running for an OFF account). Returns true if slept.
 function sleepAccountView(id, reason) {
   if (!views.has(id)) return false;
-  if (visibleIds().includes(id)) return false; // shown tiles stay live
+  // Shown tiles stay live — except v1.0.36 idle-slept shown tiles
+  // (window hidden; they join the hidden rotation instead).
+  if (visibleIds().includes(id) && !idleSleptShown.has(id)) return false;
   if (accountBusy(id)) return false;
   const acc = ACCOUNTS.find(a => a.id === id);
   if (acc && acc.needsAllow && !alwaysAllow.has(id)) return false;
@@ -1447,12 +1496,36 @@ function sleepAccountView(id, reason) {
   pushState();
   return true;
 }
+// v1.0.36 auto-approve tier rotation: hidden auto profiles are NOT
+// all live — wake/check a small batch (<=2), approve if pending,
+// sleep, next. Dues are staggered priority-wise so the full cycle
+// covers every auto profile within the configured interval
+// (approvalSweepMinutes 1|2, default 2; shown/working tiles may stay
+// live and are checked in place).
+function autoCycleMs() { return sweepIntervalMs(); }
+function scheduleAutoRotation(reason) {
+  const hidden = hiddenAlwaysAllowIds();
+  if (!hidden.length) return;
+  const pairs = Math.ceil(hidden.length / MAX_HIDDEN_WAKE);
+  const slotMs = Math.floor(autoCycleMs() / pairs);
+  const now = Date.now();
+  hidden.forEach((id, i) => {
+    const offset = Math.floor(i / MAX_HIDDEN_WAKE) * slotMs;
+    // Keep an already-due/overdue check due; otherwise stagger.
+    if (!liteWakeNextAt[id] || liteWakeNextAt[id] > now + autoCycleMs()) {
+      liteWakeNextAt[id] = now + offset;
+    }
+  });
+  logEvent('tier', null,
+    `auto-approve rotation: ${hidden.length} hidden profile(s), batch ${MAX_HIDDEN_WAKE}, `
+    + `staggered dues, full cycle about ${Math.round(autoCycleMs() / 60000)}m (${reason || 'schedule'})`);
+}
 function ensureHiddenAlwaysAllowViews(reason) {
-  if (!loggedIn) return;
+  if (!loggedIn || autoApprovePaused) return; // v1.0.36 tray pause
   // Cleanup: an awake hidden account that became shown is just a tile
   // now; one turned OFF while hidden sleeps at once (RAM guard).
   for (const id of [...liteAwakeHidden]) {
-    if (visibleIds().includes(id)) { liteAwakeHidden.delete(id); hiddenCreatedViews.delete(id); continue; }
+    if (visibleIds().includes(id) && !idleSleptShown.has(id)) { liteAwakeHidden.delete(id); hiddenCreatedViews.delete(id); continue; }
     if (!alwaysAllow.has(id)) sleepAccountView(id, 'Always Allow OFF while hidden');
   }
   const hidden = hiddenAlwaysAllowIds();
@@ -1489,13 +1562,13 @@ function ensureHiddenAlwaysAllowViews(reason) {
 async function wakeHiddenAccount(id, reason) {
   if (!loggedIn || liteAwakeHidden.has(id)) return false;
   const acc = ACCOUNTS.find(a => a.id === id);
-  if (!acc || !alwaysAllow.has(id) || visibleIds().includes(id)) return false;
+  if (!acc || !alwaysAllow.has(id) || !isHiddenAccount(id)) return false;
   liteAwakeHidden.add(id);
   hiddenCreatedViews.add(id);
   liteLastWakeAt[id] = Date.now();
+  const wakeStartedAt = liteLastWakeAt[id];
   const hiddenCount = hiddenAlwaysAllowIds().length;
-  const cycleMin = Math.max(1, Math.round(
-    (hiddenCount / liteSlots()) * (sweepIntervalMs() / 60000)));
+  const cycleMin = Math.max(1, Math.round(autoCycleMs() / 60000));
   logEvent('lite', id,
     `wake Muse ${id} for hidden Always-Allow check (${reason || 'rotation'}); `
     + `${hiddenCount} hidden ON, ${liteSlots()} rotation slot(s), full cycle about ${cycleMin} min at the current check interval; shown layout untouched`);
@@ -1517,7 +1590,7 @@ async function wakeHiddenAccount(id, reason) {
       await sleep(400);
     }
     if (!loggedIn || !views.has(id)) return false;
-    if (visibleIds().includes(id)) { liteAwakeHidden.delete(id); return true; } // user opened it
+    if (!isHiddenAccount(id)) { liteAwakeHidden.delete(id); return true; } // user opened it
     // Direct-detection evidence + name, same as the tile-scan timer.
     const wakeScanId = `wake-${++nameScanCounter}`;
     try {
@@ -1535,7 +1608,7 @@ async function wakeHiddenAccount(id, reason) {
     // sweepApproval guards ON-only + busy itself; if a countdown is
     // already running from direct detection it returns at once and
     // the settle wait below covers the approve.
-    if (approvalSweep && alwaysAllow.has(id) && !visibleIds().includes(id)) {
+    if (approvalSweep && alwaysAllow.has(id) && isHiddenAccount(id)) {
       await sweepApproval(id, 'hidden-rotation');
     } else {
       await sleep(Math.min(3000, LITE_WAKE_SETTLE_MS)); // let direct detection fire
@@ -1546,7 +1619,7 @@ async function wakeHiddenAccount(id, reason) {
     // manual Approve wakes the account first.
     const settleDeadline = Date.now() + LITE_WAKE_SETTLE_MS;
     while (Date.now() < settleDeadline && loggedIn && views.has(id)
-        && !visibleIds().includes(id) && accountBusy(id)) {
+        && isHiddenAccount(id) && accountBusy(id)) {
       await sleep(400);
     }
     return true;
@@ -1554,8 +1627,13 @@ async function wakeHiddenAccount(id, reason) {
     logEvent('lite', id, `wake check Muse ${id} failed (${(e && e.message) || e}) — sleeping, retries next cycle`);
     return false;
   } finally {
-    liteWakeNextAt[id] = Date.now() + sweepIntervalMs();
-    if (loggedIn && !visibleIds().includes(id)) {
+    // Next wake one full cycle after this wake STARTED (phase kept,
+    // so staggered dues stay staggered); minimum 10s gap if the
+    // check itself ran long.
+    liteWakeNextAt[id] = Math.max(Date.now() + 10000, wakeStartedAt + autoCycleMs());
+    logEvent('tier', id,
+      `Muse ${id} auto-approve check done in ${Math.round((Date.now() - wakeStartedAt) / 1000)}s — sleeping, next rotation wake in ${Math.round((liteWakeNextAt[id] - Date.now()) / 1000)}s (cycle ~${Math.round(autoCycleMs() / 60000)}m)`);
+    if (loggedIn && isHiddenAccount(id)) {
       if (!sleepAccountView(id, 'hidden check done')) {
         // Busy past the settle cap or pending for the user: stay awake
         // and let sync/timer sleep it once free (never force-close).
@@ -1720,14 +1798,14 @@ function layoutViews(opts) {
     // v1.0.23 hidden Always-Allow account: live offscreen view (full
     // size, parked off-window) so detection/sweep approve in background.
     // Never covers the Settings modal (x is off-window), never focused.
-    if (idx === -1 && loggedIn && alwaysAllow.has(acc.id)
+    if ((idx === -1 || idleSleptShown.has(acc.id)) && loggedIn && alwaysAllow.has(acc.id)
         && liteAwakeHidden.has(acc.id)
         && st !== 'failed' && st !== 'sleeping') {
       assertTileView(acc.id, v, HIDDEN_OFFSCREEN_BOUNDS, true);
       expectedTileViews.set(acc.id, { bounds: HIDDEN_OFFSCREEN_BOUNDS, visible: true, hidden: true });
       continue;
     }
-    if (idx === -1 || settingsOpen || !loggedIn || st === 'failed' || st === 'sleeping') {
+    if (idx === -1 || idleSleptShown.has(acc.id) || settingsOpen || !loggedIn || st === 'failed' || st === 'sleeping') {
       const zero = { x: 0, y: 0, width: 0, height: 0 };
       assertTileView(acc.id, v, zero, false);
       // v1.0.14 background requirement: a SHOWN tile keeps detecting and
@@ -1868,6 +1946,7 @@ function tileViewProblems(id, t) {
 // bounds/visibility problems are asserted in place.
 function recoverTileView(id, reason, _forceRepaintIgnored, opts) {
   if (!win || !loggedIn || settingsOpen) return false;
+  if (idleSleptShown.has(id)) return false; // v1.0.36 asleep for RAM, rotation owns it
   if (!visibleIds().includes(id)) return false;
   const o = opts || {};
   const acc = ACCOUNTS.find(a => a.id === id);
@@ -2032,6 +2111,7 @@ function startTileViewWatchdog() {
   tileViewWatchdogTimer = setInterval(() => {
     if (!loggedIn || settingsOpen || !win) return;
     for (const id of visibleIds()) {
+      if (idleSleptShown.has(id)) continue; // v1.0.36 idle-slept: no watchdog wake
       const t = logTileViewState(id, false);
       const problems = tileViewProblems(id, t);
       if (problems.length) {
@@ -2332,6 +2412,277 @@ function maybeRefreshFirebaseSession(reason) {
   lastFirebaseRefreshCheckAt = now;
   ensureFirebaseSession(reason || 'resume check');
 }
+
+// ------------------------------------------------- v1.0.36 engine/tray
+// Desktop = engine. Phone/browser = main interface. The window is only
+// for login/manage; closing it hides to the tray and auto approve,
+// sweep, companion mirror and history sync keep running in main.
+function engineStatus() {
+  const lite = liteStats();
+  return {
+    engineMode, startInTray, idleSleepMinutes, autoApprovePaused,
+    windowVisible: !!(win && win.isVisible() && !win.isMinimized()),
+    saved: lite.saved, shown: lite.shown, live: lite.live,
+    sleeping: lite.sleeping, maxLive: lite.maxLive, tiers: tierCounts(),
+    lowTierHours,
+    companionListening: !!companionStatus.listening,
+    mirrorPort: companionStatus.port || 4780,
+  };
+}
+function trayIcon() {
+  try {
+    const p = require('path').join(__dirname, 'assets', 'tray.png');
+    const img = nativeImage.createFromPath(p);
+    if (img && !img.isEmpty()) return img;
+  } catch {}
+  return nativeImage.createEmpty();
+}
+function refreshTray() {
+  if (!tray) return;
+  const st = engineStatus();
+  tray.setToolTip(`Muse Multi engine — ${st.live} live / ${st.sleeping} sleeping of ${st.saved}`
+    + `${autoApprovePaused ? ' · auto approve PAUSED' : ''}`);
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: 'Open Muse Multi', click: () => showEngineWindow('tray') },
+    { label: autoApprovePaused ? 'Resume auto approve' : 'Pause auto approve',
+      click: () => setAutoApprovePaused(!autoApprovePaused, 'tray') },
+    { label: `Engine: ${st.live} live, ${st.sleeping} sleeping, ${st.saved} saved`, enabled: false },
+    { type: 'separator' },
+    { label: 'Quit Muse Multi', click: () => { quitting = true; app.quit(); } },
+  ]));
+}
+function createTray() {
+  if (tray || !engineMode) return;
+  try {
+    tray = new Tray(trayIcon());
+    tray.on('click', () => showEngineWindow('tray-click'));
+    tray.on('double-click', () => showEngineWindow('tray-double-click'));
+    refreshTray();
+    logEvent('engine', null, 'tray icon created — close hides to tray, engine keeps running');
+  } catch (e) {
+    logEvent('engine', null, `tray unavailable (${(e && e.message) || e}) — close will quit normally`);
+    tray = null;
+  }
+}
+function destroyTray() {
+  if (tray) { try { tray.destroy(); } catch {} tray = null; }
+}
+function showEngineWindow(reason) {
+  if (!win) return;
+  windowHiddenSince = 0;
+  if (win.isMinimized()) win.restore();
+  win.show(); win.focus();
+  // Wake idle-slept shown tiles together (instant model preserved).
+  idleSleptShown.clear();
+  syncTileLoading(); layoutViews();
+  setTimeout(() => recoverAllTileViews('engine-show'), 300);
+  logEvent('engine', null, `window shown (${reason || 'open'}) — shown tiles waking`);
+  pushState(); refreshTray();
+}
+function hideToTray(reason) {
+  if (!win) return;
+  createTray();
+  if (!tray) return; // no tray = never strand the user without a window
+  win.hide();
+  windowHiddenSince = Date.now();
+  logEvent('engine', null,
+    `window hidden to tray (${reason || 'close'}) — engine keeps running: auto approve, sweep, mirror, history`);
+  if (!engineNoticeShown) {
+    engineNoticeShown = true; saveState();
+    notify('Muse Multi engine is running',
+      'Control from your phone/browser. Click the tray icon to open, pause auto approve, or quit.');
+  }
+  pushState(); refreshTray();
+}
+function setAutoApprovePaused(value, source) {
+  autoApprovePaused = !!value;
+  logEvent('engine', null, autoApprovePaused
+    ? `auto approve PAUSED (${source || 'settings'}) — approvals wait, nothing auto-clicks`
+    : `auto approve RESUMED (${source || 'settings'})`);
+  if (!autoApprovePaused) {
+    for (const acc of ACCOUNTS) maybeStartPendingCountdown(acc.id);
+    ensureHiddenAlwaysAllowViews('resume');
+  }
+  pushState(); refreshTray();
+}
+// Idle shown-tile sleep: window hidden/minimized for idleSleepMinutes
+// -> shown tiles sleep (view destroyed, login kept) and join the
+// hidden rotation (auto tier) / tier scheduler (active/low), so RAM
+// drops to the rotation batch only. Busy/pending tiles never sleep.
+function startIdleSleepTimer() {
+  if (idleSleepTimer) return;
+  const tickMs = Number(process.env.MUSE_MULTI_IDLE_TICK_MS) || 30000;
+  idleSleepTimer = setInterval(() => {
+    if (!loggedIn || !win) return;
+    const hidden = !win.isVisible() || win.isMinimized();
+    if (!hidden) { windowHiddenSince = 0; return; }
+    if (!windowHiddenSince) windowHiddenSince = Date.now();
+    if (!idleSleepMinutes) return;
+    if (Date.now() - windowHiddenSince < idleSleepMinutes * 60000) return;
+    let slept = 0;
+    for (const id of visibleIds()) {
+      if (!views.has(id) || idleSleptShown.has(id)) continue;
+      const acc = ACCOUNTS.find(a => a.id === id);
+      if (accountBusy(id) || (acc && acc.needsAllow)) continue;
+      idleSleptShown.add(id);
+      if (sleepAccountView(id, `idle shown tile, window hidden ${idleSleepMinutes}m (engine)`)) slept += 1;
+      else idleSleptShown.delete(id);
+    }
+    if (slept) {
+      logEvent('engine', null,
+        `idle sleep: ${slept} shown tile(s) slept — ${liteStats().live} live view(s) left (rotation batch only)`);
+      ensureHiddenAlwaysAllowViews('idle-sleep');
+      collectRamMetrics('idle-sleep');
+      pushState(); refreshTray();
+    }
+  }, tickMs);
+  if (idleSleepTimer.unref) idleSleepTimer.unref();
+}
+
+// ------------------------------------------------- v1.0.36 priority tiers
+// User sets priority among up to 100 profiles:
+//  auto   = top 5-10 auto-approve tier: Always Allow ON, frequent
+//           checks (sweep interval), always covered by rotation.
+//  active = working tier: history/preview sync to phone/browser every
+//           few minutes (wake batch, then sleep).
+//  low    = rest: checked/synced only every lowTierHours (1/2/5h),
+//           then visible in mobile/browser; asleep between checks.
+// All wakes share the hard pool: shown <=4 + hidden batch <=2.
+let accountTiers = {}; // id -> 'auto'|'active'|'low'
+let lowTierHours = 3; // 1|3|5|10 — brief wake-check-sleep, then asleep (Muse works server-side)
+let tierLastSyncAt = {}; // id -> ms, persisted (spacing survives restart)
+let tierAwake = new Set();
+let tierTimer = null;
+const ACTIVE_TIER_SYNC_MS = Number(process.env.MUSE_MULTI_ACTIVE_TIER_MS) || 5 * 60000;
+function tierOf(id) {
+  const t = accountTiers[id];
+  if (t === 'auto' || t === 'active' || t === 'low') return t;
+  return alwaysAllow.has(id) ? 'auto' : 'active';
+}
+function tierCounts() {
+  const c = { auto: 0, active: 0, low: 0, liveByTier: { auto: 0, active: 0, low: 0 } };
+  for (const a of ACCOUNTS) {
+    const t = tierOf(a.id); c[t] += 1;
+    if (views.has(a.id)) c.liveByTier[t] += 1;
+  }
+  return c;
+}
+function setTier(id, tier, source) {
+  const acc = ACCOUNTS.find(a => a.id === id);
+  if (!acc || !['auto', 'active', 'low'].includes(tier)) return false;
+  const prev = tierOf(id);
+  accountTiers[id] = tier;
+  if (tier === 'auto') {
+    // Auto-approve tier means Always Allow ON + frequent coverage.
+    if (!alwaysAllow.has(id)) { alwaysAllow.add(id); recordEvent('toggle_on', id); }
+    if (!liteWakePriority.includes(id)) liteWakePriority.push(id);
+    liteWakeNextAt[id] = 0;
+    maybeStartPendingCountdown(id);
+  } else if (prev === 'auto' && alwaysAllow.has(id)) {
+    // Leaving the auto tier stops auto approve for this profile
+    // (plain, logged) — frequent approval is the auto tier's job.
+    alwaysAllow.delete(id); recordEvent('toggle_off', id);
+    cancelCountdown(id, true);
+  }
+  tierLastSyncAt[id] = 0; // due at next scheduler tick
+  logEvent('tier', id, `Muse ${id} tier ${prev} -> ${tier} (${source || 'settings'})`
+    + `${tier === 'auto' ? ' — Always Allow ON, frequent checks' : tier === 'low' ? ` — sync every ${lowTierHours}h` : ' — regular sync'}`);
+  saveState();
+  scheduleAutoRotation('tier-change');
+  ensureHiddenAlwaysAllowViews('tier-change');
+  syncTileLoading(); layoutViews(); pushState(); refreshTray();
+  return true;
+}
+function bulkTopTier(n, source) {
+  const count = Math.max(1, Math.min(20, Number(n) || 10));
+  const top = priorityOrder.slice(0, count);
+  let demoted = 0;
+  for (const acc of ACCOUNTS) {
+    if (top.includes(acc.id)) continue;
+    if (tierOf(acc.id) === 'auto') { setTier(acc.id, 'active', source || 'bulk-top'); demoted += 1; }
+  }
+  for (const id of top) setTier(id, 'auto', source || 'bulk-top');
+  logEvent('tier', null,
+    `bulk tier: top ${top.length} by priority = Auto-approve, ${demoted} previous auto demoted to Active (${source || 'settings'})`);
+  scheduleAutoRotation('bulk-top');
+  saveState(); pushState();
+  return { top: top.length, demoted };
+}
+function tierIntervalMs(tier) {
+  if (tier === 'auto') return sweepIntervalMs();
+  if (tier === 'active') return ACTIVE_TIER_SYNC_MS;
+  return lowTierHours * 3600000;
+}
+let lastLowWakeStartAt = 0;
+async function tierWakeSync(id) {
+  if (tierAwake.has(id)) return;
+  tierAwake.add(id);
+  const wakeStartedAt = Date.now();
+  if (tierOf(id) === 'low') lastLowWakeStartAt = wakeStartedAt;
+  logEvent('tier', id,
+    `Muse ${id} ${tierOf(id)} tier wake — brief connect/check/sync, then sleep again (Muse keeps working server-side)`);
+  try {
+    const ok = await ensureViewLoaded(id, `tier ${tierOf(id)} sync`);
+    if (ok) {
+      await extractHistory(id, { wake: false });
+      // Approval check on the same wake (low/active with Always Allow
+      // manually ON still only gets checked at its tier interval).
+      if (alwaysAllow.has(id) && !autoApprovePaused) {
+        const acc = ACCOUNTS.find(a => a.id === id);
+        if (acc && acc.needsAllow) maybeStartPendingCountdown(id);
+        else if (approvalSweep) await sweepApproval(id, 'tier-sync');
+      }
+    }
+    tierLastSyncAt[id] = Date.now();
+    saveState();
+    logEvent('tier', id,
+      `Muse ${id} ${tierOf(id)} tier check done in ${Math.round((Date.now() - wakeStartedAt) / 1000)}s — sleeping again, next wake in ${tierOf(id) === 'low' ? lowTierHours + 'h' : Math.round(tierIntervalMs(tierOf(id)) / 60000) + 'm'}`);
+  } catch (e) {
+    tierLastSyncAt[id] = Date.now();
+    logEvent('tier', id, `Muse ${id} tier sync failed (${(e && e.message) || e}) — retries next interval`);
+  } finally {
+    tierAwake.delete(id);
+    if (isHiddenAccount(id) && !accountBusy(id)) {
+      sleepAccountView(id, 'tier sync done');
+    }
+    pushState(); refreshTray();
+  }
+}
+function startTierScheduler() {
+  if (tierTimer) return;
+  const tickMs = Number(process.env.MUSE_MULTI_TIER_TICK_MS) || 30000;
+  tierTimer = setInterval(() => {
+    if (!loggedIn) return;
+    const now = Date.now();
+    // Auto tier hidden accounts are covered by the rotation already.
+    ensureHiddenAlwaysAllowViews('tier-tick');
+    const poolUsed = [...liteAwakeHidden].filter(id => views.has(id)).length + tierAwake.size;
+    let slots = Math.max(0, MAX_HIDDEN_WAKE - poolUsed);
+    if (!slots) return;
+    const rank = { auto: 0, active: 1, low: 2 };
+    const due = ACCOUNTS
+      .filter(a => tierOf(a.id) !== 'auto') // auto = rotation
+      .filter(a => isHiddenAccount(a.id) && !views.has(a.id) && !tierAwake.has(a.id))
+      .filter(a => now - (tierLastSyncAt[a.id] || 0) >= tierIntervalMs(tierOf(a.id)))
+      .sort((x, y) => (rank[tierOf(x.id)] - rank[tierOf(y.id)])
+        || (priorityOrder.indexOf(x.id) - priorityOrder.indexOf(y.id)));
+    const lowGapMs = Number(process.env.MUSE_MULTI_LOW_WAKE_GAP_MS) || 30000;
+    for (const acc of due) {
+      if (slots <= 0) break;
+      // Stagger low-tier wakes: never many at once — at most one low
+      // wake running, and low wake starts are spaced out, so 90 low
+      // profiles trickle through brief checks instead of spiking RAM.
+      if (tierOf(acc.id) === 'low') {
+        if ([...tierAwake].some(x => tierOf(x) === 'low')) continue;
+        if (Date.now() - lastLowWakeStartAt < lowGapMs) continue;
+      }
+      slots -= 1;
+      tierWakeSync(acc.id);
+    }
+  }, tickMs);
+  if (tierTimer.unref) tierTimer.unref();
+}
+
 function enterApp(enterReason) {
   if (appEntered) return;
   appEntered = true;
@@ -2370,6 +2721,17 @@ function enterApp(enterReason) {
   }, 0);
   startScheduler();
   startCompanion();
+  scheduleAutoRotation('enter-app');
+  createTray(); // v1.0.36 engine tray (Open / Pause auto approve / Quit)
+  startIdleSleepTimer();
+  startTierScheduler();
+  refreshTray();
+  // v1.0.36 start-in-tray: after login/setup the desktop hides itself;
+  // phone/browser is the main interface. Login screen always shows.
+  if (engineMode && startInTray && !engineStartHideDone) {
+    engineStartHideDone = true;
+    setTimeout(() => { if (loggedIn && engineMode && startInTray) hideToTray('start-in-tray after login'); }, 2500);
+  }
   // Auto-update: also check right after login (debounced; the startup
   // pre-login check usually covers it, this catches long login screens).
   if (Date.now() - lastUpdateCheckStartedAt >= UPDATE_ONLINE_DEBOUNCE_MS) {
@@ -2481,7 +2843,19 @@ function createWindow() {
       loadShell();
     }
   });
-  win.on('close', () => { saveState(); });
+  win.on('close', (event) => {
+    saveState();
+    // v1.0.36 engine mode: close = hide to tray, engine keeps running.
+    // Quit is explicit (tray Quit / engine mode OFF).
+    if (engineMode && !quitting && loggedIn) {
+      event.preventDefault();
+      hideToTray('window close');
+    }
+  });
+  win.on('hide', () => { if (!windowHiddenSince) windowHiddenSince = Date.now(); });
+  win.on('minimize', () => { if (!windowHiddenSince) windowHiddenSince = Date.now(); });
+  win.on('show', () => { windowHiddenSince = 0; });
+  win.on('restore', () => { windowHiddenSince = 0; });
 }
 
 // ------------------------------------------------------------- auth flow
@@ -3452,10 +3826,20 @@ async function clickControl(id, kind) {
       }
       function isRendered(el) {
         try {
+          if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
           if (!el.getClientRects || el.getClientRects().length === 0) return false;
           const cs = getComputedStyle(el);
           return cs.display !== 'none' && cs.visibility !== 'hidden';
         } catch { return true; }
+      }
+      function hasApprovalContext(el) {
+        let node = el;
+        for (let depth = 0; depth < 7 && node; depth++, node = node.parentElement) {
+          const t = ((node.innerText || node.textContent || '') + '').replace(/\s+/g, ' ').trim().toLowerCase();
+          if (t.length > 700) break;
+          if (/decline|deny|permission|needs review|approval|requesting|wants to/.test(t)) return true;
+        }
+        return false;
       }
       // v1.0.13: short approval labels only (keep in sync with
       // preload-allow.js). A long chat label containing "approve"
@@ -3470,7 +3854,7 @@ async function clickControl(id, kind) {
         return /^(always )?(allow|approve)( |$)/.test(bare);
       }
       function matchLabel(el) {
-        if (!el || !isRendered(el)) return '';
+        if (!el || !isRendered(el) || !hasApprovalContext(el)) return '';
         for (const v of textsOf(el)) {
           const s = (v || '').trim().replace(/\\s+/g, ' ').toLowerCase();
           if (KIND === 'review') { if (s === 'review') return s; }
@@ -3478,21 +3862,35 @@ async function clickControl(id, kind) {
         }
         return '';
       }
-      function scanRoot(root) {
-        if (!root || !root.querySelectorAll) return null;
-        for (const el of root.querySelectorAll(SEL)) { const m = matchLabel(el); if (m) return { el, label: m }; }
+      function contextKey(el) {
+        let node = el; let best = '';
+        for (let depth = 0; depth < 7 && node; depth++, node = node.parentElement) {
+          const t = ((node.innerText || node.textContent || '') + '').replace(/\s+/g, ' ').trim().toLowerCase();
+          if (t.length >= 30 && t.length <= 500) best = t;
+          if (t.length > 500) break;
+        }
+        return best;
+      }
+      function scanRoot(root, hits) {
+        if (!root || !root.querySelectorAll) return;
+        for (const el of root.querySelectorAll(SEL)) { const m = matchLabel(el); if (m) hits.push({ el, label: m, key: contextKey(el) }); }
         for (const el of root.querySelectorAll('*')) {
-          if (el.shadowRoot) { const hit = scanRoot(el.shadowRoot); if (hit) return hit; }
+          if (el.shadowRoot) scanRoot(el.shadowRoot, hits);
         }
-        return null;
       }
-      let hit = scanRoot(document);
-      if (!hit) {
+      const hits = [];
+      scanRoot(document, hits);
+      if (!hits.length) {
         for (const f of document.querySelectorAll('iframe')) {
-          try { if (f.contentDocument) { hit = scanRoot(f.contentDocument); if (hit) break; } } catch {}
+          try { if (f.contentDocument) scanRoot(f.contentDocument, hits); } catch {}
+          if (hits.length) break;
         }
       }
-      if (!hit) return null;
+      if (!hits.length) return null;
+      // Ambiguous: distinct approval contexts — never guess which.
+      const keys = new Set(hits.map(h => h.key));
+      if (keys.size > 1) return null;
+      const hit = hits[0];
       const b = hit.el;
       try { b.focus(); } catch {}
       for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
@@ -3535,7 +3933,8 @@ async function clickApproval(id) {
         'button[aria-checked], button[aria-pressed], [role="button"][aria-checked], [role="button"][aria-pressed]';
       const sleep = (ms) => new Promise(r => setTimeout(r, ms));
       function visible(el) {
-        if (!el || !el.getClientRects || el.getClientRects().length === 0) return false;
+        if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+        if (!el.getClientRects || el.getClientRects().length === 0) return false;
         try {
           const cs = (el.ownerDocument.defaultView || window).getComputedStyle(el);
           if (cs.display === 'none' || cs.visibility === 'hidden') return false;
@@ -3556,8 +3955,26 @@ async function clickApproval(id) {
         if (wrap) out.push(wrap.innerText);
         return out;
       }
+      function hasApprovalContext(el) {
+        let node = el;
+        for (let depth = 0; depth < 7 && node; depth++, node = node.parentElement) {
+          const t = ((node.innerText || node.textContent || '') + '').replace(/\s+/g, ' ').trim().toLowerCase();
+          if (t.length > 700) break;
+          if (/decline|deny|permission|needs review|approval|requesting|wants to/.test(t)) return true;
+        }
+        return false;
+      }
+      function contextKey(el) {
+        let node = el; let best = '';
+        for (let depth = 0; depth < 7 && node; depth++, node = node.parentElement) {
+          const t = ((node.innerText || node.textContent || '') + '').replace(/\s+/g, ' ').trim().toLowerCase();
+          if (t.length >= 30 && t.length <= 500) best = t;
+          if (t.length > 500) break;
+        }
+        return best;
+      }
       function ownLabel(el, test) {
-        if (!visible(el)) return '';
+        if (!visible(el) || !hasApprovalContext(el)) return '';
         for (const v of labelsOf(el)) {
           const s = (v || '').trim().replace(/\\s+/g, ' ').toLowerCase();
           if (s.length > 0 && s.length < 60 && test(s)) return s;
@@ -3595,6 +4012,7 @@ async function clickApproval(id) {
         return null; // unreadable — never click, it might already be ON
       }
       function collect(root, found) {
+        found.plainAll = found.plainAll || []; found.alwaysAll = found.alwaysAll || [];
         if (!root || !root.querySelectorAll) return;
         for (const el of root.querySelectorAll(TOGGLE_SEL)) {
           const label = ownLabel(el, isAlwaysAllow);
@@ -3606,13 +4024,16 @@ async function clickApproval(id) {
           const isToggle = el.hasAttribute('aria-checked') || el.hasAttribute('aria-pressed') ||
             el.getAttribute('role') === 'switch' || el.getAttribute('role') === 'checkbox';
           if (isToggle) continue;
-          if (!found.alwaysButton) {
-            const label = ownLabel(el, isAlwaysAllowButton);
-            if (label) { found.alwaysButton = { el, label }; continue; }
+          const aLabel = ownLabel(el, isAlwaysAllowButton);
+          if (aLabel) {
+            found.alwaysAll.push({ el, label: aLabel, key: contextKey(el) });
+            if (!found.alwaysButton) found.alwaysButton = { el, label: aLabel };
+            continue;
           }
-          if (!found.plain) {
-            const label = ownLabel(el, isPlainApprove);
-            if (label) found.plain = { el, label };
+          const pLabel = ownLabel(el, isPlainApprove);
+          if (pLabel) {
+            found.plainAll.push({ el, label: pLabel, key: contextKey(el) });
+            if (!found.plain) found.plain = { el, label: pLabel };
           }
         }
         for (const el of root.querySelectorAll('*')) {
@@ -3638,6 +4059,13 @@ async function clickApproval(id) {
         try { el.click(); } catch {}
       }
       const found = scan();
+      // v1.0.36 ambiguous = distinct approval contexts on one page.
+      // Never guess which card to approve — refuse, flag stays.
+      const distinctKeys = new Set([...(found.plainAll || []), ...(found.alwaysAll || [])].map(h => h.key));
+      if (distinctKeys.size > 1) {
+        return { clicked: false, ambiguous: true, path: 'ambiguous-refused',
+          label: (found.plain && found.plain.label) || (found.alwaysButton && found.alwaysButton.label) || '' };
+      }
       // Separate Always allow button: that IS the approval action.
       if (found.alwaysButton) {
         clickEl(found.alwaysButton.el);
@@ -3745,10 +4173,20 @@ async function probeApprovalCard(id, scroll) {
       const SEL = 'button, [role="button"], input[type="button"], input[type="submit"]';
       function isRendered(el) {
         try {
+          if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
           if (!el.getClientRects || el.getClientRects().length === 0) return false;
           const cs = (el.ownerDocument.defaultView || window).getComputedStyle(el);
           return cs.display !== 'none' && cs.visibility !== 'hidden';
         } catch { return true; }
+      }
+      function hasApprovalContext(el) {
+        let node = el;
+        for (let depth = 0; depth < 7 && node; depth++, node = node.parentElement) {
+          const t = ((node.innerText || node.textContent || '') + '').replace(/\s+/g, ' ').trim().toLowerCase();
+          if (t.length > 700) break;
+          if (/decline|deny|permission|needs review|approval|requesting|wants to/.test(t)) return true;
+        }
+        return false;
       }
       function isApprovalLabel(s) {
         if (!s || s.length > 32) return false;
@@ -3778,6 +4216,7 @@ async function probeApprovalCard(id, scroll) {
         for (const el of root.querySelectorAll(SEL)) {
           if (!isRendered(el)) continue;
           const vals = [el.innerText, el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.value];
+          if (!hasApprovalContext(el)) continue;
           for (const v of vals) {
             const s = (v || '').trim().replace(/\\s+/g, ' ').toLowerCase();
             if (isApprovalLabel(s)) return { el, label: s, offsetX, offsetY };
@@ -3876,6 +4315,12 @@ async function clickApprovalSmart(id) {
     }
   }
   const res = await clickApproval(id);
+  if (res && res.ambiguous) {
+    logEvent('allow-ambiguous', id,
+      `${name}: multiple distinct approval cards on the page — refusing to guess, nothing clicked. Approve the right one manually.`);
+    notify(`${name} approval needs you`, 'Multiple approval cards found — auto-approve refused to guess.');
+    return res;
+  }
   if (res && res.clicked) {
     logEvent('allow-click', id, `${name}: DOM click on "${res.label}" [view focus: ${focusState}]`);
     return { ...res, method: 'dom' };
@@ -4877,7 +5322,7 @@ async function waitApproveSettled(id, timeoutMs, approvedBefore) {
 }
 
 async function sweepApproval(id, reason) {
-  if (!loggedIn || !approvalSweep || !alwaysAllow.has(id) || !views.has(id)) return false;
+  if (!loggedIn || autoApprovePaused || !approvalSweep || !alwaysAllow.has(id) || !views.has(id)) return false;
   if (sweepInProgress.has(id) || huntInProgress.has(id)) return false;
   const acc = ACCOUNTS.find(a => a.id === id);
   if (!acc || pendingCountdowns.has(id)
@@ -5224,6 +5669,7 @@ function collectRamMetrics(reason) {
       const m = pid ? byPid.get(pid) : null;
       tiles.push({
         id: acc.id,
+        tier: tierOf(acc.id),
         label: `Muse ${acc.id}`,
         state: shown.has(acc.id) ? 'shown' : (liteAwakeHidden.has(acc.id) ? 'hidden' : 'parked'),
         ramMB: m && m.memory ? mb(m.memory.workingSetSize) : null,
@@ -5239,10 +5685,12 @@ function collectRamMetrics(reason) {
     const lite = liteStats(); // v1.0.27 per-view + Lite model counts
     lastRamMetrics = { at: new Date().toISOString(), shellMB, totalMB, tiles, lite };
     lastRamAt = Date.now();
-    const parts = tiles.map(t => `${t.label} ${t.state} ${t.ramMB == null ? '?' : t.ramMB}MB`);
+    const parts = tiles.map(t => `${t.label} [${t.tier}] ${t.state} ${t.ramMB == null ? '?' : t.ramMB}MB`);
+    const tc = tierCounts();
     logEvent('ram', null,
       `${reason || 'check'}: shell ${shellMB == null ? '?' : shellMB}MB, total ${totalMB}MB, ${tiles.length} live view(s) [${parts.join(', ')}]; `
-      + `lite saved=${lite.saved} shown=${lite.shown}/${lite.maxShown} live=${lite.live} hiddenAwake=${lite.hiddenAwake} sleeping=${lite.sleeping}`);
+      + `lite saved=${lite.saved} shown=${lite.shown}/${lite.maxShown} live=${lite.live}/${lite.maxLive} hiddenAwake=${lite.hiddenAwake} sleeping=${lite.sleeping} `
+      + `tiers auto=${tc.auto}(live ${tc.liveByTier.auto}) active=${tc.active}(live ${tc.liveByTier.active}) low=${tc.low}(live ${tc.liveByTier.low}, sync ${lowTierHours}h)`);
     return lastRamMetrics;
   } catch (e) {
     logEvent('ram', null, `metrics failed: ${(e && e.message) || e}`);
@@ -5881,6 +6329,7 @@ function maybeStartPendingCountdown(id) {
   const acc = ACCOUNTS.find(a => a.id === id);
   if (!acc || !acc.needsAllow) return false;
   if (!alwaysAllow.has(id)) return false;
+  if (autoApprovePaused) return false; // v1.0.36 tray pause
   if (pendingCountdowns.has(id)) return false;
   if (!views.has(id)) {
     // v1.0.27 Lite sleeping account: wake it first; direct detection
@@ -6045,6 +6494,15 @@ async function handleAllow(id, simulated, fingerprint) {
   captureChatReturnState(id); // remember the chat while the Review card is on it
   delete noButton[id]; // fresh request — forget the previous no-button verdict
   touchActivity(id, 'allow');
+  if (alwaysAllow.has(id) && autoApprovePaused) {
+    // v1.0.36 tray pause: flag it, never auto-click while paused.
+    acc.needsAllow = true;
+    if (!queue.some(q => q.id === id)) queue.push({ at: new Date().toISOString(), id, snoozedUntil: null });
+    logEvent('allow-paused', id, `${acc.name}: approval waiting — auto approve is PAUSED from the tray/Settings`);
+    notify(`${acc.name} needs Allow`, 'Auto approve is paused. Resume it from the tray or approve manually.');
+    layoutViews();
+    return;
+  }
   if (alwaysAllow.has(id)) {
     // Always Allow ON: auto-click after the per-account delay, every time.
     // No prompt, no bring-to-front. Cancel is possible during the countdown.
@@ -6076,8 +6534,10 @@ async function handleAllow(id, simulated, fingerprint) {
   layoutViews();
   if (win) win.webContents.send('allow-needed', { id, simulated });
   notify(`${acc.name} needs Allow`, `${acc.name} is asking for Allow.`);
-  if (win && !win.isFocused()) win.flashFrame(true);
-  if (win) win.show();
+  // v1.0.36 engine mode: never pop the desktop window over the user's
+  // phone/browser work — notification + mirror Controls carry it.
+  if (win && win.isVisible() && !win.isFocused()) win.flashFrame(true);
+  if (win && !engineMode) win.show();
   logEvent('allow-needed', id, `${acc.name} asked for Allow`);
 }
 
@@ -6844,6 +7304,7 @@ function companionInfoPayload() {
     listening: companionStatus.listening,
     host: companionStatus.host,
     error: companionStatus.error || '',
+    engine: engineStatus(),
     pairedDevices: (companionServer && companionServer.mirror && companionServer.mirror.pairedDevices)
       ? companionServer.mirror.pairedDevices() : [],
     mirrorProfiles: ACCOUNTS.map(a => {
@@ -7010,6 +7471,7 @@ function mirrorStatePayload() {
         threadId: mirrorProfileId(a.id) + ':main',
         name: accountDisplayName(a), color: a.color,
         mirrorShare: !mirrorShareOff.has(a.id),
+        tier: tierOf(a.id),
         preview: snap.preview, previewAt: snap.previewAt, unread: snap.unread,
         historyConnected: snap.historyConnected, historyReason: snap.historyReason,
         previewStale: snap.previewStale,
@@ -7018,6 +7480,8 @@ function mirrorStatePayload() {
     alwaysAllow: [...alwaysAllow],
     needsAllow: ACCOUNTS.filter(a => a.needsAllow).map(a => a.id),
     priorityOrder: [...priorityOrder],
+    autoApprovePaused,
+    engine: engineStatus(),
     version: app.getVersion(),
   };
 }
@@ -7073,6 +7537,8 @@ function startCompanion(portTry) {
         saveState(); layoutViews();
         return true;
       },
+      tier: async (id, p) => setTier(id, p && p.tier, 'mirror-controls'),
+      bulkTopTier: async (n) => bulkTopTier(n, 'mirror-controls'),
       priority: async (id, p) => {
         const idx = priorityOrder.indexOf(id);
         if (idx < 0) return false;
@@ -7319,6 +7785,7 @@ onApp('toggle-auto-front', (_e, v) => { autoFront = v; saveState(); layoutViews(
 onApp('toggle-sound', (_e, v) => { soundOn = v; saveState(); layoutViews(); });
 onApp('toggle-sleep', (_e, v) => { sleepInactive = v; saveState(); syncTileLoading(); layoutViews(); });
 onApp('toggle-always-allow', (_e, { id, value }) => {
+  if (!value && tierOf(id) === 'auto') accountTiers[id] = 'active'; // v1.0.36 tier follows AA
   recordEvent(value ? 'toggle_on' : 'toggle_off', id);
   if (value) {
     alwaysAllow.add(id);
@@ -7518,6 +7985,29 @@ if (process.env.MUSE_MULTI_TEST_HOOKS === '1') {
         recoverAllTileViews('test-recover-all');
       } else if (action === 'layout') {
         layoutViews({ push: false });
+      } else if (action === 'engine-hide') {
+        hideToTray('test');
+      } else if (action === 'engine-show') {
+        showEngineWindow('test');
+      } else if (action === 'idle-sleep-now') {
+        windowHiddenSince = Date.now() - (idleSleepMinutes || 10) * 60000 - 1000;
+        if (!win.isVisible()) { /* timer tick will sleep shown tiles */ }
+        for (const vid of visibleIds()) {
+          if (views.has(vid) && !accountBusy(vid)) {
+            idleSleptShown.add(vid);
+            if (!sleepAccountView(vid, 'idle shown tile (test)')) idleSleptShown.delete(vid);
+          }
+        }
+        ensureHiddenAlwaysAllowViews('test-idle-sleep');
+      } else if (action === 'tier-sync') {
+        await tierWakeSync(id);
+      } else if (action === 'pause-auto') {
+        setAutoApprovePaused(true, 'test');
+      } else if (action === 'resume-auto') {
+        setAutoApprovePaused(false, 'test');
+      } else if (action === 'engine-state') {
+        collectRamMetrics('test-engine-state');
+        logEvent('engine', null, `state ${JSON.stringify(engineStatus())}`);
       }
     } catch (e) {
       logEvent('test-hook', id, `test action ${action} failed: ${(e && e.message) || e}`);
@@ -7527,6 +8017,29 @@ if (process.env.MUSE_MULTI_TEST_HOOKS === '1') {
   onApp('test-restore', () => { if (win) { win.restore(); win.show(); } });
 }
 onApp('get-companion-info', () => { sendCompanionInfo(); });
+onApp('toggle-engine-mode', (_e, value) => {
+  engineMode = !!value; saveState();
+  logEvent('engine', null, engineMode
+    ? 'engine mode ON — close hides to tray, phone/browser is main'
+    : 'engine mode OFF — close quits the app');
+  if (engineMode) createTray(); else destroyTray();
+  pushState(); refreshTray();
+});
+onApp('toggle-start-in-tray', (_e, value) => { startInTray = !!value; saveState(); pushState(); });
+onApp('set-idle-sleep-minutes', (_e, value) => {
+  if ([0, 5, 10, 30].includes(Number(value))) { idleSleepMinutes = Number(value); saveState(); pushState(); }
+});
+onApp('toggle-auto-approve-paused', (_e, value) => setAutoApprovePaused(!!value, 'settings'));
+onApp('set-tier', (_e, d) => { if (d) setTier(Number(d.id), d.tier, 'settings'); });
+onApp('bulk-top-tier', (_e, n) => { bulkTopTier(n, 'settings'); });
+onApp('set-low-tier-hours', (_e, value) => {
+  if ([1, 3, 5, 10].includes(Number(value))) {
+    lowTierHours = Number(value); saveState();
+    logEvent('tier', null, `low tier sync interval set to ${lowTierHours}h`);
+    pushState();
+  }
+});
+onApp('engine-hide', () => hideToTray('settings'));
 onApp('toggle-companion', (_e, value) => {
   companionEnabled = !!value; saveState();
   logEvent('companion', null, `mirror/companion ${companionEnabled ? 'enabled' : 'disabled'} in Settings`);
@@ -7667,7 +8180,14 @@ app.on('certificate-error', (_event, webContents, url, error, certificate, callb
   }
   callback(false); // reject — never accept a certificate that does not verify
 });
+// v1.0.36 engine: one instance only — launching again opens the tray
+// engine's window instead of a second engine fighting for partitions.
+const singleInstance = process.env.MUSE_MULTI_ALLOW_MULTI === '1'
+  || app.requestSingleInstanceLock();
+if (!singleInstance) app.quit();
+app.on('second-instance', () => showEngineWindow('second launch'));
 app.whenReady().then(() => {
+  if (!singleInstance) return;
   createWindow();
   // v1.0.27: after the PC sleeps/wakes, refresh the Firebase session
   // (and flush pending uploads) instead of failing silently.
@@ -7677,8 +8197,12 @@ app.whenReady().then(() => {
     }
   } catch {}
 });
-app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
+app.on('window-all-closed', () => {
+  if (engineMode && tray && !quitting) return; // engine lives in tray
+  if (process.platform !== 'darwin') app.quit();
+});
 app.on('before-quit', (event) => {
+  quitting = true;
   if (!appCloseCounted) { appCloseCounted = true; recordEvent('app_close'); }
   saveState();
   saveEventStore();

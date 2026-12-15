@@ -269,6 +269,13 @@ function renderChat(s){var a=selectedAccount();var title=document.getElementById
  msgEl.disabled=false;document.getElementById('commentBtn').disabled=false;
  var b=document.getElementById('sendBtn');b.disabled=false;b.textContent=t('sendToName')+a.name;}
 function renderControls(s){var g=document.getElementById('controlsList');var html='';
+ var eng=s.engine||{};var lowH=eng.lowTierHours||3;
+ html+='<div class="ctrlRow"><div class="row"><b>Engine on laptop</b><span class="'+(s.autoApprovePaused?'off':'on')+'">'
+  +(s.autoApprovePaused?'Auto approve PAUSED on laptop':'Auto approve running')+'</span></div>'
+  +'<div class="hint">'+(eng.live||0)+' live · '+(eng.sleeping||0)+' sleeping · '+(eng.saved||(s.accounts||[]).length)+' saved. '
+  +'Tiers: Auto-approve = rotating wake/check/sleep, full cycle ~2m · Active = regular sync · Low = brief wake every '+lowH+'h, then sleep.</div>'
+  +'<div class="row" style="margin-top:8px"><button class="ghost small" data-bulk="5">Top 5 = Auto-approve</button>'
+  +'<button class="ghost small" data-bulk="10">Top 10 = Auto-approve</button></div></div>';
  (s.accounts||[]).forEach(function(a){var pid=profileIdOf(a);var pend=!!pendingControls[pid];
   html+='<div class="ctrlRow'+(a.needsAllow?' allow':'')+'"><div class="row">'
    +'<span class="dot" style="background:'+escHtml(a.color||'#7c5cff')+'"></span>'
@@ -281,6 +288,9 @@ function renderControls(s){var g=document.getElementById('controlsList');var htm
    +'<button class="ghost small" data-up="'+escHtml(pid)+'">↑</button>'
    +'<button class="ghost small" data-dn="'+escHtml(pid)+'">↓</button>'
    +(a.needsAllow?'<button class="small" data-approve="'+escHtml(pid)+'">'+escHtml(t('allow'))+'</button>':'')
+   +'</div><div class="row" style="margin-top:6px"><span class="hint">Tier:</span>'
+   +['auto','active','low'].map(function(tr){return '<button class="'+(a.tier===tr?'small':'ghost small')+'" data-tier="'+escHtml(pid)+':'+tr+'" '+(pend?'disabled':'')+'>'
+     +(tr==='auto'?'Auto-approve':tr==='active'?'Active':'Low')+'</button>';}).join('')
    +'</div></div>';});
  g.innerHTML=html;
  function byPid(pid){return (lastState.accounts||[]).find(function(x){return profileIdOf(x)===pid;});}
@@ -292,6 +302,11 @@ function renderControls(s){var g=document.getElementById('controlsList');var htm
   var a=byPid(el.getAttribute('data-dn'));if(a)controlCmd('priority',a,{direction:'down'});};});
  g.querySelectorAll('[data-approve]').forEach(function(el){el.onclick=function(){
   var a=byPid(el.getAttribute('data-approve'));if(a)controlCmd('approve',a,{});};});
+ g.querySelectorAll('[data-tier]').forEach(function(el){el.onclick=function(){
+  var parts=el.getAttribute('data-tier').split(':');var a=byPid(parts[0]);
+  if(a&&a.tier!==parts[1])controlCmd('tier',a,{tier:parts[1]});};});
+ g.querySelectorAll('[data-bulk]').forEach(function(el){el.onclick=function(){
+  var first=(lastState.accounts||[])[0];if(first)controlCmd('bulk-top-tier',first,{n:Number(el.getAttribute('data-bulk'))});};});
  document.getElementById('results').textContent=(s.recentResults||[]).map(function(r){
   return r.type+' '+(r.profileId||('#'+r.accountId))+': '+r.status
    +(r.result&&r.result.error?' ('+r.result.error+')':'');}).join('\\n');}
@@ -336,7 +351,7 @@ setLang(lang);if(S)start();
 }
 
 // ---------------------------------------------------------------- mirror core
-const COMMAND_TYPES = new Set(['message', 'comment', 'priority', 'always-allow', 'approve']);
+const COMMAND_TYPES = new Set(['message', 'comment', 'priority', 'always-allow', 'approve', 'tier', 'bulk-top-tier']);
 const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // no 0/O/1/I/L
 
 function createMirror(actions, version, opts = {}) {
@@ -366,6 +381,7 @@ function createMirror(actions, version, opts = {}) {
       ];
       return { id: 9000 + i, profileId: 'sample-' + i, name: 'Sample ' + i + ' (TEST)',
         color: ['#7c5cff','#22c55e','#f59e0b','#0ea5e9','#ec4899'][k % 5],
+        tier: i === 1 ? 'auto' : (i === 2 ? 'active' : 'low'),
         preview: 'Sample fixture message for Sample ' + i + ' (TEST)',
         previewAt: sampleBase - i * 3600000, unread: i % 3, historyConnected: true };
     }),
@@ -441,6 +457,7 @@ function createMirror(actions, version, opts = {}) {
         id: a.id, profileId, threadId: String(a.threadId || (profileId + ':main')),
         name: String(a.name || ('Muse ' + a.id)), color: String(a.color || '#7c5cff'),
         alwaysAllow: aa.has(a.id), needsAllow: need.has(a.id),
+        tier: ['auto', 'active', 'low'].includes(a.tier) ? a.tier : (aa.has(a.id) ? 'auto' : 'active'),
         priority: order.indexOf(a.id) >= 0 ? order.indexOf(a.id) : 999,
         // Chat preview/time/unread: null when the desktop has no real chat
         // integration for this account — never faked. historyConnected
@@ -456,6 +473,12 @@ function createMirror(actions, version, opts = {}) {
     }).sort((x, y) => x.priority - y.priority);
     const body = {
       laptopId, userId: sess.userId, version: version || s.version || null, testMode,
+      autoApprovePaused: !!s.autoApprovePaused,
+      engine: s.engine && typeof s.engine === 'object' ? {
+        live: Number(s.engine.live) || 0, sleeping: Number(s.engine.sleeping) || 0,
+        saved: Number(s.engine.saved) || accounts.length,
+        lowTierHours: [1, 3, 5, 10].includes(s.engine.lowTierHours) ? s.engine.lowTierHours : 3,
+      } : { live: 0, sleeping: 0, saved: accounts.length, lowTierHours: 3 },
       accounts, pendingApprovals: accounts.filter(a => a.needsAllow).map(a => a.id),
       recentResults: [...commands.values()].slice(-20).map(c => ({ id: c.id, receiptId: c.receiptId, hostAckAt: c.hostAckAt, type: c.type, accountId: c.accountId, profileId: c.profileId, status: c.status, result: c.result, at: c.at })),
     };
@@ -471,6 +494,8 @@ function createMirror(actions, version, opts = {}) {
     if (testMode) { // inert fixtures only
       if (cmd.type === 'approve') { sample.needsAllow = sample.needsAllow.filter(x => x !== id); return { ok: true, test: true }; }
       if (cmd.type === 'always-allow') { sample.alwaysAllow = p.value ? [...new Set([...sample.alwaysAllow, id])] : sample.alwaysAllow.filter(x => x !== id); return { ok: true, value: !!p.value, test: true }; }
+      if (cmd.type === 'tier') { const acc = sample.accounts.find(a => a.id === id); if (acc && ['auto','active','low'].includes(p.tier)) { acc.tier = p.tier; sample.alwaysAllow = p.tier === 'auto' ? [...new Set([...sample.alwaysAllow, id])] : sample.alwaysAllow.filter(x => x !== id); } return { ok: true, tier: p.tier, test: true }; }
+      if (cmd.type === 'bulk-top-tier') { const n = Math.max(1, Math.min(20, Number(p.n) || 10)); sample.priorityOrder.forEach((aid, idx) => { const acc = sample.accounts.find(a => a.id === aid); if (acc) acc.tier = idx < n ? 'auto' : (acc.tier === 'auto' ? 'active' : acc.tier); }); sample.alwaysAllow = sample.priorityOrder.slice(0, n); return { ok: true, top: n, test: true }; }
       if (cmd.type === 'priority') { const i = sample.priorityOrder.indexOf(id); const to = p.direction === 'up' ? i-1 : i+1; if (to >= 0 && to < sample.priorityOrder.length) sample.priorityOrder.splice(to,0,sample.priorityOrder.splice(i,1)[0]); return { ok: true, test: true }; }
       const pid = 'sample-' + (id - 9000);
       const text = String(p.text || '').slice(0, 8000);
@@ -484,6 +509,12 @@ function createMirror(actions, version, opts = {}) {
     switch (cmd.type) {
       case 'approve': return { ok: !!(await actions.allow(id)) };
       case 'always-allow': actions.alwaysAllow(id, !!p.value); return { ok: true, value: !!p.value };
+      case 'tier':
+        if (typeof actions.tier !== 'function') return { ok: false, error: 'tier hook not wired in desktop yet' };
+        return { ok: !!(await actions.tier(id, p)), tier: p.tier };
+      case 'bulk-top-tier':
+        if (typeof actions.bulkTopTier !== 'function') return { ok: false, error: 'bulk tier hook not wired in desktop yet' };
+        return { ok: true, ...(await actions.bulkTopTier(Number(p.n) || 10)) };
       case 'priority':
         if (typeof actions.priority !== 'function') return { ok: false, error: 'priority hook not wired in desktop yet' };
         return { ok: !!(await actions.priority(id, p)) };
