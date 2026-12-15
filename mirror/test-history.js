@@ -23,6 +23,7 @@ class El {
   get className() { return this.attrs.class || ''; }
   get parentElement() { return this.parent || null; }
   get scrollHeight() { return Number(this.attrs['data-scroll-h'] || 0); }
+  get offsetHeight() { return Number(this.attrs['data-offset-h'] || 0); }
   get clientHeight() { return Number(this.attrs['data-client-h'] || 0); }
   getBoundingClientRect() {
     const r = (this.attrs['data-rect'] || '').split(',').map(Number);
@@ -510,12 +511,76 @@ const mainWrap = kids => el('main', {}, kids);
   // lastSeen persistence (hashes only)
   const ser = store.serializeSeen();
   ok('serializeSeen hashes only, no text', !JSON.stringify(ser).includes('a2')
-    && Object.values(ser).flat().every(k => /^[0-9a-f]{16}$/.test(k)));
+    && Object.values(ser).every(v => v.baseline === true
+      && v.keys.every(k => /^[0-9a-f]{16}$/.test(k))));
   const restored = new HistoryStore(); restored.restoreSeen(ser);
   const s4 = restored.update('muse-1', ext([
     { role: 'assistant', text: 'a1', at: 2000 }, { role: 'assistant', text: 'a2 new', at: 3000 },
     { role: 'assistant', text: 'a3 after restart', at: 4000 }]));
   ok('unread survives restart via lastSeen', s4.unread === 1);
+}
+
+
+// Shape Q (v1.0.44 Hermes MD 02): full-width rows, class contains
+// 'container'/'main' (old substring 'ai' labelled all assistant),
+// user = inner rounded bg bubble right-aligned, assistant = prose.
+// One assistant message 1126 chars, wrapper rect collapsed to 30px
+// but inner offsetHeight real. Expect roles 18A/6U, height sane.
+{
+  const rows = [];
+  for (let i = 0; i < 24; i++) {
+    const user = i % 4 === 3;
+    const long = i === 0;
+    rows.push(el('div', { class: 'message-container main-row w-full',
+      'data-rect': '0,1000,0,30' }, [
+      user
+        ? el('div', { class: 'flex justify-end' }, [
+            el('div', { class: 'rounded-2xl bg-neutral-200 px-4 py-2',
+              'data-rect': '620,950,0,54', 'data-offset-h': '54' }, [],
+              'user fixture Q question ' + i + ' with enough text')])
+        : el('div', { class: 'prose markdown container',
+            'data-rect': '50,900,0,30',
+            'data-offset-h': long ? '640' : '120' },
+            [el('p', {}, [], long ? 'x'.repeat(1126)
+              : 'assistant fixture Q reply ' + i + ' with enough text')]),
+    ]));
+  }
+  const n = normalizeExtraction(runExtractor([
+    mainWrap([el('div', { class: 'chat-container' }, [
+      el('div', { class: 'scroll-area', 'data-rect': '0,1000,0,700',
+        'data-scroll-h': '6000', 'data-client-h': '700' }, rows),
+      composer()])])], '/'));
+  const line = formatParity(n.parity, 'Muse 2');
+  ok('v1.0.44 realistic 24 parity roles 18A/6U (no ai-substring)',
+    n.connected && n.messages.length === 24
+    && n.parity.roles.assistant === 18 && n.parity.roles.user === 6
+    && n.parity.roles.unknown === 0, line);
+  ok('v1.0.44 height buckets sane (long msg not h1, none collapsed)',
+    n.parity.heightBuckets.h1 === 0
+    && (n.parity.heightBuckets.h4 + n.parity.heightBuckets.h5) >= 1
+    && Object.values(n.parity.heightBuckets).reduce((a, b) => a + b, 0) === n.parity.visibleBlocks,
+    line);
+  // Unread baseline: legacy empty seen array + first fetch = unread 0.
+  const legacy = new HistoryStore();
+  legacy.restoreSeen({ 'muse-2': [] });
+  const extQ = msgs => normalizeExtraction({ strategy: 'repeated-siblings',
+    counts: {}, threadKey: 'main', hasComposer: true, hasMain: true, messages: msgs });
+  const first = legacy.update('muse-2', extQ(n.messages));
+  ok('v1.0.44 first fetch baseline unread 0 (not 24)',
+    first.unread === 0 && first.historyConnected, 'unread=' + first.unread);
+  const second = legacy.update('muse-2', extQ([...n.messages,
+    { role: 'assistant', text: 'brand new reply Q', at: 9999 }]));
+  ok('v1.0.44 new assistant after baseline unread 1', second.unread === 1);
+  // Mark-seen on empty chat persists baseline (new format), arrivals count.
+  const emptySeen = new HistoryStore();
+  emptySeen.update('muse-5', extQ([]));
+  emptySeen.markSeen('muse-5');
+  const restoredEmpty = new HistoryStore();
+  restoredEmpty.restoreSeen(JSON.parse(JSON.stringify(emptySeen.serializeSeen())));
+  const arrived = restoredEmpty.update('muse-5',
+    extQ([{ role: 'assistant', text: 'after empty seen', at: 1234 }]));
+  ok('v1.0.44 mark-seen empty baseline persists, arrival unread 1',
+    arrived.unread === 1);
 }
 
 // ------------------------------------------------- companion integration

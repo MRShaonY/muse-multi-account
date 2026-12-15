@@ -1,4 +1,4 @@
-// Muse Multi — real chat history extraction + host-side store (v1.0.43).
+// Muse Multi — real chat history extraction + host-side store (v1.0.44 PRIVATE).
 //
 // The Surface laptop is the ONLY engine and login point. History is read
 // from the account's own tile DOM on the laptop (executeJavaScript) with a
@@ -87,9 +87,14 @@ function extractorScript() {
     return isFinite(d) ? d : null;
   }
   function roleFrom(s) {
-    s = String(s || '').toLowerCase();
-    if (/(^|[^a-z])(user|you|human|me|sender)([^a-z]|$)/.test(s)) return 'user';
-    if (/(assistant|muse|bot|ai|model|reply)/.test(s)) return 'assistant';
+    // Token-exact only (v1.0.44): substring matching made 'ai' inside
+    // container/main/available label every block assistant (Hermes
+    // MD 02: roles user:0 assistant:24 vs real 6/18).
+    var toks = String(s || '').replace(/([a-z])([A-Z])/g, '$1 $2')
+      .toLowerCase().split(/[^a-z]+/).filter(Boolean);
+    var has = function (w) { return toks.indexOf(w) >= 0; };
+    if (has('user') || has('you') || has('human') || has('sender')) return 'user';
+    if (has('assistant') || has('muse') || has('bot') || has('ai') || has('model')) return 'assistant';
     return null;
   }
   var ACTION_WORDS = 'copy|retry|edit|share|delete|regenerate|like|dislike|download|upload|attach|send|stop|continue|more|options|allow|decline|approve|deny|review|always allow';
@@ -286,7 +291,7 @@ function extractorScript() {
     return d;
   }
   function heightBucket(el) {
-    var r = rectOf(el), h = r ? r.height : 0;
+    var h = blockHeight(el);
     if (!h || h < 1) return 'h0';
     if (h < 40) return 'h1';
     if (h < 100) return 'h2';
@@ -307,6 +312,50 @@ function extractorScript() {
       if (center < pc - pr.width * 0.08) return 'assistant';
     }
     return null;
+  }
+  // v1.0.44 bubble-style role: user = right-aligned / rounded bg bubble
+  // (self or descendant) with no prose; assistant = prose descendant
+  // with no user bubble. Neither/both = null (unknown, never default
+  // assistant). Full-width rows hide alignment, so descendants count.
+  function bubbleRole(el, chatContext) {
+    var nodes = [el].concat(all(el, '*'));
+    var userBubble = false, prose = false, rightAligned = false;
+    var er = rectOf(el);
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i], c = cls(n).toLowerCase(), st = styleOf(n);
+      if (/(^|[\\s_-])(prose|markdown|md-content|rendered-markdown)([\\s_-]|$)/.test(c)) prose = true;
+      if (/(justify-end|items-end|self-end|ml-auto|text-right)/.test(c)) rightAligned = true;
+      if (st && (st.marginLeft === 'auto' || st.alignSelf === 'flex-end'
+        || st.justifyContent === 'flex-end')) rightAligned = true;
+      var rounded = /(^|[\\s_-])rounded/.test(c)
+        || (st && parseFloat(st.borderRadius) >= 8);
+      var bg = /(^|[\\s_-])bg-/.test(c) && !/bg-transparent/.test(c);
+      if (!bg && st && st.backgroundColor
+        && !/transparent|rgba\\(0,\\s*0,\\s*0,\\s*0\\)/.test(st.backgroundColor)) bg = true;
+      if (rounded && bg && cleanText(n).length >= 2) userBubble = true;
+      var nr = rectOf(n);
+      if (er && nr && er.width > 0 && nr.width > 0 && nr.width < er.width * 0.85
+        && nr.right >= er.right - er.width * 0.04
+        && nr.left > er.left + er.width * 0.25) rightAligned = true;
+    }
+    if ((userBubble || rightAligned) && !prose) return 'user';
+    if (prose && chatContext && !userBubble && !rightAligned) return 'assistant';
+    return null;
+  }
+  // v1.0.44 real rendered height: max of rect/offset/scroll/client of
+  // block AND descendants (collapsed wrapper rect reported h1 for a
+  // 1126-char message). Text-length floor only when measurement is
+  // implausibly small for the text (diagnostic bucket, not content).
+  function blockHeight(el) {
+    var h = 0, nodes = [el].concat(all(el, '*'));
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i], r = rectOf(n);
+      h = Math.max(h, r ? r.height : 0, n.offsetHeight || 0,
+        n.clientHeight || 0, Math.min(n.scrollHeight || 0, 10000));
+    }
+    var chars = cleanText(el).length;
+    if (chars > 300 && h < 40) h = Math.max(h, Math.ceil(chars / 90) * 22);
+    return h;
   }
   function classifyKid(k) {
     var reason = excludedReason(k);
@@ -358,7 +407,7 @@ function extractorScript() {
       if (plausible.length < 2) return;
       var total = plausible.reduce(function (a, x) { return a + x.text.length; }, 0);
       var known = plausible.filter(function (x) {
-        return signalRole(x.el) || alignmentRole(x.el, par);
+        return signalRole(x.el) || bubbleRole(x.el) || alignmentRole(x.el, par);
       }).length;
       if (total < 40 && !(known >= 2 && total >= 4)) return;
       var virtual = plausible.filter(function (x) {
@@ -412,7 +461,7 @@ function extractorScript() {
         });
         if (kept.length < 4) return;
         var known = kept.filter(function (x) {
-          return signalRole(x.el) || alignmentRole(x.el, parentOf(x.el));
+          return signalRole(x.el) || bubbleRole(x.el) || alignmentRole(x.el, parentOf(x.el));
         }).length;
         var total = kept.reduce(function (a, x) { return a + x.text.length; }, 0);
         if (known < 2 || total < 80) return;
@@ -448,9 +497,16 @@ function extractorScript() {
         if (key) seenIdentity.push(key);
         seq.push(x);
       });
-      var roles = seq.map(function (x) {
-        return signalRole(x.el) || alignmentRole(x.el, g.par)
+      var prelim = seq.map(function (x) {
+        return signalRole(x.el) || bubbleRole(x.el)
+          || alignmentRole(x.el, g.par)
           || alignmentRole(x.el, parentOf(x.el));
+      });
+      // Prose = assistant only once chat context is established by a
+      // user bubble/signal in the same group; prose alone stays unknown.
+      var chatCtx = prelim.indexOf('user') >= 0;
+      var roles = seq.map(function (x, i) {
+        return prelim[i] || bubbleRole(x.el, chatCtx);
       });
       var anchor = -1;
       for (var i = 0; i < roles.length; i++) if (roles[i]) { anchor = i; break; }
@@ -918,19 +974,28 @@ class HistoryStore {
 
   // Persist ONLY lastSeen hashes (no message text) across restarts.
   serializeSeen() {
+    // v1.0.44: baseline flag persisted explicitly. A bare empty array
+    // (pre-1.0.44 format) meant "baseline done, nothing seen" and made
+    // first fetch report every assistant message unread (Hermes: 24).
     const out = {};
     for (const [pid, e] of this.byProfile) {
-      if (e.baselineDone) out[pid] = e.seenKeys.slice(-200);
+      if (e.baselineDone) out[pid] = { baseline: true, keys: e.seenKeys.slice(-200) };
     }
     return out;
   }
   restoreSeen(obj) {
     if (!obj || typeof obj !== 'object') return;
     for (const pid of Object.keys(obj).slice(0, 200)) {
-      if (!Array.isArray(obj[pid])) continue;
+      const v = obj[pid];
+      const keys = Array.isArray(v) ? v
+        : (v && Array.isArray(v.keys) ? v.keys : null);
+      if (!keys) continue;
       const e = this._entry(String(pid).slice(0, 80));
-      e.seenKeys = obj[pid].filter(k => /^[0-9a-f]{16}$/.test(String(k))).slice(-200);
-      e.baselineDone = true;
+      e.seenKeys = keys.filter(k => /^[0-9a-f]{16}$/.test(String(k))).slice(-200);
+      // Legacy empty array = no baseline yet: first sync baselines to
+      // unread 0. New format carries baseline:true even when empty
+      // (mark-seen on an empty chat), so later arrivals still count.
+      e.baselineDone = Array.isArray(v) ? e.seenKeys.length > 0 : !!v.baseline;
     }
   }
 }

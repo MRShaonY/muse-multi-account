@@ -7566,6 +7566,20 @@ function loadOrCreateLaptopId() {
   } catch {}
   return laptopIdCache;
 }
+// v1.0.44 QA affordance: current one-time pairing code mirrored to a
+// local userData file so QA/automation need not read the Settings
+// screen. Local only, atomic write, cleared when companion stops.
+// The code is one-time + 10-min expiry + rate-limited as before.
+function writePairingFile() {
+  try {
+    const file = path.join(app.getPath('userData'), 'companion-pairing.json');
+    if (!mirrorPairing.code) { try { fs.unlinkSync(file); } catch {} return; }
+    const rec = { code: mirrorPairing.code, expiresAt: mirrorPairing.expiresAt,
+      laptopId: loadOrCreateLaptopId() };
+    fs.writeFileSync(file + '.tmp', JSON.stringify(rec, null, 2), { mode: 0o600 });
+    fs.renameSync(file + '.tmp', file);
+  } catch {}
+}
 function mirrorUserId() {
   // The exact ID a remote must type to pair (shown in Settings).
   return username || accountEmail || loginId || null;
@@ -7833,6 +7847,7 @@ function stopCompanion(reason) {
   }
   companionStatus = { ...companionStatus, listening: false, error: reason || '' };
   mirrorPairing = { code: null, expiresAt: null };
+  writePairingFile();
   sendCompanionInfo();
 }
 function startCompanion(portTry) {
@@ -7919,6 +7934,7 @@ function startCompanion(portTry) {
       },
       onPairingCode: (code, expiresAt) => {
         mirrorPairing = { code, expiresAt };
+        writePairingFile();
         if (companionStatus.listening) {
           logEvent('mirror', null, 'new pairing code shown in Settings -> Companion (expires in 10 min)');
           sendCompanionInfo();
@@ -7958,6 +7974,7 @@ function startCompanion(portTry) {
       if (companionServer === server) companionServer = null;
       companionStatus = { listening: false, host, port, error: String(code) };
       mirrorPairing = { code: null, expiresAt: null };
+      writePairingFile();
       sendCompanionInfo(); pushState();
       // Port in use (old copy still closing): walk 4781-4785, show actual.
       if (code === 'EADDRINUSE' && port < COMPANION_PORT + 5 && companionEnabled && loggedIn) {
