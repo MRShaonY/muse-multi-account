@@ -3,6 +3,17 @@
 Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.36. Up to 100 saved Muse accounts in one window behind one mandatory login, Lite 1/4 shown tiles, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
 
 
+## v1.0.40 (2026-12-15, PRIVATE TEST BUILD ONLY — DO NOT PUBLISH, no release)
+
+Populated-chat extraction fix (Hermes MD 02 populated retest: main chat visibly loaded at muse.ai/ root, extraction strategy=none, all counts 0, messages=0, connected=true — selectors missed the real DOM entirely; empty-root connected=true also evidenced). Inert fixtures only; no real actions, no permission changes.
+
+- **Broader strategies:** aria-labelled messages + role=log/listitem, markdown/prose containers (assistant unless signalled user), repeated sibling text blocks in the main scroll area with roles from signal/alignment/prose and alternation only from a known anchor (no anchor = no guess). Action-label lines (Copy/Retry/Edit…) stripped; nav/sidebar/composer areas excluded; caps unchanged (latest 50, 4000 chars, whitelist text only).
+- **DOM-shape diagnostic:** when strategy=none, host logs `[mirror-dom] Muse N dom tags={…} roles={…} aria=[…] classes={…} scroll=[…] composer=yes/no mainChars=N blocks=N blockChars=N depth=N` — structure tokens only, aria prefixes truncated before any colon, NEVER message text. Safe for Hermes to send as selector evidence.
+- **Honesty:** populated-looking surface (≥2 candidate blocks, ≥80 chars) with zero extraction is `connected=false, reason=extraction-empty`, preview/unread null or stale-marked — never connected-empty. Empty root stays history-not-loaded; recognised empty conversation stays connected-empty.
+- **Packaging:** versionName 1.0.40, versionCode **1040**, same stable QA signer (cert `017f8d3d…fa06`), minSdk 26/target 34, INTERNET only. Private zips only; **no GitHub release/tag**.
+- **Hermes steps:** 1) Run 1.0.40 isolated, separate user-data, updater off, LAN OFF, share ON only MD 02. 2) Owner opens populated MD 02 chat in tile; re-fetch state/thread read-only. 3) Send ONLY the `[mirror-history]` and `[mirror-dom]` log lines (no message text, no seen/command/send). 4) Revoke session after. Publish gate unchanged: no tag/release until Shaon decides.
+- Rollback: reinstall v1.0.39 zip over closed app folder; userData/logins/config/partitions untouched. APK downgrade needs uninstall first.
+
 ## v1.0.39 (2026-12-15, PRIVATE TEST BUILD ONLY — DO NOT PUBLISH, no release)
 
 Empty-root history fix (Hermes MD 02 real-profile gate: share isolation/pairing/thread PASS, but tile on empty muse.ai/ root reported strategy=none, counts all 0, messages=0, connected=true, preview empty, unread=0 — populated extraction inconclusive). Inert fixtures only in tests; no real actions, no permission changes.

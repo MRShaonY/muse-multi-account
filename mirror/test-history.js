@@ -4,7 +4,7 @@
 'use strict';
 const crypto = require('crypto');
 const vm = require('vm');
-const { extractorScript, normalizeExtraction, HistoryStore } = require('../history');
+const { extractorScript, normalizeExtraction, formatDomShape, HistoryStore } = require('../history');
 const { start } = require('../companion');
 
 let pass = 0, fail = 0;
@@ -20,6 +20,14 @@ class El {
     children.forEach(c => { c.parent = this; });
   }
   get className() { return this.attrs.class || ''; }
+  get parentElement() { return this.parent || null; }
+  get scrollHeight() { return Number(this.attrs['data-scroll-h'] || 0); }
+  get clientHeight() { return Number(this.attrs['data-client-h'] || 0); }
+  getBoundingClientRect() {
+    const r = (this.attrs['data-rect'] || '').split(',').map(Number);
+    if (r.length !== 4 || r.some(isNaN)) return { left: 0, right: 0, width: 0, top: 0, height: 0 };
+    return { left: r[0], right: r[1], width: r[1] - r[0], top: r[2], height: r[3] - r[2] };
+  }
   getAttribute(n) { return n in this.attrs ? this.attrs[n] : null; }
   get textContent() { return this.ownText + this.children.map(c => c.textContent).join(' '); }
   get innerText() { return this.textContent; }
@@ -44,6 +52,7 @@ class El {
 }
 function descendants(el) { return el.children.flatMap(c => [c, ...descendants(c)]); }
 function matches(el, sel) {
+  if (sel === '*') return true;
   const m = sel.match(/^([a-zA-Z][\w-]*)?((?:\[[^\]]+\]|\.[\w-]+)*)$/);
   if (!m) return false;
   if (m[1] && el.tagName !== m[1].toUpperCase()) return false;
@@ -143,6 +152,71 @@ const mainWrap = kids => el('main', {}, kids);
   const n = normalizeExtraction(runExtractor([mainWrap(kids), composer()]));
   ok('cap latest 50 messages', n.messages.length === 50 && n.messages[49].text.startsWith('msg 59'));
   ok('cap per-message text 4000', n.messages.every(m => m.text.length <= 4001));
+}
+
+
+// Shape D: role=log/listitem + aria-labelled messages (v1.0.40)
+{
+  const raw = runExtractor([mainWrap([
+    el('div', { role: 'log' }, [
+      el('div', { role: 'listitem', 'aria-label': 'User message' }, [], 'question fixture D long enough'),
+      el('div', { role: 'listitem', 'aria-label': 'Assistant message' }, [], 'answer fixture D long enough'),
+    ]),
+  ]), composer()], '/');
+  const n = normalizeExtraction(raw);
+  ok('shape D aria-message strategy', n.connected && n.messages.length === 2
+    && n.messages[0].role === 'user' && n.messages[1].role === 'assistant', n.strategy + JSON.stringify(n.counts));
+}
+// Shape E: prose/markdown assistant blocks + user bubble (v1.0.40)
+{
+  const raw = runExtractor([mainWrap([
+    el('div', { class: 'flex justify-end' }, [el('div', { class: 'rounded-2xl px-4' }, [], 'user question fixture E here')]),
+    el('div', { class: 'prose prose-neutral' }, [el('p', {}, [], 'assistant answer fixture E here')]),
+  ]), composer()], '/');
+  const n = normalizeExtraction(raw);
+  ok('shape E prose/repeated extraction', n.connected && n.messages.length >= 1
+    && n.messages.some(m => m.role === 'assistant' && m.text.includes('fixture E')), n.strategy + JSON.stringify(n.counts));
+}
+// Shape F: repeated siblings, alignment only, root populated (v1.0.40)
+{
+  const raw = runExtractor([el('main', { 'data-rect': '0,1000,0,800' }, [
+    el('div', { class: 'scroll-area', 'data-rect': '0,1000,0,700', 'data-scroll-h': '2400', 'data-client-h': '700' }, [
+      el('div', { class: 'row-a', 'data-rect': '600,950,0,60' }, [], 'aligned user question fixture F with enough text'),
+      el('div', { class: 'row-b', 'data-rect': '50,700,70,200' }, [], 'aligned assistant answer fixture F with enough text to pass'),
+      el('div', { class: 'row-a', 'data-rect': '600,950,210,270' }, [], 'aligned user followup fixture F with enough text'),
+    ]),
+  ]), composer()], '/');
+  const n = normalizeExtraction(raw);
+  ok('shape F repeated-siblings alignment roles', n.connected && n.strategy === 'repeated-siblings'
+    && n.messages.map(m => m.role).join(',') === 'user,assistant,user', n.strategy + JSON.stringify(n.counts));
+}
+// Shape G: populated-looking, no role anchor -> extraction-empty + safe shape
+{
+  const raw = runExtractor([mainWrap([
+    el('div', { class: 'scroll-area', 'data-scroll-h': '2000', 'data-client-h': '600' }, [
+      el('div', { class: 'blk-x', 'aria-label': 'Message: secret fixture text one' }, [], 'unknown block one with plenty of fixture text inside it'),
+      el('div', { class: 'blk-x', 'aria-label': 'Message: secret fixture text two' }, [], 'unknown block two with plenty of fixture text inside it'),
+    ]),
+  ]), composer()], '/');
+  const n = normalizeExtraction(raw);
+  ok('populated zero -> extraction-empty, not connected',
+    !n.connected && n.reason === 'extraction-empty' && n.messages.length === 0 && n.populatedLooking === true,
+    n.strategy + JSON.stringify(n.counts));
+  const line = formatDomShape(n.domShape, n.hasComposer);
+  ok('dom shape diagnostic has structure, no message text',
+    line.includes('tags=') && line.includes('classes=') && line.includes('composer=yes')
+    && !line.includes('secret') && !line.includes('unknown block'), line);
+  const store = new HistoryStore();
+  const snap = store.update('muse-2', n);
+  ok('populated zero state preview/unread null', snap.preview === null && snap.unread === null && !snap.historyConnected);
+}
+// Shape H: landing suggestions are not populated chat
+{
+  const raw = runExtractor([mainWrap([
+    el('div', {}, [el('button', {}, [], 'Write a poem'), el('button', {}, [], 'Plan a trip')]),
+  ]), composer()], '/');
+  const n = normalizeExtraction(raw);
+  ok('landing suggestions -> history-not-loaded', !n.connected && n.reason === 'history-not-loaded');
 }
 
 // ------------------------------------------------------------ store

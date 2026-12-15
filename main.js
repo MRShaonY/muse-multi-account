@@ -7726,6 +7726,12 @@ async function extractHistory(id, { wake = false } = {}) {
         `Muse ${id} history strategy=${norm.strategy} counts=${JSON.stringify(norm.counts)} `
         + `messages=${snap.messageCount} connected=${snap.historyConnected}`
         + `${snap.historyReason ? ' reason=' + snap.historyReason : ''} thread=${snap.threadKey}`);
+      // Structure-only diagnostic when no strategy matched: tags/roles/
+      // aria prefixes/class tokens/scroll shape, NEVER message text, so
+      // Hermes can send the [mirror-dom] line safely as selector evidence.
+      if (norm.strategy === 'none' && norm.domShape) {
+        logEvent('mirror-dom', id, `Muse ${id} dom ${mirrorHistory.formatDomShape(norm.domShape, norm.hasComposer)}`);
+      }
     }
     return snap;
   } catch (e) {

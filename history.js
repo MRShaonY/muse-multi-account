@@ -1,4 +1,4 @@
-// Muse Multi — real chat history extraction + host-side store (v1.0.35).
+// Muse Multi — real chat history extraction + host-side store (v1.0.40).
 //
 // The Surface laptop is the ONLY engine and login point. History is read
 // from the account's own tile DOM on the laptop (executeJavaScript) with a
@@ -16,7 +16,7 @@
 // history is never faked. Connected-empty requires an actual conversation
 // surface (conversation URL/thread + composer + main/chat container). The
 // empty muse.ai root / landing surface is history-not-loaded, never a
-// connected empty chat (Hermes MD 02 gate, v1.0.39).
+// connected empty chat (Hermes MD 02 gate, v1.0.40).
 'use strict';
 const crypto = require('crypto');
 
@@ -106,10 +106,176 @@ function extractorScript() {
     all(document, '[class*="user-message"], [class*="assistant-message"], [class*="message-bubble"], [class*="MessageBubble"], [class*="chat-message"], [class*="message-row"], [class*="MessageRow"]'),
     function (el) { return roleFrom(cls(el) + ' ' + (attr(el, 'aria-label') || '')); });
 
+
+  // ---- v1.0.40 broader strategies (real muse.ai DOM missed s1-s3) ----
+  function tagOf(el) { return String(el.tagName || '').toLowerCase(); }
+  function parentOf(el) { return el.parentElement || el.parent || null; }
+  function rectOf(el) {
+    try { var r = el.getBoundingClientRect && el.getBoundingClientRect();
+      return r ? { left: r.left || 0, right: r.right || 0, width: r.width || 0, top: r.top || 0, height: r.height || 0 } : null;
+    } catch (e) { return null; }
+  }
+  function styleOf(el) {
+    try { return (typeof getComputedStyle === 'function') ? getComputedStyle(el) : null; } catch (e) { return null; }
+  }
+  function excluded(el) {
+    var n = el, hops = 0;
+    while (n && hops++ < 12) {
+      var t = tagOf(n), role = String(attr(n, 'role') || ''), c = cls(n).toLowerCase();
+      if (t === 'nav' || t === 'aside' || t === 'header' || t === 'footer') return true;
+      if (/^(navigation|banner|complementary|menubar|toolbar)$/.test(role)) return true;
+      if (/(sidebar|side-nav|sidenav|topbar|app-header)/.test(c)) return true;
+      n = parentOf(n);
+    }
+    return false;
+  }
+  function hasComposerInside(el) { return all(el, 'textarea, [contenteditable="true"]').length > 0; }
+  function signalRole(el) {
+    var r = roleFrom(attr(el, 'data-message-author-role') || attr(el, 'data-role')
+      || attr(el, 'data-speaker') || attr(el, 'aria-label') || '');
+    if (r) return r;
+    var imgs = all(el, 'img');
+    for (var i = 0; i < imgs.length; i++) {
+      r = roleFrom(attr(imgs[i], 'alt') || attr(imgs[i], 'aria-label') || '');
+      if (r) return r;
+    }
+    var first = rawText(el).split('\\n')[0] || '';
+    if (/^(you|user|me)$/i.test(first.trim())) return 'user';
+    if (/^(muse|assistant|ai)$/i.test(first.trim())) return 'assistant';
+    return roleFrom(cls(el));
+  }
+  function isProse(el) {
+    return /(^|[\\s_-])(prose|markdown|md-content|rendered-markdown)([\\s_-]|$)/i.test(cls(el))
+      || all(el, '[class*="prose"], [class*="markdown"]').length > 0;
+  }
+  var allEls = all(document, '*');
+  if (!allEls.length) allEls = all(document, 'div, section, article, li, p, main');
+  var mainEl = all(document, 'main, [role="main"]')[0] || all(document, 'body')[0] || document;
+  function inMain(el) {
+    if (mainEl === document) return true;
+    var n = el, hops = 0;
+    while (n && hops++ < 20) { if (n === mainEl) return true; n = parentOf(n); }
+    return false;
+  }
+  // Strategy 4: aria-labelled messages + role=log/listitem entries.
+  var s4 = collect(allEls.filter(function (el) {
+    if (excluded(el) || !inMain(el) || hasComposerInside(el)) return false;
+    var label = String(attr(el, 'aria-label') || '');
+    var role = String(attr(el, 'role') || '');
+    if (/message|said|reply|response/i.test(label) && signalRole(el)) return true;
+    if ((role === 'listitem' || role === 'log') && signalRole(el)) return true;
+    return false;
+  }), signalRole);
+  // Strategy 5: markdown/prose containers (assistant unless signalled user).
+  var s5 = collect(allEls.filter(function (el) {
+    if (excluded(el) || !inMain(el) || hasComposerInside(el)) return false;
+    if (!/(^|[\\s_-])(prose|markdown|md-content|rendered-markdown)([\\s_-]|$)/i.test(cls(el))) return false;
+    return rawText(el).length >= 2;
+  }), function (el) { return signalRole(el) || 'assistant'; });
+  // Strategy 6: repeated sibling text blocks in the main scroll area.
+  // Roles from signal / alignment / prose, then alternation from anchors.
+  var candidateBlocks = 0, candidateTextChars = 0;
+  function repeatedSiblings() {
+    var parents = [], seenP = [];
+    allEls.forEach(function (el) {
+      var par = parentOf(el);
+      if (par && seenP.indexOf(par) < 0) { seenP.push(par); parents.push(par); }
+    });
+    var best = null;
+    parents.forEach(function (par) {
+      if (excluded(par) || !inMain(par)) return;
+      var kids = Array.prototype.slice.call(par.children || []).filter(function (k) {
+        var t = tagOf(k);
+        if (/^(script|style|nav|aside|header|footer|button|form)$/.test(t)) return false;
+        if (excluded(k) || hasComposerInside(k)) return false;
+        if (all(k, 'button, [role="button"]').length > 3) return false;
+        return rawText(k).length >= 2;
+      });
+      if (kids.length < 2) return;
+      var total = kids.reduce(function (a, k) { return a + rawText(k).length; }, 0);
+      if (total < 40) return;
+      var known = kids.filter(function (k) { return signalRole(k) || isProse(k); }).length;
+      var pr = rectOf(par), aligned = 0;
+      kids.forEach(function (k) {
+        var r = rectOf(k);
+        if (r && pr && pr.width > 0 && r.width > 0 && r.width < pr.width * 0.92) aligned++;
+      });
+      var score = total + known * 500 + aligned * 100;
+      if (!best || score > best.score) best = { par: par, kids: kids, total: total, known: known, aligned: aligned, score: score };
+    });
+    if (!best) return [];
+    candidateBlocks = best.kids.length; candidateTextChars = best.total;
+    var pr2 = rectOf(best.par);
+    var roles = best.kids.map(function (k) {
+      var r = signalRole(k);
+      if (r) return r;
+      if (isProse(k)) return 'assistant';
+      var kr = rectOf(k), st = styleOf(k);
+      if (st && (st.marginLeft === 'auto' || st.alignSelf === 'flex-end' || st.justifyContent === 'flex-end')) return 'user';
+      if (kr && pr2 && pr2.width > 0 && kr.width > 0) {
+        var center = (kr.left + kr.right) / 2, pc = (pr2.left + pr2.right) / 2;
+        if (kr.width < pr2.width * 0.92 && center > pc + pr2.width * 0.08) return 'user';
+        if (kr.width < pr2.width * 0.92 && center < pc - pr2.width * 0.08) return 'assistant';
+      }
+      return null;
+    });
+    // Alternation from any known anchor; no anchor at all = do not guess.
+    var anchor = -1;
+    for (var i = 0; i < roles.length; i++) if (roles[i]) { anchor = i; break; }
+    if (anchor < 0) return [];
+    for (var j = 0; j < roles.length; j++) {
+      if (!roles[j]) roles[j] = ((j - anchor) % 2 === 0) ? roles[anchor]
+        : (roles[anchor] === 'user' ? 'assistant' : 'user');
+    }
+    var out = [];
+    best.kids.forEach(function (k, idx) {
+      var m = toMessage(k, roles[idx]);
+      if (m) out.push(m);
+    });
+    return out;
+  }
+  var s6 = repeatedSiblings();
+  // DOM shape diagnostic: structure only, NEVER message text.
+  function domShape() {
+    var tags = {}, roles = {}, aria = {}, classes = {}, scroll = [], maxDepth = 0;
+    function bump(o, k) { if (k) o[k] = (o[k] || 0) + 1; }
+    var els = allEls.slice(0, 3000);
+    els.forEach(function (el) {
+      bump(tags, tagOf(el));
+      bump(roles, String(attr(el, 'role') || ''));
+      var label = String(attr(el, 'aria-label') || '');
+      if (label) {
+        var prefix = label.split(':')[0].trim().split(/\\s+/).slice(0, 2).join(' ').slice(0, 24);
+        if (/^[A-Za-z][A-Za-z ]*$/.test(prefix)) bump(aria, prefix);
+      }
+      cls(el).split(/\\s+/).forEach(function (tok) {
+        if (/^[A-Za-z][A-Za-z0-9_-]{1,23}$/.test(tok)) bump(classes, tok);
+      });
+      var sh = el.scrollHeight || 0, ch = el.clientHeight || 0;
+      if (sh > ch + 50 && scroll.length < 6) {
+        scroll.push({ tag: tagOf(el), children: (el.children || []).length,
+          scrollH: Math.round(sh / 100) * 100, clientH: Math.round(ch / 100) * 100 });
+      }
+      var d = 0, n = el;
+      while (n && d < 40) { d++; n = parentOf(n); }
+      if (d > maxDepth) maxDepth = d;
+    });
+    function top(o, n) {
+      return Object.keys(o).sort(function (a, b) { return o[b] - o[a]; }).slice(0, n)
+        .map(function (k) { return [k, o[k]]; });
+    }
+    return { tags: top(tags, 12), roles: top(roles, 10), aria: top(aria, 10),
+      classes: top(classes, 20), scroll: scroll, maxDepth: maxDepth,
+      mainChars: rawText(mainEl).length, blocks: candidateBlocks, blockChars: candidateTextChars };
+  }
+
   var strategies = [
     { name: 'data-role', messages: s1 },
     { name: 'semantic-article', messages: s2 },
     { name: 'class-bubble', messages: s3 },
+    { name: 'aria-message', messages: s4 },
+    { name: 'prose', messages: s5 },
+    { name: 'repeated-siblings', messages: s6 },
   ];
   var counts = {};
   strategies.forEach(function (s) { counts[s.name] = s.messages.length; });
@@ -132,6 +298,8 @@ function extractorScript() {
   var hasPassword = all(document, 'input[type="password"]').length > 0;
   var loginPage = hasPassword || /\\/(login|signin|sign-in|auth)(\\/|$)/i.test(path);
   var messages = best ? best.messages.slice(-MAXM) : [];
+  var shape = domShape();
+  var populatedLooking = !loginPage && candidateBlocks >= 2 && candidateTextChars >= 80;
   return {
     strategy: best ? best.name : 'none',
     counts: counts,
@@ -145,7 +313,9 @@ function extractorScript() {
     loginPage: loginPage,
     // Truly empty ONLY on a conversation surface. Root/landing with a
     // composer is no conversation loaded, not an empty chat.
-    emptySurface: !best && !loginPage && conversationPath && hasComposer && hasMain,
+    emptySurface: !best && !loginPage && conversationPath && hasComposer && hasMain && !populatedLooking,
+    populatedLooking: populatedLooking,
+    domShape: shape,
   };
 })()`;
 }
@@ -183,9 +353,14 @@ function normalizeExtraction(raw) {
     counts, threadKey, path, conversationPath,
     hasComposer: !!r.hasComposer, hasMain: !!r.hasMain,
     hasChatContainer: !!r.hasChatContainer, loginPage: !!r.loginPage,
+    populatedLooking: !!r.populatedLooking,
+    domShape: normalizeDomShape(r.domShape),
   };
   if (base.loginPage && !capped.length) return { ...base, connected: false, reason: 'logged-out', messages: [] };
   if (capped.length) return { ...base, connected: true, reason: null, messages: capped };
+  // Populated-looking surface but extraction found nothing: that is a
+  // selector failure, NEVER connected-empty (Hermes MD 02 populated gate).
+  if (base.populatedLooking) return { ...base, connected: false, reason: 'extraction-empty', messages: [] };
   if (base.conversationPath && base.hasComposer && base.hasMain && !base.loginPage) {
     return { ...base, connected: true, reason: null, messages: [] }; // conversation open, truly empty
   }
@@ -195,6 +370,39 @@ function normalizeExtraction(raw) {
   const reason = (base.hasComposer || base.hasMain || base.conversationPath || path === '/')
     ? 'history-not-loaded' : 'extraction-empty';
   return { ...base, connected: false, reason, messages: [] };
+}
+
+
+// Whitelist the DOM shape diagnostic: structure tokens only, no text.
+function normalizeDomShape(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const pairs = (v, max, re) => (Array.isArray(v) ? v : []).slice(0, max)
+    .filter(p => Array.isArray(p) && re.test(String(p[0] || '')))
+    .map(p => [String(p[0]).slice(0, 24), Math.max(0, Math.min(99999, Number(p[1]) || 0))]);
+  const num = v => Math.max(0, Math.min(9999999, Number(v) || 0));
+  return {
+    tags: pairs(raw.tags, 12, /^[a-z][a-z0-9-]{0,20}$/),
+    roles: pairs(raw.roles, 10, /^[a-z][a-z-]{0,30}$/),
+    aria: pairs(raw.aria, 10, /^[A-Za-z][A-Za-z ]{0,23}$/),
+    classes: pairs(raw.classes, 20, /^[A-Za-z][A-Za-z0-9_-]{1,23}$/),
+    scroll: (Array.isArray(raw.scroll) ? raw.scroll : []).slice(0, 6).map(x => ({
+      tag: /^[a-z][a-z0-9-]{0,20}$/.test(String(x && x.tag || '')) ? String(x.tag) : '?',
+      children: num(x && x.children), scrollH: num(x && x.scrollH), clientH: num(x && x.clientH),
+    })),
+    maxDepth: num(raw.maxDepth), mainChars: num(raw.mainChars),
+    blocks: num(raw.blocks), blockChars: num(raw.blockChars),
+  };
+}
+function formatDomShape(shape, hasComposer) {
+  if (!shape) return 'domShape=none';
+  const kv = pairs => '{' + pairs.map(p => p[0] + ':' + p[1]).join(',') + '}';
+  const scroll = shape.scroll.map(x => x.tag + '[kids=' + x.children + ' ' + x.scrollH + '/' + x.clientH + ']').join(',');
+  return 'tags=' + kv(shape.tags) + ' roles=' + kv(shape.roles)
+    + ' aria=[' + shape.aria.map(p => p[0] + ':' + p[1]).join(',') + ']'
+    + ' classes=' + kv(shape.classes) + ' scroll=[' + scroll + ']'
+    + ' composer=' + (hasComposer ? 'yes' : 'no')
+    + ' mainChars=' + shape.mainChars + ' blocks=' + shape.blocks
+    + ' blockChars=' + shape.blockChars + ' depth=' + shape.maxDepth;
 }
 
 function messageKey(m) {
@@ -328,4 +536,4 @@ class HistoryStore {
   }
 }
 
-module.exports = { extractorScript, normalizeExtraction, HistoryStore, messageKey, MAX_MESSAGES, MAX_TEXT, REASONS };
+module.exports = { extractorScript, normalizeExtraction, normalizeDomShape, formatDomShape, HistoryStore, messageKey, MAX_MESSAGES, MAX_TEXT, REASONS };
