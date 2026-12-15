@@ -109,6 +109,32 @@ const listen = srv => new Promise(r => srv.listening ? r() : srv.once('listening
   const ms = await req(pD, '/api/mirror/command', { method: 'POST', session: sessD, body: { id: uuid(), type: 'message', accountId: 1, payload: { text: 'hi' } } });
   ok('no message hook -> filled, sent:false', ms.j.result.filled === true && ms.j.result.sent === false);
 
+
+  // v1.0.30: localhost bind default, health, host ack, stable profile IDs,
+  // paired devices, TEST mode isolation (sample only, real hooks untouched).
+  ok('default bind localhost only', srvA.address().address === '127.0.0.1', srvA.address().address);
+  const health = await req(pA, '/api/mirror/health');
+  ok('health endpoint', health.status === 200 && health.j.ok === true && health.j.testMode === false);
+  ok('stable profileId in state', st.j.accounts.every(a => a.profileId === 'muse-' + a.id));
+  ok('pair host ack', !!paired.j.ackId && paired.j.hostAckAt > 0);
+  ok('command host ack receipt', !!m1.j.receiptId && m1.j.hostAckAt > 0);
+  ok('mirror page offline/retry UI', (await req(pA, '/mirror')).text.includes('offlineBox') && (await req(pA, '/mirror')).text.includes('10.0.2.2'));
+
+  let pairedHook = null;
+  const T = fakeLaptop({ userId: 'real@example.com' });
+  const srvT = start(0, 't', { ...T.actions, onPaired: d => { pairedHook = d; } }, '1.0.30', { laptopId: 'laptop-T', testMode: true });
+  await listen(srvT); const pT = srvT.address().port;
+  const pairT = await req(pT, '/api/mirror/pair', { method: 'POST', body: { userId: 'test', code: srvT.mirror.pairingCode(), deviceName: 'emulator' } });
+  ok('test mode pair userId=test + ack hook', pairT.status === 200 && pairT.j.testMode === true && pairedHook && pairedHook.ackId === pairT.j.ackId);
+  const stT = await req(pT, '/api/mirror/state', { session: pairT.j.sessionToken });
+  ok('test mode sample profiles only', stT.j.testMode === true && stT.j.accounts.length === 3
+    && stT.j.accounts.every(a => a.profileId.startsWith('sample-')) && !/AiSolution|shaon|real@/.test(stT.text));
+  const cmdT = await req(pT, '/api/mirror/command', { method: 'POST', session: pairT.j.sessionToken, body: { id: uuid(), type: 'approve', accountId: 9002, payload: {} } });
+  ok('test approve inert fixture', cmdT.j.status === 'done' && cmdT.j.result.test === true && T.calls.allow.length === 0);
+  ok('test real account id rejected', (await req(pT, '/api/mirror/command', { method: 'POST', session: pairT.j.sessionToken, body: { id: uuid(), type: 'approve', accountId: 1, payload: {} } })).status === 400);
+  ok('paired devices listed', srvT.mirror.pairedDevices().length === 1 && srvT.mirror.pairedDevices()[0].deviceName === 'emulator');
+  srvT.close();
+
   [srvA, srvB, srvC, srvD].forEach(s => s.close());
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);

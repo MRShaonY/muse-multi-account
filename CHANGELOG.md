@@ -1,5 +1,18 @@
 # Muse Multi — Changelog
 
+## v1.0.30 (2026-12-15, NOT published — parent publishes with user permission)
+
+Mirror/companion integration fix (Hermes Android QA: APK asked for server URL + pairing but port 4780 had NO listener; fixtures 34/34, no phone pass claimed):
+
+- **Root cause:** the companion server bound `0.0.0.0` with no verified-listening state — Settings showed a pairing code generated before `listen()` succeeded, so a failed/busy port (or a copy that never entered the app) looked ready while nothing listened. No enable/LAN/test controls, no status, no paired-device list.
+- **Server actually starts, localhost-only by default:** after login/app entry (and system resume if it died) the mirror server listens on `127.0.0.1:4780`; port busy walks 4781–4785 and Settings shows the REAL port. Settings → Companion shows Listening yes/no + host:port + error, Enable toggle (default ON), LAN toggle (default OFF; ON binds `0.0.0.0` with plain warning — same-Wi-Fi devices can open the pairing page, still need ID + one-time code), Test-mode toggle, pairing code only when listening, paired devices, emulator + LAN URLs, firewall note (allow Private networks only; app changes no permissions). Log: `[companion] listening 127.0.0.1:4780 (localhost only)` / `listen failed … (EADDRINUSE)`.
+- **Host acknowledgment:** pairing returns `ackId`+`hostAckAt`, desktop shows "Device paired" notification + paired-devices list; every command returns `receiptId`+`hostAckAt` (also on deduped replay and in recentResults). Stable `profileId` (`muse-<id>` / `sample-N`) in mirror state/results.
+- **Test-only pairing path:** Settings Test mode (or `MUSE_MULTI_MIRROR_TEST=1`) serves isolated Sample 1–3 inert profiles only — real accounts/cookies/tiles never read or touched; pair with ID `test` + the Settings code; approve/message/priority act on fixtures, labelled TEST in UI/state/logs.
+- **Offline/retry UI:** mirror page + Android APK show plain "Server unreachable" + Retry, pending command stays queued and resends with the same idempotency ID on reconnect/online (no duplicates). APK prefills emulator URL `http://10.0.2.2:4780/mirror`, versionCode 2 / 1.0.30, debug-signed sideload only.
+- **Safe local-only enable steps (Hermes):** 1) Open Muse Multi, log in. 2) Settings (left sidebar) → Advanced ON → Companion: Enable ON; confirm "Listening 127.0.0.1:4780". 3) Emulator: turn LAN ON (or `adb reverse tcp:4780 tcp:4780` and use `http://127.0.0.1:4780/mirror` in the emulator); APK URL `http://10.0.2.2:4780/mirror`. 4) For QA without real data turn Test mode ON, pair ID `test` + code from Settings; expect Sample 1–3 + host ack. 5) Real phone: LAN ON, same Wi-Fi, use the Wi-Fi URL shown in Settings; Windows Firewall → allow Muse Multi on Private networks only. 6) Turn LAN/Test OFF when done. No public exposure: never port-forward 4780; outside home use Tailscale/tunnel.
+- Sessions/settings/toggles/partitions preserved; no permission/billing/cloud changes. Mirror suite 45/45 (localhost bind, health, ack, stable IDs, test isolation) + desktop regression markers; real phone/emulator pass still Hermes proof.
+- Rollback: extract/reinstall v1.0.29 zip over the app folder (closed) or publish v1.0.29 as latest again; userData/logins/config/partitions untouched.
+
 ## v1.0.29 (2026-12-15, NOT published — parent publishes with user permission)
 
 Tile-paint fix from Hermes live v1.0.28 evidence (return-to-chat <2s ✓, "Term" gone ✓, but ALL 4 shown tiles sat on the shell placeholder "Muse is running in this tile" for >100s while logs said loaded/visible/attached and watchdog reattach/repaint did nothing; tiles DID paint in the v1.0.21 screenshot):

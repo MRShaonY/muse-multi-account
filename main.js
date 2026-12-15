@@ -130,6 +130,12 @@ let approvalSweep = true; // v1.0.20: periodic Approval/Activity sweep backup (u
 let approvalSweepMinutes = 2; // 1 | 2 | 5
 let instantUiUpdates = true; // v1.0.22: restart-free UI bundle updates (kill switch in Settings)
 let advancedMode = false; // v1.0.23 Lite/simple mode: default simple UI (accounts + Always Allow + layout + update); Advanced toggle reveals extras
+// v1.0.30 mirror/companion: ON after login, localhost-only by default.
+// LAN bind only when the user explicitly enables it in Settings.
+let companionEnabled = true;
+let companionLan = false;
+let companionTestMode = process.env.MUSE_MULTI_MIRROR_TEST === '1';
+let companionStatus = { listening: false, host: '127.0.0.1', port: 4780, error: '' };
 // v1.0.22 UI bundle state: bundled renderer counts as UI = app version;
 // a cached bundle in userData/ui-bundle/<uiVersion> wins when valid.
 let activeUiVersion = null; // null until resolved at window creation
@@ -1225,6 +1231,9 @@ function applyStateObject(s) {
   if ([1, 2, 5].includes(s.approvalSweepMinutes)) approvalSweepMinutes = s.approvalSweepMinutes;
   if (typeof s.instantUiUpdates === 'boolean') instantUiUpdates = s.instantUiUpdates;
   if (typeof s.advancedMode === 'boolean') advancedMode = s.advancedMode;
+  if (typeof s.companionEnabled === 'boolean') companionEnabled = s.companionEnabled;
+  if (typeof s.companionLan === 'boolean') companionLan = s.companionLan;
+  if (typeof s.companionTestMode === 'boolean' && process.env.MUSE_MULTI_MIRROR_TEST !== '1') companionTestMode = s.companionTestMode;
   // v1.0.5: the old optional PIN is gone (superseded by the mandatory
   // login gate). A pinHash left in an older state file is simply ignored
   // here and dropped on the next save; accounts/settings are untouched.
@@ -1259,7 +1268,7 @@ function saveState() {
     const data = JSON.stringify({
       activity, alwaysAllow: [...alwaysAllow], autoFront, delays, history,
       language, layout, pinnedSets, priorityMode, priorityOrder,
-      autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, instantUiUpdates, advancedMode, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
+      autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, instantUiUpdates, advancedMode, companionEnabled, companionLan, companionTestMode, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
       nextAccountIdFloor,
     }, null, 2);
     const tmp = statePath() + '.tmp';
@@ -1329,7 +1338,7 @@ function statePayload() {
     needsAllow: ACCOUNTS.filter(a => a.needsAllow).map(a => a.id),
     noButton,
     pinnedSets, priorityMode, priorityOrder, queue: queue.map(q => ({ at: q.at, id: q.id, snoozedUntil: q.snoozedUntil })),
-    autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, instantUiUpdates, advancedMode, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
+    autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, instantUiUpdates, advancedMode, companionEnabled, companionLan, companionTestMode, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
     update: updateState,
     usageReport: usageReportPayload(),
     version: app.getVersion(),
@@ -6789,16 +6798,39 @@ function mirrorUserId() {
   // The exact ID a remote must type to pair (shown in Settings).
   return username || accountEmail || loginId || null;
 }
+function companionLanUrls() {
+  if (!companionLan || !companionStatus.listening) return [];
+  const urls = [];
+  try {
+    for (const list of Object.values(require('os').networkInterfaces())) {
+      for (const n of list || []) {
+        if (n.family === 'IPv4' && !n.internal) urls.push(`http://${n.address}:${companionStatus.port}/mirror`);
+      }
+    }
+  } catch {}
+  return urls;
+}
 function companionInfoPayload() {
+  const port = companionStatus.port || COMPANION_PORT;
   return {
-    port: COMPANION_PORT,
+    port,
     token: companionToken,
-    url: `http://localhost:${COMPANION_PORT}`,
-    mirrorUrl: `http://localhost:${COMPANION_PORT}/mirror`,
-    pairingCode: mirrorPairing.code,
-    pairingExpiresAt: mirrorPairing.expiresAt,
+    url: `http://localhost:${port}`,
+    mirrorUrl: `http://localhost:${port}/mirror`,
+    emulatorUrl: `http://10.0.2.2:${port}/mirror`,
+    lanUrls: companionLanUrls(),
+    pairingCode: companionStatus.listening ? mirrorPairing.code : null,
+    pairingExpiresAt: companionStatus.listening ? mirrorPairing.expiresAt : null,
     laptopId: loadOrCreateLaptopId(),
-    userId: mirrorUserId(),
+    userId: companionTestMode ? 'test' : mirrorUserId(),
+    enabled: companionEnabled,
+    lan: companionLan,
+    testMode: companionTestMode,
+    listening: companionStatus.listening,
+    host: companionStatus.host,
+    error: companionStatus.error || '',
+    pairedDevices: (companionServer && companionServer.mirror && companionServer.mirror.pairedDevices)
+      ? companionServer.mirror.pairedDevices() : [],
   };
 }
 function sendCompanionInfo() {
@@ -6875,14 +6907,31 @@ async function sendMessageInTile(id, text) {
     if (wasHidden && !alwaysAllow.has(id)) sleepAccountView(id, 'mirror message done');
   }
 }
-function startCompanion() {
-  if (companionServer) { sendCompanionInfo(); return; }
+function stopCompanion(reason) {
+  if (companionServer) {
+    try { companionServer.close(); } catch {}
+    companionServer = null;
+  }
+  companionStatus = { ...companionStatus, listening: false, error: reason || '' };
+  mirrorPairing = { code: null, expiresAt: null };
+  sendCompanionInfo();
+}
+function startCompanion(portTry) {
+  if (!loggedIn || !companionEnabled) {
+    companionStatus = { listening: false, host: companionLan ? '0.0.0.0' : '127.0.0.1', port: COMPANION_PORT, error: companionEnabled ? 'not logged in' : 'disabled in Settings' };
+    sendCompanionInfo();
+    return;
+  }
+  if (companionServer && companionStatus.listening) { sendCompanionInfo(); return; }
+  const port = portTry || COMPANION_PORT;
+  const host = companionLan ? '0.0.0.0' : '127.0.0.1';
   try {
     const mod = require('./companion');
-    companionServer = mod.start(COMPANION_PORT, companionToken, {
+    const server = mod.start(port, companionToken, {
       getState: () => statePayload(),
-      identity: () => ({ userId: mirrorUserId() }), // pairing ID enforced
-      allow: async (id) => manualApprove(id), // wakes a sleeping tile first
+      identity: () => ({ userId: companionTestMode ? 'test' : mirrorUserId() }),
+      testMode: companionTestMode,
+      allow: async (id) => manualApprove(id),
       alwaysAllow: (id, value) => {
         if (value) {
           alwaysAllow.add(id); recordEvent('toggle_on', id);
@@ -6934,11 +6983,16 @@ function startCompanion() {
       },
       onPairingCode: (code, expiresAt) => {
         mirrorPairing = { code, expiresAt };
-        logEvent('mirror', null, 'new pairing code shown in Settings -> Companion (expires in 10 min)');
-        sendCompanionInfo();
+        if (companionStatus.listening) {
+          logEvent('mirror', null, 'new pairing code shown in Settings -> Companion (expires in 10 min)');
+          sendCompanionInfo();
+        }
       },
-      // v1.0.19: companion activity counts (fixed command types only;
-      // comment text is never recorded).
+      onPaired: (d) => {
+        logEvent('companion', null, `device paired (${(d && d.deviceName) || 'device'}) ack ${(d && d.ackId) || ''}${companionTestMode ? ' TEST' : ''}`);
+        notify('Muse Multi Mirror', 'Device paired — it can now control this laptop mirror.');
+        sendCompanionInfo(); pushState();
+      },
       onEvent: (type, id) => {
         if (type === 'connect') recordEvent('companion_connect');
         else {
@@ -6947,23 +7001,44 @@ function startCompanion() {
           } catch {}
         }
       },
-    }, app.getVersion(), { laptopId: loadOrCreateLaptopId() });
-    if (companionServer && typeof companionServer.on === 'function') {
-      companionServer.on('error', (e) => {
-        // e.g. port still held by a just-closed copy: say so, retry a
-        // few times instead of silently having no companion/mirror.
-        logEvent('mirror', null, `companion port ${COMPANION_PORT} error (${(e && e.code) || (e && e.message) || e}) — retrying`);
-        companionServer = null;
-        if ((startCompanion.retries = (startCompanion.retries || 0) + 1) <= 3) {
-          const t = setTimeout(() => startCompanion(), 5000);
-          if (t.unref) t.unref();
-        }
-      });
-    }
-    logEvent('mirror', null,
-      `companion + mirror on port ${COMPANION_PORT} (laptop ${loadOrCreateLaptopId()}); pairing code in Settings -> Companion`);
+    }, app.getVersion(), {
+      laptopId: loadOrCreateLaptopId(),
+      host,
+      testMode: companionTestMode,
+      onListening: (addr) => {
+        companionStatus = { listening: true, host: addr.address, port: addr.port, error: '' };
+        logEvent('companion', null, `listening ${addr.address}:${addr.port}${companionLan ? ' (LAN enabled by user)' : ' (localhost only)'}${companionTestMode ? ' TEST sample profiles' : ''}; pairing code in Settings -> Companion`);
+        // Pairing code was generated before listen; now it is real.
+        if (server.mirror) server.mirror.newPairingCode();
+        sendCompanionInfo(); pushState();
+      },
+    });
+    companionServer = server;
+    companionStatus = { listening: false, host, port, error: 'starting' };
+    server.on('error', (e) => {
+      const code = (e && e.code) || (e && e.message) || String(e);
+      logEvent('companion', null, `listen failed ${host}:${port} (${code})`);
+      if (companionServer === server) companionServer = null;
+      companionStatus = { listening: false, host, port, error: String(code) };
+      mirrorPairing = { code: null, expiresAt: null };
+      sendCompanionInfo(); pushState();
+      // Port in use (old copy still closing): walk 4781-4785, show actual.
+      if (code === 'EADDRINUSE' && port < COMPANION_PORT + 5 && companionEnabled && loggedIn) {
+        const t = setTimeout(() => startCompanion(port + 1), 800);
+        if (t.unref) t.unref();
+      }
+    });
     sendCompanionInfo();
-  } catch (e) { console.error('companion server failed to start:', e.message); }
+  } catch (e) {
+    companionStatus = { listening: false, host, port, error: String((e && e.message) || e) };
+    logEvent('companion', null, `server failed to start: ${companionStatus.error}`);
+    sendCompanionInfo();
+  }
+}
+function restartCompanion(reason) {
+  stopCompanion(reason || 'restarting');
+  if (companionEnabled && loggedIn) startCompanion();
+  pushState();
 }
 
 // ----------------------------------------------------------------------- IPC
@@ -7325,6 +7400,23 @@ if (process.env.MUSE_MULTI_TEST_HOOKS === '1') {
   onApp('test-restore', () => { if (win) { win.restore(); win.show(); } });
 }
 onApp('get-companion-info', () => { sendCompanionInfo(); });
+onApp('toggle-companion', (_e, value) => {
+  companionEnabled = !!value; saveState();
+  logEvent('companion', null, `mirror/companion ${companionEnabled ? 'enabled' : 'disabled'} in Settings`);
+  restartCompanion(companionEnabled ? 'enabled' : 'disabled in Settings');
+});
+onApp('toggle-companion-lan', (_e, value) => {
+  companionLan = !!value; saveState();
+  logEvent('companion', null, companionLan
+    ? 'LAN access ENABLED by user (bind 0.0.0.0; same Wi-Fi devices can reach pairing page)'
+    : 'LAN access disabled (localhost only)');
+  restartCompanion(companionLan ? 'LAN on' : 'localhost only');
+});
+onApp('toggle-companion-test', (_e, value) => {
+  companionTestMode = !!value; saveState();
+  logEvent('companion', null, `mirror TEST mode ${companionTestMode ? 'on (isolated Sample 1-3, real accounts hidden)' : 'off'}`);
+  restartCompanion(companionTestMode ? 'test mode' : 'real profiles');
+});
 onApp('mirror-revoke-all', () => {
   try {
     if (companionServer && companionServer.mirror) companionServer.mirror.revokeAll();
@@ -7445,7 +7537,7 @@ app.whenReady().then(() => {
   // (and flush pending uploads) instead of failing silently.
   try {
     if (powerMonitor && typeof powerMonitor.on === 'function') {
-      powerMonitor.on('resume', () => maybeRefreshFirebaseSession('system resume'));
+      powerMonitor.on('resume', () => { maybeRefreshFirebaseSession('system resume'); if (loggedIn && companionEnabled && !companionStatus.listening) startCompanion(); });
     }
   } catch {}
 });

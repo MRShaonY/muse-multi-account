@@ -5,7 +5,7 @@ AJ=$HOME/android-toolchain/sdk/platforms/android-34/android.jar
 SRC=$HOME/workspace/muse-multi-account-windows/android/app/src/main
 W=/tmp/apkbuild; rm -rf $W; mkdir -p $W/classes $W/dex
 $BT/aapt2 compile --dir $SRC/res -o $W/res.zip
-sed 's|<manifest |<manifest package="com.exandata.musemulti" android:versionCode="1" android:versionName="1.0" |' $SRC/AndroidManifest.xml > $W/AndroidManifest.xml
+sed 's|<manifest |<manifest package="com.exandata.musemulti" android:versionCode="2" android:versionName="1.0.30" |' $SRC/AndroidManifest.xml > $W/AndroidManifest.xml
 $BT/aapt2 link -o $W/unsigned.apk -I $AJ --manifest $W/AndroidManifest.xml $W/res.zip
 javac -encoding UTF-8 -source 8 -target 8 -cp $AJ -d $W/classes $SRC/java/com/exandata/musemulti/MainActivity.java
 $BT/d8 --lib $AJ --output $W/dex $(find $W/classes -name '*.class')

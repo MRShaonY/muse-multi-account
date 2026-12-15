@@ -184,6 +184,9 @@
       </section>
       <section class="advanced-only" id="companionSection">
         <h3>Companion (Chrome + Mobile Mirror)</h3>
+        <label class="check"><input type="checkbox" id="companionOn" checked /> Enable mirror/companion (starts after login)</label>
+        <label class="check"><input type="checkbox" id="companionLanOn" /> Allow phone on same Wi-Fi (LAN) — warning: anyone on this Wi-Fi can open the pairing page; they still need your ID + one-time code. Off = this PC only (localhost).</label>
+        <label class="check"><input type="checkbox" id="companionTestOn" /> Test mode — isolated Sample 1–3 profiles only (real accounts hidden, for emulator QA)</label>
         <div id="companionBox">Loading…</div>
         <div class="row"><button id="newPairingCodeBtn">New pairing code</button><button id="revokeMirrorBtn">Revoke paired devices</button></div>
         <p class="hint" id="mirrorMsg"></p>

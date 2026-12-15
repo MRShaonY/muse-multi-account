@@ -6,6 +6,8 @@ import android.os.Bundle;
 import android.view.View;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.EditText;
@@ -20,6 +22,9 @@ public class MainActivity extends Activity {
     private WebView web;
     private LinearLayout setup;
     private EditText urlInput;
+    private TextView status;
+    private Button retry;
+    private String currentUrl = "";
     private SharedPreferences prefs;
 
     @Override protected void onCreate(Bundle savedInstanceState) {
@@ -40,9 +45,9 @@ public class MainActivity extends Activity {
         setup.addView(title);
 
         urlInput = new EditText(this);
-        urlInput.setHint("http://192.168.1.10:4780/mirror");
+        urlInput.setHint("http://10.0.2.2:4780/mirror");
         urlInput.setSingleLine(true);
-        urlInput.setText(prefs.getString("url", ""));
+        urlInput.setText(prefs.getString("url", "http://10.0.2.2:4780/mirror"));
         setup.addView(urlInput);
 
         Button connect = new Button(this);
@@ -58,16 +63,42 @@ public class MainActivity extends Activity {
         setup.addView(connect);
 
         TextView hint = new TextView(this);
-        hint.setText("Then pair with your Muse Multi ID + the code shown on the laptop. "
+        hint.setText("Emulator: http://10.0.2.2:4780/mirror (laptop Settings: LAN on, or adb reverse). "
+                + "Real phone: laptop Wi-Fi URL from Settings, same Wi-Fi. "
+                + "Then pair with your Muse Multi ID + the code shown on the laptop. "
                 + "Work runs on the laptop — no Muse login is copied to this phone.");
         setup.addView(hint);
+
+        status = new TextView(this);
+        status.setText("");
+        setup.addView(status);
+
+        retry = new Button(this);
+        retry.setText("Retry / আবার চেষ্টা করুন");
+        retry.setVisibility(View.GONE);
+        retry.setOnClickListener(v -> { if (!currentUrl.isEmpty()) openMirror(currentUrl); });
+        setup.addView(retry);
         root.addView(setup);
 
         web = new WebView(this);
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true); // pairing session + pending command survive restart
-        web.setWebViewClient(new WebViewClient());
+        web.setWebViewClient(new WebViewClient() {
+            @Override public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (request != null && !request.isForMainFrame()) return;
+                // Clear offline state: back to setup with Retry, URL kept.
+                web.setVisibility(View.GONE);
+                setup.setVisibility(View.VISIBLE);
+                retry.setVisibility(View.VISIBLE);
+                status.setText("Server unreachable — check Muse Multi is open and logged in on the laptop, "
+                        + "mirror Listening in Settings, and the URL/port above. Then Retry.");
+            }
+            @Override public void onPageFinished(WebView view, String url) {
+                status.setText("");
+                retry.setVisibility(View.GONE);
+            }
+        });
         web.setVisibility(View.GONE);
         root.addView(web, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -79,6 +110,7 @@ public class MainActivity extends Activity {
     }
 
     private void openMirror(String url) {
+        currentUrl = url;
         setup.setVisibility(View.GONE);
         web.setVisibility(View.VISIBLE);
         web.loadUrl(url);

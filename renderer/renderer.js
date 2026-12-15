@@ -118,7 +118,7 @@ let state = {
   focusedId: 1, history: [], language: 'en', layout: 4, needsAllow: [],
   pinnedSets: { A: null, B: null, C: null }, priorityMode: 'hybrid', priorityOrder: [],
   queue: [], scheduled: [], sleepInactive: false, soundOn: true, starred: [], templates: [], theme: 'dark',
-  viewLoad: {}, autoDownloadUpdates: true, autoInstallUpdates: true, uploadDiagnostics: true, approvalSweep: true, approvalSweepMinutes: 2, instantUiUpdates: true, advancedMode: false, uiVersion: null, uiSource: 'bundled', lastUiUpdate: null, usageReport: null, update: { status: 'idle', version: null, progress: null, message: '', lastCheckedAt: null },
+  viewLoad: {}, autoDownloadUpdates: true, autoInstallUpdates: true, uploadDiagnostics: true, approvalSweep: true, approvalSweepMinutes: 2, instantUiUpdates: true, advancedMode: false, companionEnabled: true, companionLan: false, companionTestMode: false, uiVersion: null, uiSource: 'bundled', lastUiUpdate: null, usageReport: null, update: { status: 'idle', version: null, progress: null, message: '', lastCheckedAt: null },
   diagnostics: { logPath: '', recentLog: [] },
 };
 // Login gate UI state: 'create' (first run) or 'login'. Null = follow the
@@ -171,6 +171,9 @@ function applyI18n() {
   document.body.dataset.uiMode = state.advancedMode ? 'advanced' : 'simple';
   const advBox = $('advancedModeOn');
   if (advBox) advBox.checked = !!state.advancedMode;
+  if ($('companionOn')) $('companionOn').checked = state.companionEnabled !== false;
+  if ($('companionLanOn')) $('companionLanOn').checked = !!state.companionLan;
+  if ($('companionTestOn')) $('companionTestOn').checked = !!state.companionTestMode;
   $('themeBtn').textContent = state.theme === 'dark' ? '☀ Light' : '☾ Dark';
 }
 
@@ -832,6 +835,9 @@ $('autoInstallUpdatesOn').onchange = (e) => window.museMulti.toggleAutoInstallUp
 $('uploadDiagnosticsOn').onchange = (e) => window.museMulti.toggleUploadDiagnostics(e.target.checked);
 $('approvalSweepOn').onchange = (e) => window.museMulti.toggleApprovalSweep(e.target.checked);
 if ($('advancedModeOn')) $('advancedModeOn').onchange = (e) => window.museMulti.toggleAdvancedMode(e.target.checked);
+if ($('companionOn')) $('companionOn').onchange = (e) => window.museMulti.toggleCompanion(e.target.checked);
+if ($('companionLanOn')) $('companionLanOn').onchange = (e) => window.museMulti.toggleCompanionLan(e.target.checked);
+if ($('companionTestOn')) $('companionTestOn').onchange = (e) => window.museMulti.toggleCompanionTest(e.target.checked);
 $('approvalSweepMinutes').onchange = (e) => window.museMulti.setApprovalSweepMinutes(Number(e.target.value));
 $('instantUiUpdatesOn').onchange = (e) => window.museMulti.toggleInstantUiUpdates(e.target.checked);
 $('copyTileScanBtn').onclick = async () => {
@@ -1099,12 +1105,26 @@ window.museMulti.onAlwaysAllowChanged((d) => {
 window.museMulti.onCompanionInfo((d) => {
   const esc = (x) => String(x == null ? '' : x).replace(/&/g, '&amp;').replace(/</g, '&lt;');
   const exp = d.pairingExpiresAt ? new Date(d.pairingExpiresAt).toLocaleTimeString() : '';
+  const devices = (d.pairedDevices || []).map(x => esc(x.deviceName || 'device')).join(', ');
+  if (!d.enabled) {
+    $('companionBox').innerHTML = '<b>Mirror: OFF</b> — turn on "Enable mirror/companion" above. Nothing is listening.';
+    return;
+  }
+  if (!d.listening) {
+    $('companionBox').innerHTML = `<b>Mirror: NOT listening</b> on port ${d.port} (${esc(d.error || 'starting')}). `
+      + 'No pairing code is valid until this says Listening. If port 4780 is busy the app tries 4781–4785 and shows the real port here.';
+    return;
+  }
   $('companionBox').innerHTML =
-    `<b>Mirror (phone / other browser):</b> open <b>${esc(d.mirrorUrl || (d.url + '/mirror'))}</b> on this network, `
-    + `pair with Muse Multi ID <code>${esc(d.userId || '—')}</code> and pairing code <code style="font-size:16px">${esc(d.pairingCode || '—')}</code>`
+    `<b>Mirror: Listening</b> on <b>${esc(d.host)}:${d.port}</b>${d.testMode ? ' · <b>TEST MODE</b> (Sample 1–3 only, real accounts hidden)' : ''}${d.lan ? ' · LAN on' : ' · localhost only'}<br>`
+    + `This PC / Chrome: <b>${esc(d.mirrorUrl)}</b><br>`
+    + `Android emulator: <b>${esc(d.emulatorUrl)}</b> (needs LAN on, or adb reverse tcp:${d.port} tcp:${d.port})<br>`
+    + ((d.lanUrls || []).length ? `Real phone (same Wi-Fi): <b>${d.lanUrls.map(esc).join('</b> · <b>')}</b><br>` : 'Real phone: turn on LAN above, then use the Wi-Fi URL shown here.<br>')
+    + `Pair with Muse Multi ID <code>${esc(d.userId || '—')}</code> and pairing code <code style="font-size:16px">${esc(d.pairingCode || '—')}</code>`
     + `${exp ? ` (expires ${exp}, one-time)` : ''}.<br>`
-    + `<span class="hint">Work runs on this PC — the mirror only sends commands; no Muse login is copied to the phone. `
-    + `From outside home, use Tailscale or a Cloudflare Tunnel to port ${d.port}. Laptop ID: <code>${esc(d.laptopId || '')}</code></span><br>`
+    + `<span class="hint">Work runs on this PC — no Muse login is copied to the phone. `
+    + `If Windows Firewall asks, allow Muse Multi on Private networks only. Laptop ID: <code>${esc(d.laptopId || '')}</code></span><br>`
+    + `Paired devices: ${devices || 'none yet'}<br>`
     + `Legacy companion: <b>${esc(d.url)}</b> · Token: <code>${esc(d.token)}</code>`;
 });
 window.museMulti.onAuthResult((d) => {

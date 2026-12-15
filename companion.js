@@ -71,6 +71,7 @@ label{font-size:13px;color:#9ca3af}.hint{font-size:13px;color:#9ca3af}.err{color
 #results{font-size:13px;white-space:pre-wrap;word-break:break-word}
 </style></head><body>
 <h1>Muse <span>Multi</span> Mirror${version ? ' v' + esc(version) : ''}</h1>
+<div id="offlineBox" class="card" style="display:none;border-color:#f59e0b"><b>Server unreachable / সার্ভার পাওয়া যাচ্ছে না</b><p class="hint">Check Muse Multi is open and logged in on the laptop, same Wi-Fi for a real phone. Emulator: http://10.0.2.2:4780/mirror</p><button onclick="retryNow()">Retry</button> <span id="pendingNote" class="hint"></span></div>
 <div class="row"><button class="ghost small" onclick="setLang('en')">EN</button><button class="ghost small" onclick="setLang('bn')">বাংলা</button><span id="conn" class="hint"></span></div>
 <div id="pairBox" class="card">
  <p class="hint" data-t="pairHint"></p>
@@ -100,12 +101,16 @@ function pair(){var uid=document.getElementById('uid').value.trim(),code=documen
  fetch('/api/mirror/pair',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({userId:uid,code:code,deviceName:navigator.userAgent.slice(0,60)})})
  .then(function(r){return r.json();}).then(function(j){if(j.error){document.getElementById('pairErr').textContent=j.error;return;}
   S=j.sessionToken;localStorage.setItem('mm-session',S);document.getElementById('pairErr').textContent='';start();})
- .catch(function(){document.getElementById('pairErr').textContent=t('offline');});}
+ .catch(function(){document.getElementById('pairErr').textContent=t('offline');showOffline();});}
 function unpair(){api('/api/mirror/revoke','POST',{}).finally(function(){S='';localStorage.removeItem('mm-session');location.reload();});}
 function start(){document.getElementById('pairBox').style.display='none';document.getElementById('mainBox').style.display='';
  resendPending();refresh();if(pollTimer)clearInterval(pollTimer);pollTimer=setInterval(refresh,3000);}
+function showOffline(){document.getElementById('conn').textContent=t('offline');document.getElementById('offlineBox').style.display='';var p=localStorage.getItem('mm-pending');document.getElementById('pendingNote').textContent=p?'1 command pending — it will resend with the same ID (no duplicate).':'';}
+function hideOffline(){document.getElementById('offlineBox').style.display='none';}
+function retryNow(){hideOffline();resendPending();refresh();}
+window.addEventListener('online',retryNow);
 function refresh(){api('/api/mirror/state').then(function(s){if(s.error){document.getElementById('conn').textContent=s.error;return;}
- document.getElementById('conn').textContent=t('connected');render(s);}).catch(function(){document.getElementById('conn').textContent=t('offline');});}
+ hideOffline();document.getElementById('conn').textContent=t('connected')+(s.testMode?' — TEST MODE (sample profiles)':'');render(s);}).catch(showOffline);}
 function render(s){lastState=s;var g=document.getElementById('grid');g.innerHTML='';var sel=document.getElementById('target');var keep=sel.value;sel.innerHTML='';
  s.accounts.forEach(function(a){var o=document.createElement('option');o.value=a.id;o.textContent=a.name;sel.appendChild(o);
   var d=document.createElement('div');d.className='acc'+(a.needsAllow?' allow':'');
@@ -127,8 +132,8 @@ function uuid(){return (crypto.randomUUID?crypto.randomUUID():'id-'+Date.now()+'
 // Idempotency: same id across retries/reconnects — laptop dedupes, no double-send.
 function cmd(type,accountId,payload){var c={id:uuid(),type:type,accountId:accountId,payload:payload||{},createdAt:new Date().toISOString()};
  localStorage.setItem('mm-pending',JSON.stringify(c));return deliver(c);}
-function deliver(c){return api('/api/mirror/command','POST',c).then(function(j){if(!j.error)localStorage.removeItem('mm-pending');refresh();return j;})
- .catch(function(){document.getElementById('conn').textContent=t('offline');});}
+function deliver(c){return api('/api/mirror/command','POST',c).then(function(j){if(!j.error)localStorage.removeItem('mm-pending');hideOffline();refresh();return j;})
+ .catch(function(){showOffline();});}
 function resendPending(){try{var c=JSON.parse(localStorage.getItem('mm-pending')||'null');if(c&&c.id)deliver(c);}catch(e){}}
 function sendCmd(type){var id=Number(document.getElementById('target').value);var text=document.getElementById('msg').value.trim();if(!id||!text)return;
  cmd(type,id,{text:text}).then(function(){document.getElementById('msg').value='';});}
@@ -150,6 +155,13 @@ function createMirror(actions, version, opts = {}) {
   const commands = new Map();     // id -> {id,type,accountId,status,result,at,promise}
   const pairAttempts = new Map(); // ip -> [timestamps]
   let pairing = null;             // {hash, expiresAt} — code itself never stored
+  const testMode = !!(opts.testMode || actions.testMode);
+  // v1.0.30 TEST mode: isolated inert sample profiles. Real accounts,
+  // cookies and tiles are never read or touched in this mode.
+  const sample = {
+    accounts: [1,2,3].map(i => ({ id: 9000+i, profileId: 'sample-'+i, name: 'Sample '+i+' (TEST)', color: ['#7c5cff','#22c55e','#f59e0b'][i-1] })),
+    alwaysAllow: [9001], needsAllow: [9002], priorityOrder: [9001,9002,9003],
+  };
 
   function newPairingCode() {
     let raw = '';
@@ -163,6 +175,7 @@ function createMirror(actions, version, opts = {}) {
   let currentCode = newPairingCode();
 
   function expectedUserId() {
+    if (testMode) return 'test';
     // Desktop hook: actions.identity() -> {userId} or actions.userId.
     try {
       const idn = typeof actions.identity === 'function' ? actions.identity() : null;
@@ -190,7 +203,9 @@ function createMirror(actions, version, opts = {}) {
     const token = crypto.randomBytes(32).toString('hex');
     const sess = { userId, laptopId, deviceName: String(body.deviceName || '').slice(0, 80), createdAt: t, expiresAt: t + sessionTtlMs };
     sessions.set(sha256(token), sess); // only the hash is kept
-    return { status: 200, body: { sessionToken: token, laptopId, userId, expiresAt: sess.expiresAt } };
+    const ack = { ackId: 'ack-' + crypto.randomBytes(6).toString('hex'), hostAckAt: t, testMode };
+    try { if (typeof actions.onPaired === 'function') actions.onPaired({ deviceName: sess.deviceName, userId, ...ack }); } catch {}
+    return { status: 200, body: { sessionToken: token, laptopId, userId, expiresAt: sess.expiresAt, ...ack } };
   }
 
   function auth(req) {
@@ -203,24 +218,30 @@ function createMirror(actions, version, opts = {}) {
   }
 
   function sanitizedState(sess) {
-    const s = actions.getState() || {};
+    const s = testMode ? sample : (actions.getState() || {});
     const aa = new Set(s.alwaysAllow || []);
     const need = new Set(s.needsAllow || []);
     const order = Array.isArray(s.priorityOrder) ? s.priorityOrder : [];
     const accounts = (s.accounts || []).map(a => ({
-      id: a.id, name: String(a.name || ('Muse ' + a.id)), color: String(a.color || '#7c5cff'),
+      id: a.id, profileId: String(a.profileId || ('muse-' + a.id)), name: String(a.name || ('Muse ' + a.id)), color: String(a.color || '#7c5cff'),
       alwaysAllow: aa.has(a.id), needsAllow: need.has(a.id),
       priority: order.indexOf(a.id) >= 0 ? order.indexOf(a.id) : 999,
     })).sort((x, y) => x.priority - y.priority);
     return {
-      laptopId, userId: sess.userId, version: version || s.version || null, serverTime: now(),
+      laptopId, userId: sess.userId, version: version || s.version || null, serverTime: now(), testMode,
       accounts, pendingApprovals: accounts.filter(a => a.needsAllow).map(a => a.id),
-      recentResults: [...commands.values()].slice(-20).map(c => ({ id: c.id, type: c.type, accountId: c.accountId, status: c.status, result: c.result, at: c.at })),
+      recentResults: [...commands.values()].slice(-20).map(c => ({ id: c.id, receiptId: c.receiptId, hostAckAt: c.hostAckAt, type: c.type, accountId: c.accountId, profileId: c.profileId, status: c.status, result: c.result, at: c.at })),
     };
   }
 
   async function execute(cmd) {
     const id = cmd.accountId, p = cmd.payload || {};
+    if (testMode) { // inert fixtures only
+      if (cmd.type === 'approve') { sample.needsAllow = sample.needsAllow.filter(x => x !== id); return { ok: true, test: true }; }
+      if (cmd.type === 'always-allow') { sample.alwaysAllow = p.value ? [...new Set([...sample.alwaysAllow, id])] : sample.alwaysAllow.filter(x => x !== id); return { ok: true, value: !!p.value, test: true }; }
+      if (cmd.type === 'priority') { const i = sample.priorityOrder.indexOf(id); const to = p.direction === 'up' ? i-1 : i+1; if (to >= 0 && to < sample.priorityOrder.length) sample.priorityOrder.splice(to,0,sample.priorityOrder.splice(i,1)[0]); return { ok: true, test: true }; }
+      return { ok: true, test: true, sent: cmd.type === 'message', filled: true };
+    }
     switch (cmd.type) {
       case 'approve': return { ok: !!(await actions.allow(id)) };
       case 'always-allow': actions.alwaysAllow(id, !!p.value); return { ok: true, value: !!p.value };
@@ -242,7 +263,7 @@ function createMirror(actions, version, opts = {}) {
     if (!/^[A-Za-z0-9-]{8,80}$/.test(id)) return { status: 400, body: { error: 'command id (idempotency key) required' } };
     if (!COMMAND_TYPES.has(body.type)) return { status: 400, body: { error: 'unknown command type' } };
     const accountId = Number(body.accountId);
-    if (!(actions.getState().accounts || []).some(a => a.id === accountId)) {
+    if (!((testMode ? sample : actions.getState()).accounts || []).some(a => a.id === accountId)) {
       return { status: 400, body: { error: 'unknown accountId for this laptop' } };
     }
     const payload = (body.payload && typeof body.payload === 'object') ? { ...body.payload } : {};
@@ -252,9 +273,9 @@ function createMirror(actions, version, opts = {}) {
     const prev = commands.get(id);
     if (prev) { // dedupe: replay (incl. after reconnect) never re-executes
       if (prev.promise) await prev.promise;
-      return { status: 200, body: { id, status: prev.status, result: prev.result, deduped: true } };
+      return { status: 200, body: { id, receiptId: prev.receiptId, hostAckAt: prev.hostAckAt, status: prev.status, result: prev.result, deduped: true } };
     }
-    const rec = { id, type: body.type, accountId, status: 'running', result: null, at: now(), userId: sess.userId };
+    const rec = { id, receiptId: 'rcpt-' + crypto.randomBytes(6).toString('hex'), hostAckAt: now(), type: body.type, accountId, profileId: testMode ? 'sample-' + (accountId - 9000) : 'muse-' + accountId, status: 'running', result: null, at: now(), userId: sess.userId };
     commands.set(id, rec);
     if (commands.size > 500) commands.delete(commands.keys().next().value);
     rec.promise = (async () => {
@@ -263,7 +284,7 @@ function createMirror(actions, version, opts = {}) {
       rec.at = now();
     })();
     await rec.promise;
-    return { status: 200, body: { id, status: rec.status, result: rec.result, deduped: false } };
+    return { status: 200, body: { id, receiptId: rec.receiptId, hostAckAt: rec.hostAckAt, status: rec.status, result: rec.result, deduped: false } };
   }
 
   return {
@@ -272,6 +293,8 @@ function createMirror(actions, version, opts = {}) {
     newPairingCode: () => { currentCode = newPairingCode(); return currentCode; },
     revoke: token => sessions.delete(sha256(token)),
     revokeAll: () => sessions.clear(),
+    testMode,
+    pairedDevices: () => [...sessions.values()].map(x => ({ deviceName: x.deviceName || 'device', userId: x.userId, pairedAt: x.createdAt, expiresAt: x.expiresAt })),
     _debug: () => ({ sessionHashes: [...sessions.keys()], commandIds: [...commands.keys()] }),
   };
 }
@@ -293,6 +316,9 @@ function start(port, token, actions, version, opts = {}) {
     if (url.pathname === '/' || url.pathname === '/companion') {
       res.writeHead(200, { 'content-type': 'text/html' });
       return res.end(pageHtml(port, token, version));
+    }
+    if (url.pathname === '/api/mirror/health' && req.method === 'GET') {
+      return json(res, 200, { ok: true, version: version || null, testMode: mirror.testMode, serverTime: now() });
     }
     if (url.pathname === '/mirror') {
       res.writeHead(200, { 'content-type': 'text/html' });
@@ -369,7 +395,12 @@ function start(port, token, actions, version, opts = {}) {
       return json(res, 404, { error: 'not found' });
     } catch (e) { return json(res, 500, { error: String(e && e.message || e) }); }
   });
-  server.listen(port, '0.0.0.0');
+  // v1.0.30: localhost-only by default. LAN (0.0.0.0) only when the
+  // desktop explicitly enables it in Settings (plain warning there).
+  const host = opts.host || '127.0.0.1';
+  server.listen(port, host, () => {
+    try { if (typeof opts.onListening === 'function') opts.onListening(server.address()); } catch {}
+  });
   server.mirror = mirror; // desktop: pairingCode() / newPairingCode() / revokeAll()
   return server;
 }
