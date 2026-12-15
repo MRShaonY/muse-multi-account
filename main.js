@@ -22,6 +22,7 @@ const eventCounts = require('./events'); // v1.0.10 daily usage counters + analy
 const diagLog = require('./diagnostics'); // v1.0.16 sanitized log auto-upload
 const uiUpdate = require('./ui-update'); // v1.0.22 restart-free UI bundle
 const mirrorHistory = require('./history'); // v1.0.35 tile chat-history extraction + store
+const authEntry = require('./auth-entry'); // v1.0.45 install-over Cancel + QA enter decisions
 
 // Test hook (VM fake-Muse server); unset in normal use.
 const MUSE_URL = process.env.MUSE_MULTI_URL || 'https://muse.ai';
@@ -1405,6 +1406,10 @@ function authPayload() {
     cloudSessionMissing: !!(loggedIn && !firebaseSession),
     cloudConfigMissing: !!(loggedIn && !firebaseConfig),
     cloudRelogin,
+    // v1.0.45: manual install-over (existing local login + version
+    // changed since last run) — Cancel on the gate enters the app.
+    installOverEntry: !loggedIn && authEntry.hasLoginRecord(loginRecord)
+      && authEntry.versionChangedSinceLastRun(diagState.lastSeenVersion, app.getVersion()),
   };
 }
 function statePayload() {
@@ -3125,6 +3130,22 @@ function createWindow() {
   // exactly this version enters without password.
   const resumeMeta = consumeResumeToken();
   if (resumeMeta) { tryResumeAfterUpdate(resumeMeta); }
+  // v1.0.45 QA hands-off entry: MUSE_MULTI_QA_ENTER=1 or --qa-enter
+  // enters with the existing local login only (any version), so QA
+  // needs no password typing. Fresh install (no login record) still
+  // shows the create-login gate — the flag never creates/bypasses a
+  // first login. Update-resume above wins when both apply.
+  const qaDecision = authEntry.decideQaEntry({
+    qaRequested: authEntry.qaEnterRequested(process.env, process.argv),
+    loggedIn, loginRecord,
+  });
+  if (qaDecision.enter) {
+    logEvent('auth-qa', null,
+      'QA enter flag set with existing local login — entering engine hands-off (no password typed)');
+    enterWithExistingLocalLogin('QA enter flag');
+  } else if (authEntry.qaEnterRequested(process.env, process.argv) && !loggedIn) {
+    logEvent('auth-qa', null, `${qaDecision.message} (${qaDecision.reason})`);
+  }
   // First state push once the renderer is up, so the login gate renders
   // with the right mode (create vs log in, Firebase vs local) and theme.
   win.webContents.on('did-finish-load', () => { pushState(); layoutViews(); setTimeout(() => recoverAllTileViews('shell-load'), 500); });
@@ -3254,6 +3275,69 @@ async function tryResumeAfterUpdate(meta) {
   sendAuthResult({ ok: true });
   enterApp('app-entered after update resume');
   setTimeout(() => { uploadEventSummaries('after update resume'); }, 0);
+}
+// v1.0.45: enter with the EXISTING local identity, no password typed.
+// Only two callers, both decided in auth-entry.js: (1) Cancel on the
+// login gate after a manual install-over (login record + version
+// changed since last run), (2) the QA flag (MUSE_MULTI_QA_ENTER=1 /
+// --qa-enter) when a login record already exists. Never on a fresh
+// install, never on a normal same-version launch. Saved state was
+// loaded at startup (loadState), so Always Allow / tiers / settings
+// restore exactly as saved; enterApp starts the engine. A stored
+// Firebase refresh token, if any, is restored by enterApp's
+// ensureFirebaseSession; without one the cloud banner offers re-login
+// over the running app, exactly like update resume.
+function enterWithExistingLocalLogin(enterReason) {
+  if (loggedIn || !authEntry.hasLoginRecord(loginRecord)) return false;
+  loggedIn = true; // synchronously, before first state push
+  loginId = loginRecord.id;
+  accountEmail = String(loginId).includes('@') ? loginId
+    : (aliasCache && aliasCache.email) || accountEmail;
+  if (aliasCache && accountEmail && aliasCache.email === accountEmail && !username) {
+    username = aliasCache.username;
+  }
+  authFailures = 0;
+  authCooldownUntil = 0;
+  cloudRelogin = false;
+  if (firebaseConfig && !firebaseSession) cloudSessionMissing = true;
+  recordEvent('login_success');
+  logEvent('auth-ok', null,
+    `entered with existing local login (${enterReason}) — no password typed; `
+    + `Always Allow restored for ${alwaysAllow.size} account(s) from saved state; engine starting`);
+  if (firebaseConfig && !firebaseSession) {
+    syncStatus = 'Profile sync: entered with your existing local login; cloud session will restore from this PC if possible, otherwise use the banner to log in once for sync.';
+  }
+  saveAliasCache();
+  sendAuthResult({ ok: true });
+  enterApp(`app-entered (${enterReason})`);
+  setTimeout(() => { uploadEventSummaries(enterReason); }, 0);
+  return true;
+}
+// v1.0.45: Cancel on the auth overlay. Cloud re-login overlay over the
+// running app = close overlay (unchanged). Login gate after a manual
+// install-over = enter with existing local login. Anything else =
+// plain explanation on the gate, never a silent no-op.
+function handleAuthCancel() {
+  const d = authEntry.decideCancelEntry({
+    loggedIn, cloudRelogin, loginRecord,
+    lastSeenVersion: diagState.lastSeenVersion,
+    currentVersion: app.getVersion(),
+  });
+  if (d.action === 'cloud-cancel') {
+    cloudRelogin = false;
+    logEvent('firebase-session', null, 'cloud re-login cancelled — keep using the app');
+    pushState();
+    return;
+  }
+  if (d.action === 'enter') {
+    logEvent('auth-cancel', null,
+      `Cancel on login gate — ${d.reason}; entering with existing local login`);
+    if (enterWithExistingLocalLogin('manual install-over Cancel')) return;
+  }
+  logEvent('auth-cancel', null,
+    `Cancel on login gate did not enter (${d.reason}) — login required, gate stays on`);
+  if (d.message) sendAuthResult({ ok: false, error: d.message, cooldownSec: 0 });
+  pushState();
 }
 function validateNewLogin(id, password, confirm) {
   if (!id) return 'Enter a login ID.';
@@ -8015,10 +8099,9 @@ onApp('cloud-relogin', () => {
   logEvent('firebase-session', null, 'cloud re-login opened from banner');
   pushState();
 });
-onApp('cloud-relogin-cancel', () => {
-  cloudRelogin = false;
-  pushState();
-});
+// v1.0.45: NOT onApp-gated — Cancel must also work on the pre-login
+// gate (manual install-over). handleAuthCancel decides safely.
+ipcMain.on('cloud-relogin-cancel', () => handleAuthCancel());
 ipcMain.on('save-cloud-config', (_e, text) => { handleSaveCloudConfig(text); });
 ipcMain.on('check-for-updates', () => checkUpdates(true));
 ipcMain.on('install-update', () => installUpdate());

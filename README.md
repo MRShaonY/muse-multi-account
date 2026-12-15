@@ -1,8 +1,21 @@
-# Muse Multi — v1.0.44 PRIVATE TEST (Windows)
+# Muse Multi — v1.0.45 PRIVATE TEST (Windows)
 
 Up to 100 saved Muse accounts in one Windows window, behind one mandatory login. Lite: 1 or 4 shown tiles, other profiles sleep (login kept on disk), per-account Always Allow with 3/4/5-second delay, Always Allow All button, Firebase login + cloud profile sync (optional), per-account usage analysis, Chrome + Mobile Mirror companions, fully automatic updates (download, install and restart by itself, 10s cancel grace), and an account-wide pending-approval finder for cards waiting in another chat.
 
 
+
+## v1.0.45 (2026-12-16, PRIVATE TEST BUILD ONLY — DO NOT PUBLISH, no tag/release/updater)
+
+Manual install-over Cancel fix (Hermes: manual private install of v1.0.44 over v1.0.43 opened the local Login gate; "Cancel — keep using the app" was a verified no-op — background+foreground clicks, no state change, engine off, Always Allow 0/0 — owner had to type the password). Inert fixtures only; sessions/settings/drafts/partitions (`persist:muse-<id>`) preserved, no real accounts/actions.
+
+- **Root cause:** the renderer only showed Cancel for the cloud re-login overlay (`loggedIn && cloudRelogin`) and the main-process `cloud-relogin-cancel` handler was `onApp`-gated by `loggedIn`, only clearing `cloudRelogin`. A manual install has no update-resume token, so `loggedIn=false` at the gate and the click did nothing; the engine never started.
+- **Fix (new pure module `auth-entry.js`, decisions inert-tested):** Cancel is visible on the login gate whenever a login record exists on this PC (hidden on the fresh create-login screen). Cancel **enters** only for a manual install-over — valid existing local login record AND version changed since last run (`lastSeenVersion` set and != current) — with the existing local identity (`loginRecord.id`/alias), `enterApp` starts the engine, Always Allow/tiers/settings restore from saved state, plain log line. Gate sub-text says so after an install-over.
+- **No silent no-op:** Cancel on a fresh install (no login record) or a normal same-version launch does NOT enter; it shows a plain "Login is required…" explanation on the gate. Normal launches still ask the password (standing rule); update-resume token path unchanged; cloud re-login overlay Cancel unchanged.
+- **QA flag:** `MUSE_MULTI_QA_ENTER=1` env or `--qa-enter` arg enters hands-off with the existing local login only (any version, for Hermes QA without password typing). Fresh install with the flag still shows the create-login gate + plain log — it never creates/bypasses a first login and never weakens the gate otherwise.
+- **Tests (VM, inert):** new `mirror/test-auth-entry.js` 21/21 (cancel+existing+version-change enters; cancel fresh explains/no entry; cancel same-version no entry+explains; QA flag existing enters; QA flag fresh blocked; gate enforced fresh; wiring markers), mirror 82/82, engine 26/26, history 78/78, tray 34/34, `node --check` clean, asar /tmp verify (placeholder config in plain zip), APK aapt/apksigner verified. Real install-over unproven on VM — Hermes retest decides.
+- **Packaging:** versionName 1.0.45, versionCode **1045**, same stable QA signer (cert `017f8d3d…fa06`), minSdk 26/target 34, INTERNET + REQUEST_INSTALL_PACKAGES. Private zips only; **no GitHub tag/release/updater push** (main-branch source push only; CI artifact EXE is not a release).
+- **Hermes retest:** 1) Install/extract v1.0.45 over the existing v1.0.44 install (same userData, app closed first; "Only for me" if using the CI EXE). 2) Launch: login gate shows install-over sub-text + Cancel link. 3) Click **Cancel — keep using the app**: app must enter without password, engine starts, Always Allow restored to saved count (not 0/0), log shows `entered with existing local login (manual install-over Cancel)`. 4) Quit + relaunch same version: gate asks password again; Cancel now only explains login is required. 5) QA flag: launch with `--qa-enter` (or `MUSE_MULTI_QA_ENTER=1`) on the existing-login install = enters hands-off; on a fresh user-data dir = create-login gate stays. Publish only after Hermes PASS + owner approval (parent handles).
+- Rollback: reinstall v1.0.44 zip over closed app folder; userData/logins/config/partitions untouched. APK downgrade needs uninstall first.
 
 ## v1.0.44 (2026-12-15, PRIVATE TEST BUILD ONLY — DO NOT PUBLISH, no tag/release/updater)
 

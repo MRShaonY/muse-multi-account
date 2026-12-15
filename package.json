@@ -8,6 +8,7 @@
     },
     "files": [
       "main.js",
+      "auth-entry.js",
       "preload-allow.js",
       "preload-ui.js",
       "sync.js",
@@ -69,7 +70,7 @@
   "dependencies": {
     "electron-updater": "^6.3.0"
   },
-  "description": "Muse Multi v1.0.44 PRIVATE TEST \u2014 user-role bubble/alignment detection (token-exact role signals), real block height parity, unread first-sync baseline, pairing code file for QA, SPA-root history fetch re-extract, count-only parity, tray max 2 total live, phone/browser main, desktop light engine, per-account Always Allow, chat history sync via laptop host, auto-update",
+  "description": "Muse Multi v1.0.45 PRIVATE TEST \u2014 manual install-over Cancel enters with existing local login (was silent no-op), QA enter flag, user-role bubble detection, real height parity, unread baseline, pairing code file, tray max 2, phone/browser main, desktop light engine, per-account Always Allow, auto-update",
   "devDependencies": {
     "electron": "^32.0.0",
     "electron-builder": "^25.0.0"
@@ -84,5 +85,5 @@
     "start": "electron .",
     "make-ui-bundle": "node scripts/make-ui-bundle.js"
   },
-  "version": "1.0.44"
+  "version": "1.0.45"
 }

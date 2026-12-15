@@ -544,8 +544,8 @@ function renderAuth() {
     if (!authCooldownActive) $('authBtn').textContent = t('cloudReloginBtn');
     return;
   }
-  $('authCancel').classList.add('hidden');
   if (!authStateKnown) {
+    $('authCancel').classList.add('hidden');
     $('authTitle').textContent = 'Muse Multi';
     $('authSub').textContent = 'Loading…';
     $('authBtn').disabled = true;
@@ -560,7 +560,15 @@ function renderAuth() {
       // v1.0.9: say plainly this copy has no cloud sync, so a login
       // created here will not bring a profile from another PC.
       : 'One login for Muse Multi. This copy has no cloud sync, so the profile stays on this PC.')
-    : 'Enter your login to open Muse Multi.';
+    : (auth.installOverEntry
+      // v1.0.45 manual install-over: Cancel really enters now.
+      ? 'New version installed over the old one. Log in, or Cancel to keep using the app with your existing login.'
+      : 'Enter your login to open Muse Multi.');
+  // v1.0.45: Cancel is visible on the login gate whenever a login
+  // already exists on this PC (install-over enters; a normal launch
+  // explains login is required — never a silent no-op). Hidden on the
+  // fresh create-login screen, where there is nothing to keep using.
+  $('authCancel').classList.toggle('hidden', !(auth.loginExists && !create));
   // v1.0.15: login accepts Email OR User ID (create is email-only).
   $('authIdLabel').textContent = auth.firebase ? (create ? 'Email' : 'Email or User ID') : 'Login ID';
   $('authId').placeholder = auth.firebase ? (create ? 'Email' : 'Email or User ID') : 'Login ID';
