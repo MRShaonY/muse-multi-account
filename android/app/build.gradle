@@ -6,8 +6,8 @@ android {
         applicationId 'com.exandata.musemulti'
         minSdk 26
         targetSdk 34
-        versionCode 1040
-        versionName '1.0.40'
+        versionCode 1041
+        versionName '1.0.41'
     }
     buildTypes { release { minifyEnabled false } }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }

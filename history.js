@@ -1,4 +1,4 @@
-// Muse Multi — real chat history extraction + host-side store (v1.0.40).
+// Muse Multi — real chat history extraction + host-side store (v1.0.41).
 //
 // The Surface laptop is the ONLY engine and login point. History is read
 // from the account's own tile DOM on the laptop (executeJavaScript) with a
@@ -17,6 +17,14 @@
 // surface (conversation URL/thread + composer + main/chat container). The
 // empty muse.ai root / landing surface is history-not-loaded, never a
 // connected empty chat (Hermes MD 02 gate, v1.0.40).
+//
+// v1.0.41 PRIVACY: the DOM-shape diagnostic emits ONLY allowlisted
+// structural tokens (known tags/roles/aria keywords/class segments).
+// Free-form aria-label / class / role / tag / id / data-* / alt / title
+// values NEVER leave the tile or the host normaliser: anything not on
+// the allowlist is counted as other=N with the value dropped. Hermes
+// canary (aria-label="Canary Person private", class="CanaryAccount")
+// proved the old prefix/token echo was unsafe to share.
 'use strict';
 const crypto = require('crypto');
 
@@ -24,6 +32,12 @@ const MAX_MESSAGES = 50;      // latest N only
 const MAX_TEXT = 4000;        // per-message character cap
 const MAX_PREVIEW = 160;
 const REASONS = ['tile-asleep', 'logged-out', 'history-not-loaded', 'extraction-empty', 'not-shared', 'tile-failed'];
+const STRATEGIES = ['data-role', 'semantic-article', 'class-bubble', 'aria-message', 'prose', 'repeated-siblings'];
+// Diagnostic allowlists: the ONLY tokens that may appear in [mirror-dom].
+const DOM_TAGS = ['html','body','main','div','span','p','a','button','textarea','input','form','section','article','aside','nav','header','footer','ul','ol','li','img','svg','path','pre','code','blockquote','table','thead','tbody','tr','td','th','h1','h2','h3','h4','h5','h6','label','select','option','video','audio','iframe','time','br','hr','strong','em'];
+const DOM_ROLES = ['main','navigation','banner','complementary','contentinfo','article','log','list','listitem','button','textbox','searchbox','combobox','listbox','option','menu','menuitem','menubar','toolbar','dialog','alert','status','img','link','heading','region','form','group','tab','tablist','tabpanel','switch','checkbox','radio','slider','progressbar','separator','presentation','none','document','application'];
+const DOM_ARIA_WORDS = ['message','said','reply','response','user','assistant','send','attach','menu','search','chat','conversation','history','settings','close','back','copy','retry','edit','allow','approve','decline','composer','input','upload','download','share','delete','rename','new'];
+const DOM_CLASS_WORDS = ['message','chat','composer','prose','markdown','bubble','user','assistant','scroll','container','thread','conversation','history','sidebar','nav','header','footer','main','content','text','input','button','avatar','row','item','list','panel','card','dialog','menu','toolbar','action','copy','retry','edit','send','attach','file','image','code','block','quote','table','flex','grid','hidden','visible','relative','absolute','overflow','rounded','border','shadow','wrapper','inner','outer','area','region','section','title','label','icon','badge','chip','banner','modal','overlay','dropdown','tooltip'];
 
 // ------------------------------------------------------------------ script
 // Runs inside the tile. Kept to a small DOM surface (querySelectorAll,
@@ -235,25 +249,38 @@ function extractorScript() {
     return out;
   }
   var s6 = repeatedSiblings();
-  // DOM shape diagnostic: structure only, NEVER message text.
+  // DOM shape diagnostic: allowlisted structural tokens ONLY (v1.0.41).
+  // Free-form aria/class/role/tag values are never emitted; anything not
+  // allowlisted counts as other=N and the value is dropped in the tile.
+  var ALLOW_TAGS = ${JSON.stringify(DOM_TAGS)}, ALLOW_ROLES = ${JSON.stringify(DOM_ROLES)};
+  var ALLOW_ARIA = ${JSON.stringify(DOM_ARIA_WORDS)}, ALLOW_CLASS = ${JSON.stringify(DOM_CLASS_WORDS)};
   function domShape() {
     var tags = {}, roles = {}, aria = {}, classes = {}, scroll = [], maxDepth = 0;
     function bump(o, k) { if (k) o[k] = (o[k] || 0) + 1; }
+    function bumpAllow(o, v, allow) { bump(o, allow.indexOf(v) >= 0 ? v : 'other'); }
     var els = allEls.slice(0, 3000);
     els.forEach(function (el) {
-      bump(tags, tagOf(el));
-      bump(roles, String(attr(el, 'role') || ''));
-      var label = String(attr(el, 'aria-label') || '');
+      bumpAllow(tags, tagOf(el), ALLOW_TAGS);
+      var role = String(attr(el, 'role') || '').toLowerCase();
+      if (role) bumpAllow(roles, role, ALLOW_ROLES);
+      var label = String(attr(el, 'aria-label') || '').toLowerCase();
       if (label) {
-        var prefix = label.split(':')[0].trim().split(/\\s+/).slice(0, 2).join(' ').slice(0, 24);
-        if (/^[A-Za-z][A-Za-z ]*$/.test(prefix)) bump(aria, prefix);
+        var words = label.split(/[^a-z]+/), hit = false;
+        words.forEach(function (w) { if (ALLOW_ARIA.indexOf(w) >= 0) { bump(aria, w); hit = true; } });
+        if (!hit) bump(aria, 'other');
       }
-      cls(el).split(/\\s+/).forEach(function (tok) {
-        if (/^[A-Za-z][A-Za-z0-9_-]{1,23}$/.test(tok)) bump(classes, tok);
+      cls(el).split(/\s+/).forEach(function (tok) {
+        if (!tok) return;
+        var segs = tok.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z]+/);
+        var hit = false;
+        segs.forEach(function (seg) { if (ALLOW_CLASS.indexOf(seg) >= 0) { bump(classes, seg); hit = true; } });
+        if (!hit) bump(classes, 'other');
       });
       var sh = el.scrollHeight || 0, ch = el.clientHeight || 0;
       if (sh > ch + 50 && scroll.length < 6) {
-        scroll.push({ tag: tagOf(el), children: (el.children || []).length,
+        var stag = tagOf(el);
+        scroll.push({ tag: ALLOW_TAGS.indexOf(stag) >= 0 ? stag : 'other',
+          children: (el.children || []).length,
           scrollH: Math.round(sh / 100) * 100, clientH: Math.round(ch / 100) * 100 });
       }
       var d = 0, n = el;
@@ -268,7 +295,6 @@ function extractorScript() {
       classes: top(classes, 20), scroll: scroll, maxDepth: maxDepth,
       mainChars: rawText(mainEl).length, blocks: candidateBlocks, blockChars: candidateTextChars };
   }
-
   var strategies = [
     { name: 'data-role', messages: s1 },
     { name: 'semantic-article', messages: s2 },
@@ -326,7 +352,9 @@ function normalizeExtraction(raw) {
   const r = (raw && typeof raw === 'object') ? raw : {};
   const counts = {};
   if (r.counts && typeof r.counts === 'object') {
-    for (const k of Object.keys(r.counts).slice(0, 8)) counts[String(k).slice(0, 40)] = Math.max(0, Number(r.counts[k]) || 0);
+    for (const k of STRATEGIES) {
+      if (k in r.counts) counts[k] = Math.max(0, Math.min(99999, Number(r.counts[k]) || 0));
+    }
   }
   const messages = [];
   for (const m of (Array.isArray(r.messages) ? r.messages : [])) {
@@ -345,11 +373,15 @@ function normalizeExtraction(raw) {
   const capped = messages.slice(-MAX_MESSAGES);
   const threadKey = /^[A-Za-z0-9_-]{1,80}$/.test(String(r.threadKey || '')) ? String(r.threadKey) : 'main';
   const rawPath = String(r.path || '');
-  const path = /^\/[A-Za-z0-9/_-]{0,119}$/.test(rawPath) ? rawPath : '';
+  // Coarse path class only: raw path segments never survive normalising.
+  const path = rawPath === '/' ? '/'
+    : /\/(?:chat|c|conversation|thread)\//.test(rawPath) ? '/chat'
+    : /\/(?:login|signin|sign-in|auth)(\/|$)/.test(rawPath) ? '/login'
+    : rawPath ? '/other' : '';
   const conversationPath = threadKey !== 'main'
     || /\/(?:chat|c|conversation|thread)\/[A-Za-z0-9_-]{4,80}/.test(path);
   const base = {
-    strategy: String(r.strategy || 'none').slice(0, 40),
+    strategy: STRATEGIES.includes(String(r.strategy || '')) ? String(r.strategy) : 'none',
     counts, threadKey, path, conversationPath,
     hasComposer: !!r.hasComposer, hasMain: !!r.hasMain,
     hasChatContainer: !!r.hasChatContainer, loginPage: !!r.loginPage,
@@ -373,20 +405,39 @@ function normalizeExtraction(raw) {
 }
 
 
-// Whitelist the DOM shape diagnostic: structure tokens only, no text.
+// Whitelist the DOM shape diagnostic (v1.0.41): allowlisted structural
+// tokens ONLY. Any free-form value (aria/class/role/tag/id/data/alt/title
+// canary included) collapses to other=N; the value itself is dropped.
 function normalizeDomShape(raw) {
   if (!raw || typeof raw !== 'object') return null;
-  const pairs = (v, max, re) => (Array.isArray(v) ? v : []).slice(0, max)
-    .filter(p => Array.isArray(p) && re.test(String(p[0] || '')))
-    .map(p => [String(p[0]).slice(0, 24), Math.max(0, Math.min(99999, Number(p[1]) || 0))]);
   const num = v => Math.max(0, Math.min(9999999, Number(v) || 0));
+  const pairs = (v, max, allow, splitWords) => {
+    const agg = new Map();
+    for (const p of (Array.isArray(v) ? v : []).slice(0, 200)) {
+      if (!Array.isArray(p)) continue;
+      const count = Math.max(0, Math.min(99999, Number(p[1]) || 0));
+      if (!count) continue;
+      let hits = [];
+      if (splitWords) {
+        const segs = String(p[0] || '').replace(/([a-z])([A-Z])/g, '$1 $2')
+          .toLowerCase().split(/[^a-z]+/);
+        hits = segs.filter(w => allow.includes(w));
+      } else if (allow.includes(String(p[0] || '').toLowerCase())) {
+        hits = [String(p[0]).toLowerCase()];
+      }
+      if (!hits.length) hits = ['other'];
+      for (const h of hits) agg.set(h, (agg.get(h) || 0) + count);
+    }
+    return [...agg.entries()].sort((a, b) => b[1] - a[1]).slice(0, max);
+  };
   return {
-    tags: pairs(raw.tags, 12, /^[a-z][a-z0-9-]{0,20}$/),
-    roles: pairs(raw.roles, 10, /^[a-z][a-z-]{0,30}$/),
-    aria: pairs(raw.aria, 10, /^[A-Za-z][A-Za-z ]{0,23}$/),
-    classes: pairs(raw.classes, 20, /^[A-Za-z][A-Za-z0-9_-]{1,23}$/),
+    tags: pairs(raw.tags, 12, DOM_TAGS, false),
+    roles: pairs(raw.roles, 10, DOM_ROLES, false),
+    aria: pairs(raw.aria, 10, DOM_ARIA_WORDS, true),
+    classes: pairs(raw.classes, 20, DOM_CLASS_WORDS, true),
     scroll: (Array.isArray(raw.scroll) ? raw.scroll : []).slice(0, 6).map(x => ({
-      tag: /^[a-z][a-z0-9-]{0,20}$/.test(String(x && x.tag || '')) ? String(x.tag) : '?',
+      tag: DOM_TAGS.includes(String(x && x.tag || '').toLowerCase())
+        ? String(x.tag).toLowerCase() : 'other',
       children: num(x && x.children), scrollH: num(x && x.scrollH), clientH: num(x && x.clientH),
     })),
     maxDepth: num(raw.maxDepth), mainChars: num(raw.mainChars),
@@ -394,17 +445,18 @@ function normalizeDomShape(raw) {
   };
 }
 function formatDomShape(shape, hasComposer) {
-  if (!shape) return 'domShape=none';
+  // Re-normalise even here: a raw/untrusted shape can never leak through.
+  const s = normalizeDomShape(shape);
+  if (!s) return 'domShape=none';
   const kv = pairs => '{' + pairs.map(p => p[0] + ':' + p[1]).join(',') + '}';
-  const scroll = shape.scroll.map(x => x.tag + '[kids=' + x.children + ' ' + x.scrollH + '/' + x.clientH + ']').join(',');
-  return 'tags=' + kv(shape.tags) + ' roles=' + kv(shape.roles)
-    + ' aria=[' + shape.aria.map(p => p[0] + ':' + p[1]).join(',') + ']'
-    + ' classes=' + kv(shape.classes) + ' scroll=[' + scroll + ']'
+  const scroll = s.scroll.map(x => x.tag + '[kids=' + x.children + ' ' + x.scrollH + '/' + x.clientH + ']').join(',');
+  return 'tags=' + kv(s.tags) + ' roles=' + kv(s.roles)
+    + ' aria=[' + s.aria.map(p => p[0] + ':' + p[1]).join(',') + ']'
+    + ' classes=' + kv(s.classes) + ' scroll=[' + scroll + ']'
     + ' composer=' + (hasComposer ? 'yes' : 'no')
-    + ' mainChars=' + shape.mainChars + ' blocks=' + shape.blocks
-    + ' blockChars=' + shape.blockChars + ' depth=' + shape.maxDepth;
+    + ' mainChars=' + s.mainChars + ' blocks=' + s.blocks
+    + ' blockChars=' + s.blockChars + ' depth=' + s.maxDepth;
 }
-
 function messageKey(m) {
   return crypto.createHash('sha256')
     .update(m.role + '|' + (m.at || '') + '|' + m.text).digest('hex').slice(0, 16);
@@ -536,4 +588,4 @@ class HistoryStore {
   }
 }
 
-module.exports = { extractorScript, normalizeExtraction, normalizeDomShape, formatDomShape, HistoryStore, messageKey, MAX_MESSAGES, MAX_TEXT, REASONS };
+module.exports = { extractorScript, normalizeExtraction, normalizeDomShape, formatDomShape, HistoryStore, messageKey, MAX_MESSAGES, MAX_TEXT, REASONS, STRATEGIES, DOM_TAGS, DOM_ROLES, DOM_ARIA_WORDS, DOM_CLASS_WORDS };

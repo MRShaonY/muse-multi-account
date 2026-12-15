@@ -1,4 +1,4 @@
-// v1.0.39 history tests (incl. v1.0.35 fixtures + empty-root fix): inert fixture Muse pages (3 DOM shapes),
+// v1.0.41 history tests (incl. v1.0.35 fixtures + empty-root fix): inert fixture Muse pages (3 DOM shapes),
 // extractor + store + companion integration. No live messages, no real
 // accounts. Run: node mirror/test-history.js
 'use strict';
@@ -218,6 +218,47 @@ const mainWrap = kids => el('main', {}, kids);
   const n = normalizeExtraction(raw);
   ok('landing suggestions -> history-not-loaded', !n.connected && n.reason === 'history-not-loaded');
 }
+
+// Shape I: PRIVACY CANARY (v1.0.41) — free-form values must never survive.
+// Hermes: aria-label="Canary Person private" + class="CanaryAccount" leaked
+// into [mirror-dom]. Now only allowlisted structural tokens may appear;
+// everything else is other=N with the value dropped, in tile AND host.
+{
+  const CAN = 'Canary';
+  const raw = runExtractor([mainWrap([
+    el('canarytag', { role: 'canaryrole', id: 'CanaryId', 'data-canary': 'CanaryData',
+      title: 'Canary Title', 'aria-label': 'Canary Person private', class: 'CanaryAccount' },
+      [el('img', { alt: 'Canary Alt Person', 'aria-label': 'Canary Image' }, [], '')],
+      'unknown block one with plenty of fixture text inside it'),
+    el('div', { role: 'log', class: 'message-CanaryAccount scroll-area',
+      'aria-label': 'Canary message', 'data-testid': 'CanaryTestId' }, [],
+      'unknown block two with plenty of fixture text inside it'),
+  ]), composer()], '/');
+  const n = normalizeExtraction(raw);
+  const line = formatDomShape(n.domShape, n.hasComposer);
+  const store = new HistoryStore();
+  const snap = store.update('muse-2', n);
+  const surfaces = JSON.stringify(raw.domShape) + JSON.stringify(n) + line
+    + JSON.stringify(snap) + JSON.stringify(store.thread('muse-2'));
+  ok('canary absent from raw domShape/normalize/format/state/thread',
+    !surfaces.includes(CAN) && !/canary/i.test(surfaces), line);
+  ok('canary collapses to other=N, allowlisted tokens kept',
+    line.includes('other:') && line.includes('log:') && line.includes('message:'));
+  // Crafted/untrusted raw straight into the host normaliser (defence depth).
+  const crafted = normalizeExtraction({ strategy: 'CanaryStrategy',
+    counts: { CanaryCount: 3, 'data-role': 0 }, path: '/CanaryPath/x',
+    threadKey: 'main', messages: [],
+    domShape: { tags: [['canarytag', 2], ['div', 5]], roles: [['canaryrole', 1]],
+      aria: [['Canary Person', 1]], classes: [['CanaryAccount', 1]],
+      scroll: [{ tag: 'canaryscroll', children: 3, scrollH: 100, clientH: 50 }] } });
+  const craftedLine = formatDomShape(crafted.domShape, true);
+  const directLine = formatDomShape({ tags: [['canarytag', 1]],
+    aria: [['Canary Person', 1]], classes: [['CanaryAccount', 1]], roles: [], scroll: [] }, false);
+  ok('crafted raw canary absent (strategy/counts/path/shape/format)',
+    !/canary/i.test(JSON.stringify(crafted) + craftedLine + directLine)
+    && crafted.strategy === 'none' && crafted.path === '/other', craftedLine);
+}
+
 
 // ------------------------------------------------------------ store
 {

@@ -7725,10 +7725,11 @@ async function extractHistory(id, { wake = false } = {}) {
       logEvent('mirror-history', id,
         `Muse ${id} history strategy=${norm.strategy} counts=${JSON.stringify(norm.counts)} `
         + `messages=${snap.messageCount} connected=${snap.historyConnected}`
-        + `${snap.historyReason ? ' reason=' + snap.historyReason : ''} thread=${snap.threadKey}`);
-      // Structure-only diagnostic when no strategy matched: tags/roles/
-      // aria prefixes/class tokens/scroll shape, NEVER message text, so
-      // Hermes can send the [mirror-dom] line safely as selector evidence.
+        + `${snap.historyReason ? ' reason=' + snap.historyReason : ''} thread=${snap.threadKey === 'main' ? 'main' : 'custom'}`);
+      // Structure-only diagnostic when no strategy matched: allowlisted
+      // structural tokens ONLY (v1.0.41; free-form aria/class/role/tag
+      // values collapse to other=N, never message text), so the
+      // [mirror-dom] line is safe to send as selector evidence.
       if (norm.strategy === 'none' && norm.domShape) {
         logEvent('mirror-dom', id, `Muse ${id} dom ${mirrorHistory.formatDomShape(norm.domShape, norm.hasComposer)}`);
       }
