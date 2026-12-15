@@ -125,3 +125,27 @@ no-hook honesty, legacy regression. Preview: `node mirror/preview.js`.
   never in chat), per-thread drafts, delivery states
   pending → host-confirmed → done, controls applied only after host ack.
   Preview: `mirror/make-preview.js`, benchmark: `mirror/benchmark.js`.
+
+## v1.0.35 real chat history / preview / unread
+
+- Extraction runs on the laptop tile only (`history.js` whitelist:
+  text, role user/assistant, timestamp if present, thread id from URL;
+  latest 50, 4000 chars/message, `[attachment]` placeholder, no URLs).
+  Three selector strategies (`data-role`, `semantic-article`,
+  `class-bubble`); matched strategy + counts logged on the laptop
+  (never message text). muse.ai selectors unproven on VM.
+- State accounts add `historyReason` (null when connected; else
+  `tile-asleep|logged-out|history-not-loaded|extraction-empty|tile-failed`)
+  and `previewStale`. Connected-empty (recognised chat surface, zero
+  messages) is distinct from unavailable. Preview = latest snippet+time;
+  unread = new assistant messages since host-tracked lastSeen (first
+  sync = baseline).
+- Per-profile mirror-share toggle (laptop Settings, default ON for
+  paired devices): OFF profile absent from state entirely; thread/seen
+  404, commands rejected.
+- `GET /api/mirror/thread?profileId=` returns real whitelisted history
+  on open (wakes tile if needed) or `historyConnected:false` + reason +
+  `messages:[]`. History is never in the idle state poll.
+- `POST /api/mirror/seen {profileId}` — explicit mark-seen on opening a
+  conversation; returns host ack `{ok, unread, receiptId, hostAckAt}`.
+  Thread fetch alone does not mark seen.

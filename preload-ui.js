@@ -84,6 +84,7 @@ contextBridge.exposeInMainWorld('museMulti', {
   toggleCompanion: (v) => ipcRenderer.send('toggle-companion', v),
   toggleCompanionLan: (v) => ipcRenderer.send('toggle-companion-lan', v),
   toggleCompanionTest: (v) => ipcRenderer.send('toggle-companion-test', v),
+  toggleMirrorShare: (id, value) => ipcRenderer.send('toggle-mirror-share', { id, value }),
   revokeMirrorAll: () => ipcRenderer.send('mirror-revoke-all'),
   newMirrorPairingCode: () => ipcRenderer.send('mirror-new-pairing-code'),
   onState: (cb) => ipcRenderer.on('state', (_e, d) => cb(d)),

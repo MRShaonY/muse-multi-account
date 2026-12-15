@@ -133,7 +133,7 @@ label{font-size:13px;color:#9ca3af}.hint{font-size:13px;color:#9ca3af}.err{color
  </section>
  <section id="rightPane">
   <div id="chatPane">
-   <div id="chatHead"><button id="backBtn" class="ghost small" onclick="backToList()">←</button><span id="chatTitle"></span><span id="chatSub" class="hint"></span></div>
+   <div id="chatHead"><button id="backBtn" class="ghost small" onclick="backToList()">←</button><span id="chatTitle"></span><span id="chatSub" class="hint"></span><button id="refreshThreadBtn" class="ghost small" onclick="refreshThread()" data-t="refresh"></button></div>
    <div id="messages"></div>
    <div id="composer"><textarea id="msg" rows="2" oninput="onDraftInput()"></textarea>
    <button id="commentBtn" class="ghost" onclick="sendCmd('comment')" data-t="comment"></button>
@@ -148,8 +148,8 @@ label{font-size:13px;color:#9ca3af}.hint{font-size:13px;color:#9ca3af}.err{color
  </section>
 </div>
 <script>
-var L={en:{pairHint:'Pair this device once with the code shown in Muse Multi on your laptop. After that, reopening this link reconnects — no password here, no Muse login copied. The laptop can revoke this device any time in Settings.',userId:'Muse Multi ID',code:'Pairing code (from laptop)',pair:'Pair',chats:'Chats',controls:'Controls',controlsHint:'Auto Allow lives here only — never inside a chat. A change applies only after the laptop confirms it.',comment:'Fill comment',sendToName:'Send to ',selectAccount:'Select an account',results:'Results',unpair:'Unpair this device',allow:'Allow',allowNeeded:'Allow needed!',aaOn:'Always Allow ON',aaOff:'Always Allow OFF',turnOn:'Turn ON',turnOff:'Turn OFF',connected:'Connected to laptop',offline:'Offline — will retry',priority:'Priority',search:'Search accounts',noHistory:'Chat history not connected yet. Sending from here still runs on the laptop tile; past Muse messages are not shown until that integration exists.',testHistory:'TEST sample conversation (inert fixture — not real Muse history).',pickChat:'Pick a chat on the left.',waitingHost:'Waiting for laptop…',pending:'… pending (not confirmed by laptop yet)',hostOk:'✓ host confirmed',done:'✓✓ done on laptop',failed:'! failed',filled:'✓ filled in laptop composer (not sent)'},
-bn:{pairHint:'ল্যাপটপের Muse Multi-তে দেখানো কোড দিয়ে এই ডিভাইসটি একবার পেয়ার করুন। তারপর এই লিংক খুললেই আবার সংযুক্ত হবে — এখানে পাসওয়ার্ড লাগে না, Muse লগইন কপি হয় না। ল্যাপটপ থেকে Settings-এ যেকোনো সময় এই ডিভাইস বাতিল করা যাবে।',userId:'Muse Multi ID',code:'পেয়ারিং কোড (ল্যাপটপ থেকে)',pair:'পেয়ার করুন',chats:'চ্যাট',controls:'কন্ট্রোল',controlsHint:'Auto Allow শুধু এখানেই — চ্যাটের ভেতরে কখনো নয়। ল্যাপটপ নিশ্চিত করলেই পরিবর্তন কার্যকর হবে।',comment:'কমেন্ট বসান',sendToName:'পাঠান: ',selectAccount:'একটি অ্যাকাউন্ট বাছুন',results:'ফলাফল',unpair:'এই ডিভাইস আনপেয়ার করুন',allow:'Allow',allowNeeded:'Allow দরকার!',aaOn:'Always Allow চালু',aaOff:'Always Allow বন্ধ',turnOn:'চালু করুন',turnOff:'বন্ধ করুন',connected:'ল্যাপটপে সংযুক্ত',offline:'অফলাইন — আবার চেষ্টা হবে',priority:'Priority',search:'অ্যাকাউন্ট খুঁজুন',noHistory:'চ্যাটের পুরোনো মেসেজ এখনো সংযুক্ত হয়নি। এখান থেকে পাঠালে ল্যাপটপের টাইলেই চলবে; আগের Muse মেসেজ দেখানো হবে না যতক্ষণ না সেই সংযোগ তৈরি হয়।',testHistory:'TEST নমুনা কথোপকথন (নিষ্ক্রিয় ফিক্সচার — আসল Muse ইতিহাস নয়)।',pickChat:'বাম থেকে একটি চ্যাট বাছুন।',waitingHost:'ল্যাপটপের অপেক্ষায়…',pending:'… অপেক্ষমাণ (ল্যাপটপ এখনো নিশ্চিত করেনি)',hostOk:'✓ ল্যাপটপ নিশ্চিত করেছে',done:'✓✓ ল্যাপটপে সম্পন্ন',failed:'! ব্যর্থ',filled:'✓ ল্যাপটপের কম্পোজারে বসানো হয়েছে (পাঠানো হয়নি)'}};
+var L={en:{pairHint:'Pair this device once with the code shown in Muse Multi on your laptop. After that, reopening this link reconnects — no password here, no Muse login copied. The laptop can revoke this device any time in Settings.',userId:'Muse Multi ID',code:'Pairing code (from laptop)',pair:'Pair',chats:'Chats',controls:'Controls',controlsHint:'Auto Allow lives here only — never inside a chat. A change applies only after the laptop confirms it.',comment:'Fill comment',sendToName:'Send to ',selectAccount:'Select an account',results:'Results',unpair:'Unpair this device',allow:'Allow',allowNeeded:'Allow needed!',aaOn:'Always Allow ON',aaOff:'Always Allow OFF',turnOn:'Turn ON',turnOff:'Turn OFF',connected:'Connected to laptop',offline:'Offline — will retry',priority:'Priority',search:'Search accounts',noHistory:'Chat history not connected yet. Sending from here still runs on the laptop tile; past Muse messages are not shown until that integration exists.',testHistory:'TEST sample conversation (inert fixture — not real Muse history).',pickChat:'Pick a chat on the left.',waitingHost:'Waiting for laptop…',pending:'… pending (not confirmed by laptop yet)',hostOk:'✓ host confirmed',done:'✓✓ done on laptop',failed:'! failed',filled:'✓ filled in laptop composer (not sent)',refresh:'Refresh',emptyChat:'No messages yet in this chat.',stalePreview:'last known preview',reasonTileAsleep:'Tile is asleep on the laptop — open the chat to wake it and load history.',reasonLoggedOut:'This Muse is logged out on the laptop — sign in there to load history.',reasonNotLoaded:'Chat history not loaded yet on the laptop tile.',reasonExtraction:'Chat history could not be read from the laptop tile yet.'},
+bn:{pairHint:'ল্যাপটপের Muse Multi-তে দেখানো কোড দিয়ে এই ডিভাইসটি একবার পেয়ার করুন। তারপর এই লিংক খুললেই আবার সংযুক্ত হবে — এখানে পাসওয়ার্ড লাগে না, Muse লগইন কপি হয় না। ল্যাপটপ থেকে Settings-এ যেকোনো সময় এই ডিভাইস বাতিল করা যাবে।',userId:'Muse Multi ID',code:'পেয়ারিং কোড (ল্যাপটপ থেকে)',pair:'পেয়ার করুন',chats:'চ্যাট',controls:'কন্ট্রোল',controlsHint:'Auto Allow শুধু এখানেই — চ্যাটের ভেতরে কখনো নয়। ল্যাপটপ নিশ্চিত করলেই পরিবর্তন কার্যকর হবে।',comment:'কমেন্ট বসান',sendToName:'পাঠান: ',selectAccount:'একটি অ্যাকাউন্ট বাছুন',results:'ফলাফল',unpair:'এই ডিভাইস আনপেয়ার করুন',allow:'Allow',allowNeeded:'Allow দরকার!',aaOn:'Always Allow চালু',aaOff:'Always Allow বন্ধ',turnOn:'চালু করুন',turnOff:'বন্ধ করুন',connected:'ল্যাপটপে সংযুক্ত',offline:'অফলাইন — আবার চেষ্টা হবে',priority:'Priority',search:'অ্যাকাউন্ট খুঁজুন',noHistory:'চ্যাটের পুরোনো মেসেজ এখনো সংযুক্ত হয়নি। এখান থেকে পাঠালে ল্যাপটপের টাইলেই চলবে; আগের Muse মেসেজ দেখানো হবে না যতক্ষণ না সেই সংযোগ তৈরি হয়।',testHistory:'TEST নমুনা কথোপকথন (নিষ্ক্রিয় ফিক্সচার — আসল Muse ইতিহাস নয়)।',pickChat:'বাম থেকে একটি চ্যাট বাছুন।',waitingHost:'ল্যাপটপের অপেক্ষায়…',pending:'… অপেক্ষমাণ (ল্যাপটপ এখনো নিশ্চিত করেনি)',hostOk:'✓ ল্যাপটপ নিশ্চিত করেছে',done:'✓✓ ল্যাপটপে সম্পন্ন',failed:'! ব্যর্থ',filled:'✓ ল্যাপটপের কম্পোজারে বসানো হয়েছে (পাঠানো হয়নি)',refresh:'রিফ্রেশ',emptyChat:'এই চ্যাটে এখনো কোনো মেসেজ নেই।',stalePreview:'সর্বশেষ জানা প্রিভিউ',reasonTileAsleep:'ল্যাপটপে টাইলটি ঘুমন্ত — চ্যাট খুললে জাগবে ও ইতিহাস আসবে।',reasonLoggedOut:'ল্যাপটপে এই Muse লগআউট — সেখানে সাইন ইন করলে ইতিহাস আসবে।',reasonNotLoaded:'ল্যাপটপের টাইলে চ্যাটের ইতিহাস এখনো লোড হয়নি।',reasonExtraction:'ল্যাপটপের টাইল থেকে চ্যাটের ইতিহাস এখনো পড়া যায়নি।'}};
 var lang=localStorage.getItem('mm-lang')||'en';
 function t(k){return (L[lang]&&L[lang][k])||L.en[k]||k;}
 function escHtml(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
@@ -172,7 +172,7 @@ function selectedAccount(){if(!lastState||!selectedProfile)return null;
  return (lastState.accounts||[]).find(function(a){return profileIdOf(a)===selectedProfile;})||null;}
 function selectProfile(pid,openChat){selectedProfile=pid||'';
  if(selectedProfile)localStorage.setItem('mm-target-profile',selectedProfile);else localStorage.removeItem('mm-target-profile');
- if(openChat&&selectedProfile){document.body.classList.add('chat-open');showTab('chats',true);loadThread(selectedProfile);}
+ if(openChat&&selectedProfile){document.body.classList.add('chat-open');showTab('chats',true);loadThread(selectedProfile,true);}
  if(lastState)render(lastState);}
 function backToList(){document.body.classList.remove('chat-open');}
 function showTab(tab,keepChat){activeTab=tab;
@@ -214,13 +214,25 @@ function refresh(){api('/api/mirror/state','GET',null,stateHash?{'x-state-hash':
   hideOffline();document.getElementById('conn').textContent=t('connected')+(s.testMode?' — TEST MODE (sample profiles)':'');
   if(s.notModified)return; /* idle poll: tiny response, nothing changed */
   if(s.stateHash)stateHash=s.stateHash;render(s);}).catch(showOffline);}
-function loadThread(pid){api('/api/mirror/thread?profileId='+encodeURIComponent(pid))
- .then(function(j){if(!j.error){threadCache[pid]=j;if(lastState)renderChat(lastState);}}).catch(function(){});}
+function reasonText(a){var r=(a&&a.historyReason)||'history-not-loaded';
+ return r==='tile-asleep'?t('reasonTileAsleep'):r==='logged-out'?t('reasonLoggedOut')
+ :r==='extraction-empty'?t('reasonExtraction'):t('reasonNotLoaded');}
+// History is fetched per-thread on open (not in every idle poll). Opening
+// a conversation is the explicit mark-seen action: badge clears only
+// after the laptop host ack, never optimistically.
+function loadThread(pid,markSeen){api('/api/mirror/thread?profileId='+encodeURIComponent(pid))
+ .then(function(j){if(j.error)return;threadCache[pid]=j;
+  if(lastState)renderChat(lastState);
+  if(markSeen)api('/api/mirror/seen','POST',{profileId:pid})
+   .then(function(ack){if(ack&&ack.ok){stateHash='';refresh();}}).catch(function(){});
+ }).catch(function(){});}
+function refreshThread(){if(selectedProfile)loadThread(selectedProfile,true);}
 function render(s){lastState=s;renderList(s);renderChat(s);renderControls(s);}
 function renderList(s){var g=document.getElementById('chatList');var html='';
  (s.accounts||[]).forEach(function(a){var pid=profileIdOf(a);
   if(searchQuery&&a.name.toLowerCase().indexOf(searchQuery)<0)return;
-  var pv=a.preview!=null?a.preview:(a.historyConnected?'':t('noHistory'));
+  var pv=a.preview!=null?a.preview+(a.previewStale?' ('+t('stalePreview')+')':'')
+   :(a.historyConnected?t('emptyChat'):reasonText(a));
   html+='<button class="chatRow'+(pid===selectedProfile?' sel':'')+'" data-pid="'+escHtml(pid)+'">'
    +'<span class="avatar" style="background:'+escHtml(a.color||'#7c5cff')+'">'+escHtml((a.name||'?').slice(0,1).toUpperCase())+'</span>'
    +'<span class="mid"><span class="nm">'+escHtml(a.name)+'</span>'
@@ -242,7 +254,9 @@ function renderChat(s){var a=selectedAccount();var title=document.getElementById
  title.textContent=a.name;sub.textContent=s.testMode?'TEST':'';
  var html='';var th=threadCache[selectedProfile];
  if(s.testMode)html+='<div class="sysNote">'+escHtml(t('testHistory'))+'</div>';
- else if(!a.historyConnected)html+='<div class="sysNote">'+escHtml(t('noHistory'))+'</div>';
+ else if(!a.historyConnected)html+='<div class="sysNote">'+escHtml(reasonText(a))+'</div>';
+ else if(th&&th.historyConnected&&!(th.messages||[]).length)
+  html+='<div class="sysNote">'+escHtml(t('emptyChat'))+'</div>';
  if(th&&th.messages)th.messages.forEach(function(m){
   html+='<div class="msg'+(m.from==='me'?' me':'')+'">'+escHtml(m.text)
    +'<span class="st">'+escHtml(fmtTime(m.at))+'</span></div>';});
@@ -418,7 +432,10 @@ function createMirror(actions, version, opts = {}) {
     const aa = new Set(s.alwaysAllow || []);
     const need = new Set(s.needsAllow || []);
     const order = Array.isArray(s.priorityOrder) ? s.priorityOrder : [];
-    const accounts = (s.accounts || []).map(a => {
+    // v1.0.35 per-profile mirror-share toggle (Settings on the laptop,
+    // default ON for paired devices): a disabled profile is absent from
+    // mirror state entirely — no name, preview or history leaks.
+    const accounts = (s.accounts || []).filter(a => a.mirrorShare !== false).map(a => {
       const profileId = String(a.profileId || ('muse-' + a.id));
       return {
         id: a.id, profileId, threadId: String(a.threadId || (profileId + ':main')),
@@ -432,6 +449,9 @@ function createMirror(actions, version, opts = {}) {
         previewAt: a.previewAt != null ? Number(a.previewAt) : null,
         unread: a.unread != null ? Number(a.unread) : null,
         historyConnected: !!a.historyConnected,
+        historyReason: a.historyConnected ? null
+          : (typeof a.historyReason === 'string' ? a.historyReason.slice(0, 40) : 'history-not-loaded'),
+        previewStale: !!a.previewStale,
       };
     }).sort((x, y) => x.priority - y.priority);
     const body = {
@@ -482,7 +502,7 @@ function createMirror(actions, version, opts = {}) {
     if (!/^[A-Za-z0-9-]{8,80}$/.test(id)) return { status: 400, body: { error: 'command id (idempotency key) required' } };
     if (!COMMAND_TYPES.has(body.type)) return { status: 400, body: { error: 'unknown command type' } };
     const accountId = Number(body.accountId);
-    if (!((testMode ? sample : actions.getState()).accounts || []).some(a => a.id === accountId)) {
+    if (!((testMode ? sample : actions.getState()).accounts || []).some(a => a.id === accountId && a.mirrorShare !== false)) {
       return { status: 400, body: { error: 'unknown accountId for this laptop' } };
     }
     const payload = (body.payload && typeof body.payload === 'object') ? { ...body.payload } : {};
@@ -506,27 +526,60 @@ function createMirror(actions, version, opts = {}) {
     return { status: 200, body: { id, receiptId: rec.receiptId, hostAckAt: rec.hostAckAt, status: rec.status, result: rec.result, deduped: false } };
   }
 
-  function thread(sess, profileId) {
+  async function thread(sess, profileId) {
     const pid = String(profileId || '');
     const s = testMode ? sample : (actions.getState() || {});
-    const acc = (s.accounts || []).find(a => String(a.profileId || ('muse-' + a.id)) === pid);
+    const acc = (s.accounts || []).find(a => String(a.profileId || ('muse-' + a.id)) === pid
+      && a.mirrorShare !== false); // not-shared profiles are invisible here too
     if (!acc) return { status: 404, body: { error: 'unknown profileId for this laptop' } };
     if (testMode) return { status: 200, body: { profileId: pid, threadId: pid + ':main',
-      historyConnected: true, testMode: true, messages: sampleThreads[pid] || [] } };
-    // Real chat history is NOT wired from tiles yet — say so plainly.
+      historyConnected: true, historyReason: null, testMode: true,
+      messages: (sampleThreads[pid] || []).map(m => ({ ...m, role: m.from === 'me' ? 'user' : 'assistant' })) } };
+    // v1.0.35 real history: the desktop extracts whitelisted messages from
+    // the tile DOM on this laptop. Re-sanitise here (cap 50, roles only)
+    // and pass the plain unavailable reason through — never fake messages.
     if (typeof actions.thread === 'function') {
-      const th = actions.thread(acc.id) || {};
-      return { status: 200, body: { profileId: pid, threadId: String(acc.threadId || (pid + ':main')),
-        historyConnected: !!th.historyConnected, testMode: false,
-        messages: Array.isArray(th.messages) ? th.messages.slice(-100) : [] } };
+      const th = (await actions.thread(acc.id)) || {};
+      const messages = (Array.isArray(th.messages) ? th.messages : []).slice(-50)
+        .filter(m => m && (m.role === 'user' || m.role === 'assistant' || m.from === 'me' || m.from === 'them'))
+        .map(m => {
+          const role = m.role === 'user' || m.from === 'me' ? 'user' : 'assistant';
+          return { from: role === 'user' ? 'me' : 'them', role,
+            text: String(m.text || '').slice(0, 4000),
+            at: Number.isFinite(Number(m.at)) && Number(m.at) > 0 ? Number(m.at) : null };
+        }).filter(m => m.text);
+      const connected = !!th.historyConnected;
+      return { status: 200, body: { profileId: pid,
+        threadId: String(acc.threadId || (pid + ':main')),
+        historyConnected: connected,
+        historyReason: connected ? null
+          : (typeof th.historyReason === 'string' ? th.historyReason.slice(0, 40) : 'history-not-loaded'),
+        testMode: false, messages: connected ? messages : [] } };
     }
     return { status: 200, body: { profileId: pid, threadId: String(acc.threadId || (pid + ':main')),
-      historyConnected: false, testMode: false, messages: [],
+      historyConnected: false, historyReason: 'history-not-loaded', testMode: false, messages: [],
       note: 'chat history not connected yet' } };
   }
 
+  // Explicit mark-seen (opening a conversation): host ack clears unread.
+  async function markSeen(sess, profileId) {
+    const pid = String(profileId || '');
+    const s = testMode ? sample : (actions.getState() || {});
+    const acc = (s.accounts || []).find(a => String(a.profileId || ('muse-' + a.id)) === pid
+      && a.mirrorShare !== false);
+    if (!acc) return { status: 404, body: { error: 'unknown profileId for this laptop' } };
+    let unread = 0;
+    if (testMode) { acc.unread = 0; }
+    else if (typeof actions.markSeen === 'function') {
+      const r = (await actions.markSeen(acc.id)) || {};
+      unread = Number.isFinite(Number(r.unread)) ? Number(r.unread) : 0;
+    }
+    return { status: 200, body: { ok: true, profileId: pid, unread,
+      receiptId: 'rcpt-' + crypto.randomBytes(6).toString('hex'), hostAckAt: now() } };
+  }
+
   return {
-    laptopId, pair, auth, sanitizedState, command, thread,
+    laptopId, pair, auth, sanitizedState, command, thread, markSeen,
     pairingCode: () => currentCode,
     newPairingCode: () => { currentCode = newPairingCode(); return currentCode; },
     revoke: token => sessions.delete(sha256(token)),
@@ -586,7 +639,12 @@ function start(port, token, actions, version, opts = {}) {
           return json(res, 200, st);
         }
         if (url.pathname === '/api/mirror/thread' && req.method === 'GET') {
-          const r = mirror.thread(sess, url.searchParams.get('profileId'));
+          const r = await mirror.thread(sess, url.searchParams.get('profileId'));
+          return json(res, r.status, r.body);
+        }
+        if (url.pathname === '/api/mirror/seen' && req.method === 'POST') {
+          const body = await readBody();
+          const r = await mirror.markSeen(sess, body.profileId);
           return json(res, r.status, r.body);
         }
         if (url.pathname === '/api/mirror/command' && req.method === 'POST') {

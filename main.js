@@ -21,6 +21,7 @@ const updater = require('./updater'); // in-app update via GitHub Releases (v1.0
 const eventCounts = require('./events'); // v1.0.10 daily usage counters + analysis report
 const diagLog = require('./diagnostics'); // v1.0.16 sanitized log auto-upload
 const uiUpdate = require('./ui-update'); // v1.0.22 restart-free UI bundle
+const mirrorHistory = require('./history'); // v1.0.35 tile chat-history extraction + store
 
 // Test hook (VM fake-Muse server); unset in normal use.
 const MUSE_URL = process.env.MUSE_MULTI_URL || 'https://muse.ai';
@@ -136,6 +137,17 @@ let companionEnabled = true;
 let companionLan = false;
 let companionTestMode = process.env.MUSE_MULTI_MIRROR_TEST === '1';
 let companionStatus = { listening: false, host: '127.0.0.1', port: 4780, error: '' };
+// v1.0.35 real chat history via the Surface host only. Per-profile
+// mirror-share toggle: DEFAULT ON for paired devices (pairing itself is
+// the explicit user approval; the phone/browser then sees the chats it
+// paired for). Turning a profile OFF in Settings removes it from mirror
+// state/thread/commands entirely and drops its cached history. Logins
+// stay in the tile partitions; only whitelisted message text/role/time
+// is extracted. lastSeen hashes persist locally (never synced, no text).
+let mirrorShareOff = new Set();
+const historyStore = new mirrorHistory.HistoryStore();
+let mirrorHistoryTimer = null;
+const mirrorHistoryLogSig = {}; // id -> last logged strategy/count signature
 // v1.0.22 UI bundle state: bundled renderer counts as UI = app version;
 // a cached bundle in userData/ui-bundle/<uiVersion> wins when valid.
 let activeUiVersion = null; // null until resolved at window creation
@@ -1234,6 +1246,8 @@ function applyStateObject(s) {
   if (typeof s.companionEnabled === 'boolean') companionEnabled = s.companionEnabled;
   if (typeof s.companionLan === 'boolean') companionLan = s.companionLan;
   if (typeof s.companionTestMode === 'boolean' && process.env.MUSE_MULTI_MIRROR_TEST !== '1') companionTestMode = s.companionTestMode;
+  if (Array.isArray(s.mirrorShareOff)) mirrorShareOff = new Set(s.mirrorShareOff.filter(id => known.has(id)));
+  if (s.mirrorSeen && typeof s.mirrorSeen === 'object') historyStore.restoreSeen(s.mirrorSeen);
   // v1.0.5: the old optional PIN is gone (superseded by the mandatory
   // login gate). A pinHash left in an older state file is simply ignored
   // here and dropped on the next save; accounts/settings are untouched.
@@ -1269,6 +1283,7 @@ function saveState() {
       activity, alwaysAllow: [...alwaysAllow], autoFront, delays, history,
       language, layout, pinnedSets, priorityMode, priorityOrder,
       autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, instantUiUpdates, advancedMode, companionEnabled, companionLan, companionTestMode, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
+      mirrorShareOff: [...mirrorShareOff], mirrorSeen: historyStore.serializeSeen(),
       nextAccountIdFloor,
     }, null, 2);
     const tmp = statePath() + '.tmp';
@@ -1331,7 +1346,7 @@ function statePayload() {
     };
   }
   return {
-    accounts: ACCOUNTS.map(a => ({ autoName: a.autoName || null, baseName: `Muse ${a.id}`, color: a.color, group: a.group, id: a.id, name: accountDisplayName(a), nameSource: a.nameSource || null, partition: a.partition })),
+    accounts: ACCOUNTS.map(a => ({ autoName: a.autoName || null, baseName: `Muse ${a.id}`, color: a.color, group: a.group, id: a.id, name: accountDisplayName(a), nameSource: a.nameSource || null, partition: a.partition, mirrorShare: !mirrorShareOff.has(a.id) })),
     activity, allowDebug, alwaysAllow: [...alwaysAllow], autoAllowLog: autoAllowLog.slice(-20), autoFront,
     auth: authPayload(),
     delays, focusedId, history: history.slice(0, 30), language, layout,
@@ -6831,6 +6846,12 @@ function companionInfoPayload() {
     error: companionStatus.error || '',
     pairedDevices: (companionServer && companionServer.mirror && companionServer.mirror.pairedDevices)
       ? companionServer.mirror.pairedDevices() : [],
+    mirrorProfiles: ACCOUNTS.map(a => {
+      const snap = historyStore.snapshot(mirrorProfileId(a.id));
+      return { id: a.id, name: accountDisplayName(a), share: !mirrorShareOff.has(a.id),
+        historyConnected: snap.historyConnected, historyReason: snap.historyReason,
+        messageCount: snap.messageCount, strategy: snap.strategy };
+    }),
   };
 }
 function sendCompanionInfo() {
@@ -6907,6 +6928,99 @@ async function sendMessageInTile(id, text) {
     if (wasHidden && !alwaysAllow.has(id)) sleepAccountView(id, 'mirror message done');
   }
 }
+
+// ------------------------------------------------- v1.0.35 chat history
+// Whitelist extraction from the tile DOM (history.js): message text,
+// role user/assistant, timestamp if present, thread identity from URL.
+// Diagnostics log the matched strategy + counts ONLY (never message
+// text), so a real-PC run shows which selector strategy works on
+// muse.ai. Unavailable (asleep/logged-out/not-loaded/nothing found)
+// is reported plainly; messages are never faked.
+function mirrorProfileId(id) { return 'muse-' + id; }
+async function extractHistory(id, { wake = false } = {}) {
+  const pid = mirrorProfileId(id);
+  if (mirrorShareOff.has(id)) return historyStore.markUnavailable(pid, 'not-shared');
+  const wasHidden = !visibleIds().includes(id);
+  if (!views.has(id) || viewLoadState(id).status !== 'loaded') {
+    if (!wake) {
+      return historyStore.markUnavailable(pid,
+        viewLoadState(id).status === 'failed' ? 'tile-failed' : 'tile-asleep');
+    }
+    // Explicit open from a paired device: wake the tile (login retained
+    // in its partition), extract, then let it sleep again if hidden OFF.
+    if (!await ensureViewLoaded(id, 'mirror history')) {
+      return historyStore.markUnavailable(pid, 'tile-failed');
+    }
+  }
+  try {
+    const view = views.get(id);
+    if (!view) return historyStore.markUnavailable(pid, 'tile-asleep');
+    const raw = await view.webContents.executeJavaScript(mirrorHistory.extractorScript());
+    const norm = mirrorHistory.normalizeExtraction(raw);
+    const snap = historyStore.update(pid, norm);
+    const sig = `${norm.strategy}|${JSON.stringify(norm.counts)}|${snap.messageCount}|${snap.historyConnected}|${snap.historyReason || ''}`;
+    if (mirrorHistoryLogSig[id] !== sig) {
+      mirrorHistoryLogSig[id] = sig;
+      logEvent('mirror-history', id,
+        `Muse ${id} history strategy=${norm.strategy} counts=${JSON.stringify(norm.counts)} `
+        + `messages=${snap.messageCount} connected=${snap.historyConnected}`
+        + `${snap.historyReason ? ' reason=' + snap.historyReason : ''} thread=${snap.threadKey}`);
+    }
+    return snap;
+  } catch (e) {
+    logEvent('mirror-history', id, `Muse ${id} history extraction failed (${(e && e.message) || e})`);
+    return historyStore.markUnavailable(pid, 'extraction-empty');
+  } finally {
+    if (wake && wasHidden && !alwaysAllow.has(id)) sleepAccountView(id, 'mirror history done');
+  }
+}
+// Preview/unread refresh: only tiles already live+loaded are read (never
+// wake a sleeping tile for a poll), only while a device is paired, so
+// idle traffic and RAM stay flat. Full history is fetched per-thread on
+// open, not in every state poll.
+async function refreshMirrorHistory() {
+  if (!loggedIn || companionTestMode || !companionServer || !companionStatus.listening) return;
+  const paired = companionServer.mirror && companionServer.mirror.pairedDevices
+    ? companionServer.mirror.pairedDevices().length : 0;
+  if (!paired) return;
+  for (const acc of ACCOUNTS) {
+    if (mirrorShareOff.has(acc.id)) continue;
+    if (views.has(acc.id) && viewLoadState(acc.id).status === 'loaded') {
+      await extractHistory(acc.id, { wake: false });
+    } else if (!historyStore.snapshot(mirrorProfileId(acc.id)).historyConnected
+        && !historyStore.snapshot(mirrorProfileId(acc.id)).preview) {
+      historyStore.markUnavailable(mirrorProfileId(acc.id),
+        viewLoadState(acc.id).status === 'failed' ? 'tile-failed' : 'tile-asleep');
+    }
+  }
+}
+function startMirrorHistoryTimer() {
+  if (mirrorHistoryTimer) return;
+  mirrorHistoryTimer = setInterval(() => { refreshMirrorHistory().catch(() => {}); }, 15000);
+  if (mirrorHistoryTimer.unref) mirrorHistoryTimer.unref();
+}
+// Narrow state for the companion: names/flags + history preview only.
+// Chat text never enters renderer state or diagnostics uploads.
+function mirrorStatePayload() {
+  return {
+    accounts: ACCOUNTS.map(a => {
+      const snap = historyStore.snapshot(mirrorProfileId(a.id));
+      return {
+        id: a.id, profileId: mirrorProfileId(a.id),
+        threadId: mirrorProfileId(a.id) + ':main',
+        name: accountDisplayName(a), color: a.color,
+        mirrorShare: !mirrorShareOff.has(a.id),
+        preview: snap.preview, previewAt: snap.previewAt, unread: snap.unread,
+        historyConnected: snap.historyConnected, historyReason: snap.historyReason,
+        previewStale: snap.previewStale,
+      };
+    }),
+    alwaysAllow: [...alwaysAllow],
+    needsAllow: ACCOUNTS.filter(a => a.needsAllow).map(a => a.id),
+    priorityOrder: [...priorityOrder],
+    version: app.getVersion(),
+  };
+}
 function stopCompanion(reason) {
   if (companionServer) {
     try { companionServer.close(); } catch {}
@@ -6928,7 +7042,7 @@ function startCompanion(portTry) {
   try {
     const mod = require('./companion');
     const server = mod.start(port, companionToken, {
-      getState: () => statePayload(),
+      getState: () => mirrorStatePayload(),
       identity: () => ({ userId: companionTestMode ? 'test' : mirrorUserId() }),
       testMode: companionTestMode,
       allow: async (id) => manualApprove(id),
@@ -6974,6 +7088,18 @@ function startCompanion(portTry) {
         return true;
       },
       message: async (id, text) => sendMessageInTile(id, text),
+      // v1.0.35: opening a conversation on a paired device wakes the
+      // tile if needed and returns whitelisted history (or a plain
+      // unavailable reason). Mark-seen is the explicit host ack.
+      thread: async (id) => {
+        await extractHistory(id, { wake: true });
+        return historyStore.thread(mirrorProfileId(id));
+      },
+      markSeen: async (id) => {
+        const ack = historyStore.markSeen(mirrorProfileId(id));
+        saveState(); // persist lastSeen hashes locally
+        return ack;
+      },
       comment: async (id, text) => {
         const wasHidden = !visibleIds().includes(id);
         if (!await ensureViewLoaded(id, 'mirror comment')) return false;
@@ -7007,6 +7133,7 @@ function startCompanion(portTry) {
       testMode: companionTestMode,
       onListening: (addr) => {
         companionStatus = { listening: true, host: addr.address, port: addr.port, error: '' };
+        startMirrorHistoryTimer();
         logEvent('companion', null, `listening ${addr.address}:${addr.port}${companionLan ? ' (LAN enabled by user)' : ' (localhost only)'}${companionTestMode ? ' TEST sample profiles' : ''}; pairing code in Settings -> Companion`);
         // Pairing code was generated before listen; now it is real.
         if (server.mirror) server.mirror.newPairingCode();
@@ -7416,6 +7543,15 @@ onApp('toggle-companion-test', (_e, value) => {
   companionTestMode = !!value; saveState();
   logEvent('companion', null, `mirror TEST mode ${companionTestMode ? 'on (isolated Sample 1-3, real accounts hidden)' : 'off'}`);
   restartCompanion(companionTestMode ? 'test mode' : 'real profiles');
+});
+onApp('toggle-mirror-share', (_e, d) => {
+  const id = Number(d && d.id);
+  if (!ACCOUNTS.some(a => a.id === id)) return;
+  if (d && d.value) mirrorShareOff.delete(id);
+  else { mirrorShareOff.add(id); historyStore.clear(mirrorProfileId(id)); }
+  saveState();
+  logEvent('mirror', id, `Muse ${id} mirror share ${mirrorShareOff.has(id) ? 'OFF (absent from mirror)' : 'ON'}`);
+  pushState(); sendCompanionInfo();
 });
 onApp('mirror-revoke-all', () => {
   try {

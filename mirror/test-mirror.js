@@ -256,6 +256,24 @@ const listen = srv => new Promise(r => srv.listening ? r() : srv.once('listening
     ok('mirror offline text LAN guidance', page33.includes('LAN can stay OFF') && page33.includes('offlineBox'));
   }
 
+  // v1.0.35: real history sync markers (full suite: mirror/test-history.js)
+  {
+    const page35 = (await req(pA, '/mirror')).text;
+    ok('v35 page seen-on-open + reason/empty/refresh UI',
+      page35.includes('/api/mirror/seen') && page35.includes('reasonText')
+      && page35.includes('emptyChat') && page35.includes('refreshThread'));
+    const srvH = start(0, 't', fakeLaptop({}).actions, '1.0.35', { laptopId: 'laptop-H35', testMode: true });
+    await listen(srvH); const pH = srvH.address().port;
+    const pairH = await req(pH, '/api/mirror/pair', { method: 'POST', body: { userId: 'test', code: srvH.mirror.pairingCode() } });
+    const seenH = await req(pH, '/api/mirror/seen', { method: 'POST', session: pairH.j.sessionToken, body: { profileId: 'sample-2' } });
+    const stH = await req(pH, '/api/mirror/state', { session: pairH.j.sessionToken });
+    ok('v35 test-mode mark-seen ack clears unread', seenH.j.ok && !!seenH.j.receiptId
+      && stH.j.accounts.find(a => a.profileId === 'sample-2').unread === 0);
+    ok('v35 state carries historyReason/previewStale fields',
+      stH.j.accounts.every(a => 'historyReason' in a && 'previewStale' in a));
+    srvH.close();
+  }
+
   [srvA, srvB, srvC, srvD].forEach(s => s.close());
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);

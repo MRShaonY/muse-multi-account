@@ -1,0 +1,269 @@
+// v1.0.35 history tests: inert fixture Muse pages (3 DOM shapes),
+// extractor + store + companion integration. No live messages, no real
+// accounts. Run: node mirror/test-history.js
+'use strict';
+const crypto = require('crypto');
+const vm = require('vm');
+const { extractorScript, normalizeExtraction, HistoryStore } = require('../history');
+const { start } = require('../companion');
+
+let pass = 0, fail = 0;
+const ok = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(`${cond ? 'PASS' : 'FAIL'} ${name}${extra ? ' — ' + extra : ''}`); };
+
+// ------------------------------------------------------------ fake DOM
+// Minimal DOM implementing only what extractorScript uses, with a small
+// selector matcher (tag, .class, [attr], [attr="v"], [attr*="v"], child >).
+class El {
+  constructor(tag, attrs = {}, children = [], text = '') {
+    this.tagName = tag.toUpperCase(); this.attrs = attrs;
+    this.children = children; this.ownText = text;
+    children.forEach(c => { c.parent = this; });
+  }
+  get className() { return this.attrs.class || ''; }
+  getAttribute(n) { return n in this.attrs ? this.attrs[n] : null; }
+  get textContent() { return this.ownText + this.children.map(c => c.textContent).join(' '); }
+  get innerText() { return this.textContent; }
+  contains(el) { return this.children.some(c => c === el || c.contains(el)); }
+  querySelectorAll(sel) {
+    const out = [];
+    for (const part of sel.split(',').map(x => x.trim())) {
+      const childParts = part.split('>').map(x => x.trim());
+      let roots = [this];
+      childParts.forEach((p, i) => {
+        const next = [];
+        for (const r of roots) {
+          const pool = i === 0 ? descendants(r) : r.children;
+          for (const el of pool) if (matches(el, p) && !next.includes(el)) next.push(el);
+        }
+        roots = next;
+      });
+      for (const el of roots) if (!out.includes(el)) out.push(el);
+    }
+    return out;
+  }
+}
+function descendants(el) { return el.children.flatMap(c => [c, ...descendants(c)]); }
+function matches(el, sel) {
+  const m = sel.match(/^([a-zA-Z][\w-]*)?((?:\[[^\]]+\]|\.[\w-]+)*)$/);
+  if (!m) return false;
+  if (m[1] && el.tagName !== m[1].toUpperCase()) return false;
+  const rest = m[2] || '';
+  for (const tok of rest.match(/\[[^\]]+\]|\.[\w-]+/g) || []) {
+    if (tok.startsWith('.')) {
+      if (!el.className.split(/\s+/).includes(tok.slice(1))) return false;
+    } else {
+      const am = tok.match(/^\[([\w-]+)(?:(\*?=)"([^"]*)")?\]$/);
+      if (!am) return false;
+      const v = el.getAttribute(am[1]);
+      if (v == null) return false;
+      if (am[2] === '=' && v !== am[3]) return false;
+      if (am[2] === '*=' && !v.includes(am[3])) return false;
+    }
+  }
+  return true;
+}
+const el = (tag, attrs, children, text) => new El(tag, attrs, children, text);
+function runExtractor(rootChildren, pathname = '/chat/abc123XYZ') {
+  const document = el('html', {}, [el('body', {}, rootChildren)]);
+  const sandbox = { document, location: { pathname }, console };
+  vm.createContext(sandbox);
+  return vm.runInContext(extractorScript(), sandbox);
+}
+const composer = () => el('textarea', {}, [], '');
+const mainWrap = kids => el('main', {}, kids);
+
+// Shape A: data-message-author-role + <time datetime>
+{
+  const raw = runExtractor([mainWrap([
+    el('div', { 'data-message-author-role': 'user' }, [el('p', {}, [], 'hello fixture A')]),
+    el('div', { 'data-message-author-role': 'assistant' }, [
+      el('p', {}, [], 'reply fixture A'),
+      el('time', { datetime: '2026-12-15T10:00:00Z' }, [], ''),
+    ]),
+  ]), composer()]);
+  const n = normalizeExtraction(raw);
+  ok('shape A data-role strategy', n.connected && n.strategy === 'data-role' && n.counts['data-role'] === 2);
+  ok('shape A roles/text/timestamp/thread', n.messages[0].role === 'user'
+    && n.messages[1].role === 'assistant' && n.messages[1].at === Date.parse('2026-12-15T10:00:00Z')
+    && n.threadKey === 'abc123XYZ');
+}
+// Shape B: semantic articles with aria-labels + attachment-only message
+{
+  const raw = runExtractor([mainWrap([
+    el('article', { 'aria-label': 'You said' }, [], 'question fixture B'),
+    el('article', { 'aria-label': 'Muse said' }, [el('img', { src: 'https://example.invalid/secret.png' }, [], '')], ''),
+    el('article', { 'aria-label': 'Muse said' }, [el('p', {}, [], 'with file'), el('a', { href: '/files/report.pdf' }, [], 'report')], ''),
+  ]), composer()], '/');
+  const n = normalizeExtraction(raw);
+  ok('shape B semantic strategy', n.connected && n.strategy === 'semantic-article' && n.messages.length === 3);
+  ok('shape B attachment placeholder, no URL leak', n.messages[1].text === '[attachment]'
+    && n.messages[2].text.includes('[attachment]')
+    && !JSON.stringify(n).includes('example.invalid') && !JSON.stringify(n).includes('report.pdf'));
+  ok('shape B thread falls back to main', n.threadKey === 'main');
+}
+// Shape C: class bubbles
+{
+  const raw = runExtractor([mainWrap([
+    el('div', { class: 'chat-message user-message' }, [], 'hi fixture C'),
+    el('div', { class: 'message-bubble assistant-message' }, [], 'answer fixture C'),
+  ]), composer()]);
+  const n = normalizeExtraction(raw);
+  ok('shape C class-bubble strategy', n.connected && n.messages.length === 2
+    && n.messages[0].role === 'user' && n.messages[1].text === 'answer fixture C', n.strategy);
+}
+// Unavailable vs empty vs logged-out
+{
+  const empty = normalizeExtraction(runExtractor([mainWrap([]), composer()]));
+  ok('connected empty surface (composer+main, zero messages)', empty.connected && empty.messages.length === 0);
+  const unknown = normalizeExtraction(runExtractor([el('div', {}, [], 'random page')]));
+  ok('unknown page unavailable extraction-empty', !unknown.connected && unknown.reason === 'extraction-empty');
+  const notLoaded = normalizeExtraction(runExtractor([composer()]));
+  ok('composer only -> history-not-loaded', !notLoaded.connected && notLoaded.reason === 'history-not-loaded');
+  const login = normalizeExtraction(runExtractor([
+    el('form', {}, [el('input', { type: 'password' }, [], '')], 'Sign in')], '/login'));
+  ok('login page -> logged-out', !login.connected && login.reason === 'logged-out');
+}
+// Caps: latest 50, per-message 4000
+{
+  const kids = Array.from({ length: 60 }, (_, i) =>
+    el('div', { 'data-message-author-role': i % 2 ? 'assistant' : 'user' }, [], 'msg ' + i + ' ' + 'x'.repeat(5000)));
+  const n = normalizeExtraction(runExtractor([mainWrap(kids), composer()]));
+  ok('cap latest 50 messages', n.messages.length === 50 && n.messages[49].text.startsWith('msg 59'));
+  ok('cap per-message text 4000', n.messages.every(m => m.text.length <= 4001));
+}
+
+// ------------------------------------------------------------ store
+{
+  const store = new HistoryStore();
+  const ext = msgs => normalizeExtraction({ strategy: 'data-role', counts: { 'data-role': msgs.length },
+    threadKey: 't1', hasComposer: true, hasMain: true, emptySurface: msgs.length === 0, messages: msgs });
+  let snap = store.update('muse-1', ext([
+    { role: 'user', text: 'q1', at: 1000 }, { role: 'assistant', text: 'a1', at: 2000 }]));
+  ok('first sync baseline unread 0 + preview', snap.unread === 0 && snap.preview === 'a1' && snap.previewAt === 2000 && snap.historyConnected);
+  snap = store.update('muse-1', ext([
+    { role: 'user', text: 'q1', at: 1000 }, { role: 'assistant', text: 'a1', at: 2000 },
+    { role: 'assistant', text: 'a2 new', at: 3000 }]));
+  ok('new assistant message unread 1 + preview updates', snap.unread === 1 && snap.preview === 'a2 new');
+  const ack = store.markSeen('muse-1');
+  ok('mark-seen ack clears unread', ack.ok && ack.unread === 0 && store.snapshot('muse-1').unread === 0);
+  snap = store.markUnavailable('muse-1', 'tile-asleep');
+  ok('unavailable keeps stale preview, connected false', !snap.historyConnected
+    && snap.historyReason === 'tile-asleep' && snap.preview === 'a2 new' && snap.previewStale === true);
+  ok('thread empty while unavailable (no stale messages served)', store.thread('muse-1').messages.length === 0);
+  const fresh = new HistoryStore();
+  const s2 = fresh.markUnavailable('muse-9', 'logged-out');
+  ok('never-connected preview/unread null', s2.preview === null && s2.unread === null);
+  const s3 = fresh.update('muse-9', ext([]));
+  ok('connected empty: preview null, unread 0', s3.historyConnected && s3.preview === null && s3.unread === 0);
+  // lastSeen persistence (hashes only)
+  const ser = store.serializeSeen();
+  ok('serializeSeen hashes only, no text', !JSON.stringify(ser).includes('a2')
+    && Object.values(ser).flat().every(k => /^[0-9a-f]{16}$/.test(k)));
+  const restored = new HistoryStore(); restored.restoreSeen(ser);
+  const s4 = restored.update('muse-1', ext([
+    { role: 'assistant', text: 'a1', at: 2000 }, { role: 'assistant', text: 'a2 new', at: 3000 },
+    { role: 'assistant', text: 'a3 after restart', at: 4000 }]));
+  ok('unread survives restart via lastSeen', s4.unread === 1);
+}
+
+// ------------------------------------------------- companion integration
+(async () => {
+  const store = new HistoryStore();
+  const ext = msgs => normalizeExtraction({ strategy: 'data-role', counts: {}, threadKey: 't1',
+    hasComposer: true, hasMain: true, messages: msgs });
+  store.update('muse-1', ext([{ role: 'user', text: 'q', at: 1000 }, { role: 'assistant', text: 'a', at: 2000 }]));
+  store.update('muse-1', ext([{ role: 'user', text: 'q', at: 1000 }, { role: 'assistant', text: 'a', at: 2000 },
+    { role: 'assistant', text: 'new reply', at: 3000 }]));
+  let messageCalls = 0;
+  const state = {
+    accounts: [
+      { id: 1, name: 'Shared', color: '#111', mirrorShare: true },
+      { id: 2, name: 'HiddenProfile', color: '#222', mirrorShare: false },
+      { id: 3, name: 'Asleep', color: '#333', mirrorShare: true },
+    ],
+    alwaysAllow: [], needsAllow: [], priorityOrder: [1, 2, 3],
+  };
+  const actions = {
+    identity: () => ({ userId: 'owner@example.com' }),
+    getState: () => ({
+      ...state,
+      accounts: state.accounts.map(a => ({ ...a, ...store.snapshot('muse-' + a.id),
+        ...(a.id === 3 ? { historyConnected: false, historyReason: 'tile-asleep', preview: null, previewAt: null, unread: null } : {}) })),
+    }),
+    allow: async () => true, alwaysAllow: () => {}, alwaysAllowAll: () => {},
+    comment: async () => true,
+    message: async () => { messageCalls++; return true; },
+    priority: async () => true,
+    thread: async id => store.thread('muse-' + id),
+    markSeen: async id => store.markSeen('muse-' + id),
+    onEvent: () => {},
+  };
+  const srv = start(0, 'legacy', actions, '1.0.35', { laptopId: 'laptop-H' });
+  await new Promise(r => srv.once('listening', r));
+  const port = srv.address().port;
+  const req = async (path, { method = 'GET', session, body, headers = {} } = {}) => {
+    const r = await fetch(`http://127.0.0.1:${port}${path}`, { method,
+      headers: { 'content-type': 'application/json', ...(session ? { 'x-mirror-session': session } : {}), ...headers },
+      body: body ? JSON.stringify(body) : undefined });
+    const text = await r.text(); let j; try { j = JSON.parse(text); } catch { j = { html: text }; }
+    return { status: r.status, j, text };
+  };
+
+  ok('paired-only: state/thread/seen unauthenticated 401',
+    (await req('/api/mirror/state')).status === 401
+    && (await req('/api/mirror/thread?profileId=muse-1')).status === 401
+    && (await req('/api/mirror/seen', { method: 'POST', body: { profileId: 'muse-1' } })).status === 401);
+
+  const paired = await req('/api/mirror/pair', { method: 'POST',
+    body: { userId: 'owner@example.com', code: srv.mirror.pairingCode(), deviceName: 'fixture phone' } });
+  const sess = paired.j.sessionToken;
+  const st = await req('/api/mirror/state', { session: sess });
+  ok('selected-profile gating: disabled absent entirely',
+    st.j.accounts.length === 2 && !st.text.includes('HiddenProfile'));
+  const a1 = st.j.accounts.find(a => a.id === 1);
+  ok('state preview/unread/history sync', a1.preview === 'new reply' && a1.unread === 1 && a1.historyConnected === true);
+  const a3 = st.j.accounts.find(a => a.id === 3);
+  ok('state unavailable reason plain, nulls', a3.historyConnected === false
+    && a3.historyReason === 'tile-asleep' && a3.preview === null && a3.unread === null);
+
+  const th = await req('/api/mirror/thread?profileId=muse-1', { session: sess });
+  ok('thread history roles + order', th.j.historyConnected && th.j.messages.length === 3
+    && th.j.messages[2].role === 'assistant' && th.j.messages[2].from === 'them');
+  ok('thread fetch alone does not mark seen',
+    (await req('/api/mirror/state', { session: sess })).j.accounts.find(a => a.id === 1).unread === 1);
+  ok('disabled profile thread 404 + command rejected + seen 404',
+    (await req('/api/mirror/thread?profileId=muse-2', { session: sess })).status === 404
+    && (await req('/api/mirror/command', { method: 'POST', session: sess,
+      body: { id: crypto.randomUUID(), type: 'message', accountId: 2, payload: { text: 'x' } } })).status === 400
+    && (await req('/api/mirror/seen', { method: 'POST', session: sess, body: { profileId: 'muse-2' } })).status === 404);
+
+  const seen = await req('/api/mirror/seen', { method: 'POST', session: sess, body: { profileId: 'muse-1' } });
+  ok('mark-seen host ack', seen.j.ok && seen.j.unread === 0 && !!seen.j.receiptId && seen.j.hostAckAt > 0);
+  ok('unread cleared in state after ack',
+    (await req('/api/mirror/state', { session: sess })).j.accounts.find(a => a.id === 1).unread === 0);
+
+  // Duplicate send on reconnect: same idempotency id resent after a
+  // "reconnect" (fresh request) executes exactly once.
+  const mid = crypto.randomUUID();
+  const send = () => req('/api/mirror/command', { method: 'POST', session: sess,
+    body: { id: mid, type: 'message', accountId: 1, payload: { text: 'fixture send' } } });
+  const first = await send(); const resent = await send();
+  ok('duplicate send on reconnect deduped', first.j.status === 'done' && resent.j.deduped === true && messageCalls === 1);
+
+  // Idle poll stays tiny; history not in state poll.
+  const st2 = await req('/api/mirror/state', { session: sess });
+  const idle = await req('/api/mirror/state', { session: sess, headers: { 'x-state-hash': st2.j.stateHash } });
+  ok('idle notModified, no history in poll', idle.j.notModified === true && !idle.text.includes('new reply'));
+
+  // Page markers: seen-on-open, reasons, empty, refresh, drafts preserved.
+  const page = (await req('/mirror')).text;
+  ok('page mark-seen on open + refresh + reasons + empty',
+    page.includes('/api/mirror/seen') && page.includes('loadThread(selectedProfile,true)')
+    && page.includes('refreshThread') && page.includes('reasonTileAsleep') && page.includes('emptyChat'));
+  ok('page draft/recipient/thread preservation intact',
+    page.includes('mm-drafts') && page.includes('mm-target-profile') && page.includes('threadId'));
+
+  srv.close();
+  console.log(`\n${pass} passed, ${fail} failed`);
+  process.exit(fail ? 1 : 0);
+})().catch(e => { console.error(e); process.exit(1); });

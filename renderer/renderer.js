@@ -1102,10 +1102,27 @@ window.museMulti.onAlwaysAllowChanged((d) => {
 });
 // Update state arrives with every state push (state.update); the old
 // one-off update events are no longer sent by main.
+function renderMirrorShareList(d) {
+  const box = $('mirrorShareList');
+  if (!box) return;
+  const esc = (x) => String(x == null ? '' : x).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  const reason = { 'tile-asleep': 'tile asleep', 'logged-out': 'logged out on laptop',
+    'history-not-loaded': 'history not loaded yet', 'extraction-empty': 'history not readable yet',
+    'tile-failed': 'tile failed to load', 'not-shared': 'not shared' };
+  box.innerHTML = (d.mirrorProfiles || []).map(p =>
+    `<label class="check"><input type="checkbox" data-mirror-share="${p.id}" ${p.share ? 'checked' : ''} /> `
+    + `Share ${esc(p.name)} chat history with paired devices`
+    + ` <span class="hint">(${p.share ? (p.historyConnected ? `history connected, ${p.messageCount} messages` : (reason[p.historyReason] || 'history not connected')) : 'off — hidden from mirror'})</span></label>`
+  ).join('');
+  box.querySelectorAll('[data-mirror-share]').forEach(el => {
+    el.onchange = () => window.museMulti.toggleMirrorShare(Number(el.getAttribute('data-mirror-share')), el.checked);
+  });
+}
 window.museMulti.onCompanionInfo((d) => {
   const esc = (x) => String(x == null ? '' : x).replace(/&/g, '&amp;').replace(/</g, '&lt;');
   const exp = d.pairingExpiresAt ? new Date(d.pairingExpiresAt).toLocaleTimeString() : '';
   const devices = (d.pairedDevices || []).map(x => esc(x.deviceName || 'device')).join(', ');
+  renderMirrorShareList(d);
   if (!d.enabled) {
     $('companionBox').innerHTML = '<b>Mirror: OFF</b> — turn on "Enable mirror/companion" above. Nothing is listening.';
     return;
