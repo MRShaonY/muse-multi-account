@@ -1,4 +1,4 @@
-// v1.0.35 history tests: inert fixture Muse pages (3 DOM shapes),
+// v1.0.39 history tests (incl. v1.0.35 fixtures + empty-root fix): inert fixture Muse pages (3 DOM shapes),
 // extractor + store + companion integration. No live messages, no real
 // accounts. Run: node mirror/test-history.js
 'use strict';
@@ -114,8 +114,21 @@ const mainWrap = kids => el('main', {}, kids);
 // Unavailable vs empty vs logged-out
 {
   const empty = normalizeExtraction(runExtractor([mainWrap([]), composer()]));
-  ok('connected empty surface (composer+main, zero messages)', empty.connected && empty.messages.length === 0);
-  const unknown = normalizeExtraction(runExtractor([el('div', {}, [], 'random page')]));
+  ok('connected empty conversation (/chat/<id>+composer+main, zero messages)', empty.connected && empty.messages.length === 0);
+  // Hermes MD 02 gate: empty muse.ai root must NOT be connected-empty.
+  const root = normalizeExtraction(runExtractor([mainWrap([]), composer()], '/'));
+  ok('empty root landing -> history-not-loaded, not connected',
+    !root.connected && root.reason === 'history-not-loaded' && root.messages.length === 0
+    && root.strategy === 'none' && root.conversationPath === false, JSON.stringify(root.counts));
+  const nonChat = normalizeExtraction(runExtractor([mainWrap([]), composer()], '/feed'));
+  ok('non-chat surface -> history-not-loaded', !nonChat.connected && nonChat.reason === 'history-not-loaded');
+  const rootPopulated = normalizeExtraction(runExtractor([mainWrap([
+    el('div', { 'data-message-author-role': 'assistant' }, [], 'root populated fixture')]), composer()], '/'));
+  ok('populated root still connected via messages', rootPopulated.connected && rootPopulated.messages.length === 1);
+  const chatNoComposer = normalizeExtraction(runExtractor([mainWrap([])], '/chat/abc123XYZ'));
+  ok('conversation URL without composer -> history-not-loaded',
+    !chatNoComposer.connected && chatNoComposer.reason === 'history-not-loaded');
+  const unknown = normalizeExtraction(runExtractor([el('div', {}, [], 'random page')], '/unknown-surface'));
   ok('unknown page unavailable extraction-empty', !unknown.connected && unknown.reason === 'extraction-empty');
   const notLoaded = normalizeExtraction(runExtractor([composer()]));
   ok('composer only -> history-not-loaded', !notLoaded.connected && notLoaded.reason === 'history-not-loaded');
@@ -147,8 +160,21 @@ const mainWrap = kids => el('main', {}, kids);
   const ack = store.markSeen('muse-1');
   ok('mark-seen ack clears unread', ack.ok && ack.unread === 0 && store.snapshot('muse-1').unread === 0);
   snap = store.markUnavailable('muse-1', 'tile-asleep');
-  ok('unavailable keeps stale preview, connected false', !snap.historyConnected
-    && snap.historyReason === 'tile-asleep' && snap.preview === 'a2 new' && snap.previewStale === true);
+  ok('unavailable keeps stale preview, connected false, unread null', !snap.historyConnected
+    && snap.historyReason === 'tile-asleep' && snap.preview === 'a2 new' && snap.previewStale === true
+    && snap.unread === null);
+  // Root landing after a known chat: stale preview marked, never empty-connected.
+  const rootStore = new HistoryStore();
+  rootStore.update('muse-2', ext([{ role: 'assistant', text: 'known preview', at: 5000 }]));
+  const rootSnap = rootStore.update('muse-2', normalizeExtraction(
+    runExtractor([mainWrap([]), composer()], '/')));
+  ok('root after known chat: not-loaded + stale preview + unread null',
+    !rootSnap.historyConnected && rootSnap.historyReason === 'history-not-loaded'
+    && rootSnap.preview === 'known preview' && rootSnap.previewStale === true && rootSnap.unread === null);
+  const rootFresh = new HistoryStore().update('muse-3', normalizeExtraction(
+    runExtractor([mainWrap([]), composer()], '/')));
+  ok('root never-connected: preview/unread null',
+    !rootFresh.historyConnected && rootFresh.preview === null && rootFresh.unread === null);
   ok('thread empty while unavailable (no stale messages served)', store.thread('muse-1').messages.length === 0);
   const fresh = new HistoryStore();
   const s2 = fresh.markUnavailable('muse-9', 'logged-out');
@@ -180,15 +206,19 @@ const mainWrap = kids => el('main', {}, kids);
       { id: 1, name: 'Shared', color: '#111', mirrorShare: true },
       { id: 2, name: 'HiddenProfile', color: '#222', mirrorShare: false },
       { id: 3, name: 'Asleep', color: '#333', mirrorShare: true },
+      { id: 4, name: 'RootLanding', color: '#444', mirrorShare: true },
     ],
-    alwaysAllow: [], needsAllow: [], priorityOrder: [1, 2, 3],
+    alwaysAllow: [], needsAllow: [], priorityOrder: [1, 2, 3, 4],
   };
   const actions = {
     identity: () => ({ userId: 'owner@example.com' }),
     getState: () => ({
       ...state,
       accounts: state.accounts.map(a => ({ ...a, ...store.snapshot('muse-' + a.id),
-        ...(a.id === 3 ? { historyConnected: false, historyReason: 'tile-asleep', preview: null, previewAt: null, unread: null } : {}) })),
+        ...(a.id === 3 ? { historyConnected: false, historyReason: 'tile-asleep', preview: null, previewAt: null, unread: null } : {}),
+        // Host bug simulation: root landing wrongly carrying preview/unread 0
+        // must be sanitised to nulls by companion (defence in depth).
+        ...(a.id === 4 ? { historyConnected: false, historyReason: 'history-not-loaded', preview: 'should not show', previewAt: 123, unread: 0, previewStale: false } : {}) })),
     }),
     allow: async () => true, alwaysAllow: () => {}, alwaysAllowAll: () => {},
     comment: async () => true,
@@ -219,13 +249,17 @@ const mainWrap = kids => el('main', {}, kids);
   const sess = paired.j.sessionToken;
   const st = await req('/api/mirror/state', { session: sess });
   ok('selected-profile gating: disabled absent entirely',
-    st.j.accounts.length === 2 && !st.text.includes('HiddenProfile'));
+    st.j.accounts.length === 3 && !st.text.includes('HiddenProfile'));
   const a1 = st.j.accounts.find(a => a.id === 1);
   ok('state preview/unread/history sync', a1.preview === 'new reply' && a1.unread === 1 && a1.historyConnected === true);
   const a3 = st.j.accounts.find(a => a.id === 3);
   ok('state unavailable reason plain, nulls', a3.historyConnected === false
     && a3.historyReason === 'tile-asleep' && a3.preview === null && a3.unread === null);
 
+  const a4 = st.j.accounts.find(a => a.id === 4);
+  ok('state root landing: not-loaded, preview/unread null (not empty-connected)',
+    a4.historyConnected === false && a4.historyReason === 'history-not-loaded'
+    && a4.preview === null && a4.previewAt === null && a4.unread === null);
   const th = await req('/api/mirror/thread?profileId=muse-1', { session: sess });
   ok('thread history roles + order', th.j.historyConnected && th.j.messages.length === 3
     && th.j.messages[2].role === 'assistant' && th.j.messages[2].from === 'them');

@@ -462,9 +462,11 @@ function createMirror(actions, version, opts = {}) {
         // Chat preview/time/unread: null when the desktop has no real chat
         // integration for this account — never faked. historyConnected
         // stays false until tile history is actually wired (flagged in UI).
-        preview: a.preview != null ? String(a.preview).slice(0, 160) : null,
-        previewAt: a.previewAt != null ? Number(a.previewAt) : null,
-        unread: a.unread != null ? Number(a.unread) : null,
+        // v1.0.39: unavailable is not empty — preview/unread null when
+        // not loaded, except a previously-known preview kept + stale.
+        preview: (a.historyConnected || a.previewStale) && a.preview != null ? String(a.preview).slice(0, 160) : null,
+        previewAt: (a.historyConnected || a.previewStale) && a.previewAt != null ? Number(a.previewAt) : null,
+        unread: a.historyConnected && a.unread != null ? Number(a.unread) : null,
         historyConnected: !!a.historyConnected,
         historyReason: a.historyConnected ? null
           : (typeof a.historyReason === 'string' ? a.historyReason.slice(0, 40) : 'history-not-loaded'),
@@ -599,11 +601,11 @@ function createMirror(actions, version, opts = {}) {
     const acc = (s.accounts || []).find(a => String(a.profileId || ('muse-' + a.id)) === pid
       && a.mirrorShare !== false);
     if (!acc) return { status: 404, body: { error: 'unknown profileId for this laptop' } };
-    let unread = 0;
+    let unread = testMode ? 0 : null; // unavailable seen-ack must not claim 0
     if (testMode) { acc.unread = 0; }
     else if (typeof actions.markSeen === 'function') {
       const r = (await actions.markSeen(acc.id)) || {};
-      unread = Number.isFinite(Number(r.unread)) ? Number(r.unread) : 0;
+      unread = r.unread != null && Number.isFinite(Number(r.unread)) ? Number(r.unread) : null;
     }
     return { status: 200, body: { ok: true, profileId: pid, unread,
       receiptId: 'rcpt-' + crypto.randomBytes(6).toString('hex'), hostAckAt: now() } };

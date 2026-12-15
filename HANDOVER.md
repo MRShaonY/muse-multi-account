@@ -3,6 +3,17 @@
 Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.36. Up to 100 saved Muse accounts in one window behind one mandatory login, Lite 1/4 shown tiles, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
 
 
+## v1.0.39 (2026-12-15, PRIVATE TEST BUILD ONLY — DO NOT PUBLISH, no release)
+
+Empty-root history fix (Hermes MD 02 real-profile gate: share isolation/pairing/thread PASS, but tile on empty muse.ai/ root reported strategy=none, counts all 0, messages=0, connected=true, preview empty, unread=0 — populated extraction inconclusive). Inert fixtures only in tests; no real actions, no permission changes.
+
+- **Defect:** composer + main region on the root/landing surface was classified "connected, empty". No conversation loaded is not an empty chat.
+- **Fix:** connected-empty now requires an actual conversation surface — conversation URL/thread id (`/chat/<id>` etc. or chat/thread query id) + composer + main/chat container, logged in, zero messages. Root/landing and non-chat surfaces with zero messages are `historyConnected=false`, `historyReason=history-not-loaded`. Populated surfaces still connect via extracted messages on any path; logged-out unchanged.
+- **State honesty:** preview/previewAt/unread are null when not loaded; a previously-known preview is kept only marked `previewStale=true`, unread stays null while unavailable (unavailable != 0). Companion re-sanitises state the same way (defence in depth); mark-seen ack no longer claims unread 0 while unavailable.
+- **Packaging:** versionName 1.0.39, versionCode **1039**, same stable QA signer (cert `017f8d3d…fa06`), minSdk 26/target 34, INTERNET only. Private zips only; **no GitHub release/tag**.
+- **Hermes retest:** 1) Isolated private 1.0.39, separate user-data, updater off. 2) MD 02 tile on empty muse.ai/ root, share ON only MD 02: state must show exactly one account, `historyConnected=false`, `historyReason=history-not-loaded`, preview/previewAt/unread null (or stale-marked preview if previously known); thread `connected=false`, messages=0; log `strategy=none … connected=false reason=history-not-loaded`. 3) Owner opens a populated MD 02 chat in the tile, re-fetch thread read-only: compare strategy/counts/preview/unread to tile. 4) Empty conversation (new chat, zero messages) = connected=true empty. 5) Revoke session after. No seen/command/send/approve unless owner directs. Publish gate unchanged: no tag/release until Shaon decides.
+- Rollback: reinstall v1.0.38 zip over closed app folder; userData/logins/config/partitions untouched. APK downgrade needs uninstall first.
+
 ## v1.0.38 (2026-12-15, PRIVATE TEST BUILD ONLY — DO NOT PUBLISH, no release)
 
 Start-in-tray peak fix (Hermes QA v1.0.37 isolated Windows: tray/engine/history/mirror suites pass, rotation 10 scheduled + 10 completed in ~55s at 2 live, checks 11.3-13.9s; DEFECT: start-in-tray after login had 4 shown views live in tray for ~1s, peakTrayLive=3 before the unload loop finished). Inert samples only; no real actions, no permission changes.

@@ -13,8 +13,10 @@
 // matched + per-strategy counts (diagnostics log, no message text), so a
 // real-PC test shows what actually works. If extraction finds nothing on
 // an unrecognised page the result is "unavailable" with a plain reason —
-// history is never faked. A recognised chat surface (composer + main
-// region, logged in) with zero messages is honestly "connected, empty".
+// history is never faked. Connected-empty requires an actual conversation
+// surface (conversation URL/thread + composer + main/chat container). The
+// empty muse.ai root / landing surface is history-not-loaded, never a
+// connected empty chat (Hermes MD 02 gate, v1.0.39).
 'use strict';
 const crypto = require('crypto');
 
@@ -114,13 +116,19 @@ function extractorScript() {
   var best = strategies.filter(function (s) { return s.messages.length; })
     .sort(function (a, b) { return b.messages.length - a.messages.length; })[0] || null;
 
-  var path = '';
-  try { path = String(location.pathname || '/'); } catch (e) {}
+  var path = '', search = '';
+  try { path = String(location.pathname || '/'); search = String(location.search || ''); } catch (e) {}
   var threadKey = 'main';
   var mPath = path.match(/\\/(?:chat|c|conversation|thread)\\/([A-Za-z0-9_-]{4,80})/);
   if (mPath) threadKey = mPath[1];
+  else {
+    var mQuery = search.match(/[?&](?:chatId|threadId|conversationId)=([A-Za-z0-9_-]{4,80})/);
+    if (mQuery) threadKey = mQuery[1];
+  }
+  var conversationPath = !!mPath || threadKey !== 'main';
   var hasComposer = all(document, 'textarea, [contenteditable="true"]').length > 0;
-  var hasMain = all(document, 'main, [role="main"], [data-testid*="chat"], [class*="chat-container"], [class*="conversation"]').length > 0;
+  var hasChatContainer = all(document, '[data-testid*="chat"], [data-testid*="conversation"], [class*="chat-container"], [class*="conversation"], [class*="thread"]').length > 0;
+  var hasMain = all(document, 'main, [role="main"]').length > 0 || hasChatContainer;
   var hasPassword = all(document, 'input[type="password"]').length > 0;
   var loginPage = hasPassword || /\\/(login|signin|sign-in|auth)(\\/|$)/i.test(path);
   var messages = best ? best.messages.slice(-MAXM) : [];
@@ -132,9 +140,12 @@ function extractorScript() {
     path: path.slice(0, 120),
     hasComposer: hasComposer,
     hasMain: hasMain,
+    hasChatContainer: hasChatContainer,
+    conversationPath: conversationPath,
     loginPage: loginPage,
-    // Recognised, logged-in chat surface with zero messages = truly empty.
-    emptySurface: !best && !loginPage && hasComposer && hasMain,
+    // Truly empty ONLY on a conversation surface. Root/landing with a
+    // composer is no conversation loaded, not an empty chat.
+    emptySurface: !best && !loginPage && conversationPath && hasComposer && hasMain,
   };
 })()`;
 }
@@ -163,18 +174,26 @@ function normalizeExtraction(raw) {
   }
   const capped = messages.slice(-MAX_MESSAGES);
   const threadKey = /^[A-Za-z0-9_-]{1,80}$/.test(String(r.threadKey || '')) ? String(r.threadKey) : 'main';
+  const rawPath = String(r.path || '');
+  const path = /^\/[A-Za-z0-9/_-]{0,119}$/.test(rawPath) ? rawPath : '';
+  const conversationPath = threadKey !== 'main'
+    || /\/(?:chat|c|conversation|thread)\/[A-Za-z0-9_-]{4,80}/.test(path);
   const base = {
     strategy: String(r.strategy || 'none').slice(0, 40),
-    counts, threadKey,
-    hasComposer: !!r.hasComposer, hasMain: !!r.hasMain, loginPage: !!r.loginPage,
+    counts, threadKey, path, conversationPath,
+    hasComposer: !!r.hasComposer, hasMain: !!r.hasMain,
+    hasChatContainer: !!r.hasChatContainer, loginPage: !!r.loginPage,
   };
   if (base.loginPage && !capped.length) return { ...base, connected: false, reason: 'logged-out', messages: [] };
   if (capped.length) return { ...base, connected: true, reason: null, messages: capped };
-  if (r.emptySurface && base.hasComposer && base.hasMain && !base.loginPage) {
-    return { ...base, connected: true, reason: null, messages: [] }; // connected, truly empty
+  if (base.conversationPath && base.hasComposer && base.hasMain && !base.loginPage) {
+    return { ...base, connected: true, reason: null, messages: [] }; // conversation open, truly empty
   }
-  // Nothing recognised: history not loaded yet vs extraction found nothing.
-  const reason = (base.hasComposer || base.hasMain) ? 'history-not-loaded' : 'extraction-empty';
+  // No conversation loaded (root/landing/non-chat surface, or conversation
+  // UI not rendered yet) vs a page we cannot recognise at all. Root with
+  // composer+main is history-not-loaded, NEVER connected-empty.
+  const reason = (base.hasComposer || base.hasMain || base.conversationPath || path === '/')
+    ? 'history-not-loaded' : 'extraction-empty';
   return { ...base, connected: false, reason, messages: [] };
 }
 
@@ -257,7 +276,7 @@ class HistoryStore {
     const e = this._entry(profileId);
     e.seenKeys = e.messages.filter(m => m.role === 'assistant').map(messageKey).slice(-200);
     e.baselineDone = true;
-    return { ok: true, profileId, unread: this.unreadOf(e), seenAt: at };
+    return { ok: true, profileId, unread: e.connected ? this.unreadOf(e) : null, seenAt: at };
   }
 
   snapshot(profileId) {
@@ -268,7 +287,7 @@ class HistoryStore {
       preview: e.everConnected ? e.preview : null,
       previewAt: e.everConnected ? e.previewAt : null,
       previewStale: e.everConnected && !e.connected && e.preview != null,
-      unread: this.unreadOf(e),
+      unread: e.connected ? this.unreadOf(e) : null, // unavailable != 0 unread
       threadKey: e.threadKey,
       strategy: e.strategy, counts: e.counts, messageCount: e.messages.length,
       updatedAt: e.updatedAt,
