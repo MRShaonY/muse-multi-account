@@ -1,7 +1,19 @@
 # Muse Multi — Handover for any Muse agent (v1.0.29, Windows)
 
-Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.31. Up to 100 saved Muse accounts in one window behind one mandatory login, Lite 1/4 shown tiles, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
+Owner: Mahabubur Rahman Shaon Yuvi. Windows Electron app, v1.0.32. Up to 100 saved Muse accounts in one window behind one mandatory login, Lite 1/4 shown tiles, Allow priority. **Mac DMG is NOT built yet** — only when the user asks for it.
 
+
+## v1.0.32 (2026-12-15, NOT published — parent publishes via updater/release channel)
+
+Android APK packaging fix (Hermes retest: v1.0.31 SHA-256 matched, but `adb install -r` failed INSTALL_FAILED_VERSION_DOWNGRADE versionCode 3 vs 27 on their locally built v1.0.27; aapt reported NO sdkVersion/targetSdkVersion despite Gradle 26/34):
+
+- **Root cause:** the delivered APK is hand-built by `android/build-apk-manual.sh` (aapt2/javac/d8/zipalign/apksigner), not Gradle. The aapt2 link step passed no `--min-sdk-version`/`--target-sdk-version`, the manifest had no `<uses-sdk>`, versionCode was a small counter (3), and a fresh throwaway debug keystore was generated in /tmp on every build — so upgrades could neither install over higher local builds nor keep signing continuity.
+- **versionCode scheme:** versionName = desktop version; **versionCode = 1000 + patch** (1.0.32 → **1032**), monotonic, above 27 and all earlier builds. Gradle `defaultConfig` matches.
+- **SDK levels in the final APK:** manifest `<uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />` plus matching aapt2 link flags. Verified `aapt2 dump badging`: `versionCode='1032' versionName='1.0.32'`, `sdkVersion:'26'`, `targetSdkVersion:'34'`; permissions: **only `android.permission.INTERNET`** (no legacy phone/storage).
+- **Stable QA signing key:** one QA keystore outside the repo (`~/workspace/user/muse-multi-qa.keystore`, password sibling `.pass` mode 600; never committed/published). Cert SHA-256: `017f8d3db04aebf5ff167e97dacb529ad22aa948445a6a969973a05c07f6fa06` (CN=Muse Multi QA). All QA APKs from now use it, so `adb install -r` upgrades work release to release. Plain note: the FIRST install over a differently-signed local build (e.g. Hermes' local v1.0.27) will refuse signature mismatch — uninstalling that test build only is their call; we delete no user data. No downgrade bypass used.
+- **Verified on VM:** aapt2 badging/permissions as above, `apksigner verify` OK, rebuild produces identical cert fingerprint, versionCode ordering 1032 > 27 > 3, mirror suite 52/52, node --check. No adb/emulator on this VM, so clean install + `install -r` upgrade are Hermes proof, not claimed here.
+- Desktop unchanged except version 1.0.32; sessions/settings/toggles/partitions preserved; no permission/billing/cloud changes, no real accounts tested.
+- Rollback: extract/reinstall v1.0.31 zip over the app folder (closed) or publish v1.0.31 as latest again; userData/logins/config/partitions untouched.
 
 ## v1.0.31 (2026-12-15) — mirror recipient stability + keyboard + QA APK (NOT published)
 

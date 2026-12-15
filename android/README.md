@@ -31,3 +31,13 @@ Cleartext HTTP is allowed for the LAN mirror; outside home use
 Tailscale or a Cloudflare Tunnel (HTTPS), never raw port-forwarding.
 
 VM note: Gradle daemon died under VM RAM pressure, so the delivered APK was built with build-apk-manual.sh (aapt2/javac/d8/zipalign/apksigner, JDK17 + SDK34 in ~/android-toolchain). Same source; Android Studio/Gradle build remains the normal route.
+
+## QA packaging (v1.0.32+)
+
+versionName = desktop version, versionCode = 1000 + patch (1.0.32 -> 1032).
+minSdk 26 / targetSdk 34 are in the manifest `<uses-sdk>` AND the manual
+build's aapt2 link flags; only permission is INTERNET. QA APKs are signed
+with one stable QA key (keystore outside the repo, never committed), cert
+SHA-256 `017f8d3db04aebf5ff167e97dacb529ad22aa948445a6a969973a05c07f6fa06` — verify with `apksigner verify --print-certs`. First
+install over a differently-signed local build needs that test build
+uninstalled first (your call); later QA upgrades use `adb install -r`.
