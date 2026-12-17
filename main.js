@@ -44,7 +44,7 @@ const DELAYS = [3, 4, 5]; // seconds — user-chosen auto-allow delay
 // persist:muse-<id> partition on disk). Hidden OFF accounts have no
 // view at all. Shown tiles stay live (no idle sleep for shown tiles).
 const MAX_ACCOUNTS = 100;
-const MAX_SHOWN_VIEWS = 4;
+const MAX_SHOWN_VIEWS = 5; // v1.0.50 owner chooses 2-3, optionally 4-5 simultaneous
 function clampLayout(n) {
   const v = Number(n);
   if (!Number.isFinite(v) || v < 1) return 4;
@@ -1386,9 +1386,10 @@ function visibleIds() {
 }
 function gridDims(n) {
   if (n === 1) return { cols: 1, rows: 1 };
-  if (n <= 4) return { cols: 2, rows: 2 };
-  if (n <= 6) return { cols: 3, rows: 2 };
-  return { cols: 3, rows: 3 };
+  if (n === 2) return { cols: 2, rows: 1 };
+  if (n === 3) return { cols: 3, rows: 1 };
+  if (n === 4) return { cols: 2, rows: 2 };
+  return { cols: 3, rows: 2 }; // 5 shown
 }
 function authPayload() {
   return {
@@ -8172,7 +8173,7 @@ ipcMain.on('cancel-auto-install', () => cancelAutoInstall()); // open pre-login,
 ipcMain.on('download-update', () => installUpdate()); // legacy channel name
 ipcMain.on('quit-and-install', () => installUpdate()); // legacy channel name
 onApp('set-layout', (_e, n) => {
-  n = clampLayout(n); // v1.0.27 Lite: 1-4 shown max (old 6/9 -> 4)
+  n = clampLayout(n); // v1.0.50: owner chooses 1-5 shown (old 6/9 -> 5)
   if (n === layout) { layoutViews(); return; }
   const wasFullscreen = layout === 1;
   layout = n;
@@ -8277,9 +8278,16 @@ onApp('focus-account', (_e, id) => {
   recordEvent('tile_focus', id);
   focusedId = id;
   if (layout !== 1 && !visibleIds().includes(id)) {
-    layout = 1;
-    try { if (eventCounts.recordLayout(eventStore, app.getVersion(), layout, eventCounts.localDateKey(), accountForEvent(id))) scheduleEventSave(); } catch {}
-    recordEvent('fullscreen_enter', id);
+    // v1.0.50 easy switching: clicking a sleeping account swaps it into
+    // the last shown slot of the owner's chosen grid (2/3/4/5) instead
+    // of collapsing to 1. Displaced account takes the clicked slot in
+    // the order and sleeps; its login stays in its partition.
+    const from = priorityOrder.indexOf(id), slot = Math.min(layout, priorityOrder.length) - 1;
+    if (from > slot && slot >= 0) {
+      priorityOrder[from] = priorityOrder[slot];
+      priorityOrder[slot] = id;
+      saveState();
+    }
   }
   syncTileLoading(); // wake it if it was sleeping (v1.0.6)
   layoutViews();
