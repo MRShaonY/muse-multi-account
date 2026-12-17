@@ -1,5 +1,5 @@
 'use strict';
-// v1.0.54 truly-automatic force update (owner: "why manual update?"):
+// v1.0.55 truly-automatic force update (owner: "why manual update?"):
 // 5-min periodic check, companion-request trigger (globally throttled,
 // fire-and-forget), tray show/open/restore trigger, saved OFF flags
 // migrated ON at startup. Inert fixtures only — no real update runs.
@@ -12,7 +12,7 @@ const comp = fs.readFileSync(path.join(__dirname, '..', 'companion.js'), 'utf8')
 const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
 
 (async () => {
-  await t('version 1.0.54', async () => assert.strictEqual(pkg.version, '1.0.54'));
+  await t('version 1.0.55', async () => assert.strictEqual(pkg.version, '1.0.55'));
   await t('periodic check every 5 min, env override kept', async () => {
     assert.ok(main.includes('MUSE_MULTI_UPDATE_CHECK_MS) || 5 * 60 * 1000'), '5min interval');
     assert.ok(main.includes("'periodic 5 min'"), 'periodic reason');
@@ -53,7 +53,7 @@ const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'
   });
 
 
-  await t('v1.0.54 failure never permanently blocks auto install (backoff retry)', async () => {
+  await t('v1.0.55 failure never permanently blocks auto install (backoff retry)', async () => {
     assert.ok(main.includes('function scheduleUpdateAutoRetry(reason)'));
     assert.ok(main.includes('function updateRetryBackoffMs(count)'));
     assert.ok(main.includes('MUSE_MULTI_UPDATE_RETRY_BASE_MS) || 5 * 60 * 1000'));
@@ -61,14 +61,14 @@ const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'
     assert.ok(main.includes("scheduleUpdateAutoRetry('startup restore')"));
     assert.ok(main.includes("scheduleUpdateAutoRetry('check cycle')"));
   });
-  await t('v1.0.54 click retry clears blocks, verifies staging, falls back route', async () => {
+  await t('v1.0.55 click retry clears blocks, verifies staging, falls back route', async () => {
     assert.ok(main.includes('autoInstallAttempted.delete(version);'));
     assert.ok(main.includes('files missing — re-downloading'));
     assert.ok(main.includes('falling back to'));
     assert.ok(main.includes('downloadZipAsset(version, urls.zipAsset, versionDir)'));
     assert.ok(main.includes('downloadInstallerAsset(version, urls.exeAsset, versionDir)'));
   });
-  await t('v1.0.54 NSIS: exit-0 = started, /D current folder, plain reason', async () => {
+  await t('v1.0.55 NSIS: exit-0 = started, /D current folder, plain reason', async () => {
     const upd = fs.readFileSync(path.join(__dirname, '..', 'updater.js'), 'utf8');
     assert.ok(upd.includes('exitedZero: true'));
     assert.ok(main.includes('args.push(`/D=${installDir}`)'));
@@ -78,7 +78,7 @@ const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'
     assert.ok(ren.includes("u.status === 'install-failed'"));
     assert.ok(ren.includes('u.message || t(\'updInstallFailed\')'));
   });
-  await t('v1.0.54 spawnInstaller live: exit 0 alive, nonzero not alive', async () => {
+  await t('v1.0.55 spawnInstaller live: exit 0 alive, nonzero not alive', async () => {
     const updater = require('../updater');
     const os = require('os');
     const okScript = path.join(os.tmpdir(), 'mm-fake-installer-ok.sh');
@@ -103,12 +103,12 @@ const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'
     getState: () => ({
       accounts: [{ id: 1, name: 'Inert 1', mirrorShare: true }],
       alwaysAllow: [], needsAllow: [], priorityOrder: [1],
-      engine: { live: 0, sleeping: 1, saved: 1 }, version: '1.0.54',
-      update: { status: 'up-to-date', version: null, message: 'You are up to date (v1.0.54).', lastCheckedAt: 'x', autoDownload: true, autoInstall: true, asset: { url: 'SECRET-ASSET' } },
+      engine: { live: 0, sleeping: 1, saved: 1 }, version: '1.0.55',
+      update: { status: 'up-to-date', version: null, message: 'You are up to date (v1.0.55).', lastCheckedAt: 'x', autoDownload: true, autoInstall: true, asset: { url: 'SECRET-ASSET' } },
     }),
     verifyLoginPassword: (pw) => pw === 'owner-pw',
   };
-  const srv = start(0, 'tok', actions, '1.0.54', { updateHookThrottleMs: 400 });
+  const srv = start(0, 'tok', actions, '1.0.55', { updateHookThrottleMs: 400 });
   await new Promise(r => srv.on('listening', r));
   const base = 'http://127.0.0.1:' + srv.address().port;
   try {

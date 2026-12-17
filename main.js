@@ -159,6 +159,7 @@ let engineMode = true;
 let startInTray = true;
 let idleSleepMinutes = 10; // 0 = never, else 5|10|30
 let engineNoticeShown = false;
+let trayDefaultV55 = false; // v1.0.55 owner: desktop tray-only by default
 let autoApprovePaused = false;
 let tray = null;
 let quitting = false;
@@ -1384,6 +1385,13 @@ function applyStateObject(s) {
   if (typeof s.startInTray === 'boolean') startInTray = s.startInTray;
   if ([0, 5, 10, 30].includes(s.idleSleepMinutes)) idleSleepMinutes = s.idleSleepMinutes;
   if (typeof s.engineNoticeShown === 'boolean') engineNoticeShown = s.engineNoticeShown;
+  if (typeof s.trayDefaultV55 === 'boolean') trayDefaultV55 = s.trayDefaultV55;
+  // v1.0.55 owner final: desktop UI not used — EXE is terminal/engine,
+  // main use browser/mobile. One-time migration: engine + start hidden
+  // in tray after login ON (saved OFF from older builds superseded);
+  // tray Open is the only way the desktop window appears. Engine,
+  // auto-approve and sync keep running hidden.
+  if (!trayDefaultV55) { trayDefaultV55 = true; engineMode = true; startInTray = true; }
   if (s.accountTiers && typeof s.accountTiers === 'object') {
     accountTiers = {};
     for (const [k, v] of Object.entries(s.accountTiers)) {
@@ -1430,7 +1438,7 @@ function saveState() {
       language, layout, pinnedSets, priorityMode, priorityOrder,
       autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, instantUiUpdates, advancedMode, companionEnabled, companionLan, companionTestMode, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
       mirrorShareOff: [...mirrorShareOff], mirrorSeen: historyStore.serializeSeen(),
-      engineMode, startInTray, idleSleepMinutes, engineNoticeShown,
+      engineMode, startInTray, idleSleepMinutes, engineNoticeShown, trayDefaultV55,
       accountTiers, lowTierHours, tierLastSyncAt,
       nextAccountIdFloor,
     }, null, 2);
@@ -8223,11 +8231,10 @@ function startCompanion(portTry) {
         if (!acc) return null;
         acc.needsLogin = true; saveAccounts();
         focusedId = acc.id;
-        if (win && !win.isDestroyed()) { win.show(); win.focus(); }
-        layoutViews(); pushState();
+        layoutViews(); pushState(); // v1.0.55: no desktop pop-up; open from tray to complete login
         ensureViewLoaded(acc.id, 'mirror add-account login').catch(() => {});
         logEvent('mirror', acc.id, `${acc.name} added from phone/browser — complete Muse login on this computer tile`);
-        notify('Muse Multi', `New account ${acc.name}: complete its Muse login in this window.`);
+        notify('Muse Multi', `New account ${acc.name}: open Muse Multi from the tray to complete its Muse login.`);
         return { id: acc.id, name: acc.name, profileId: mirrorProfileId(acc.id), needsLogin: true };
       },
       message: async (id, text) => sendMessageInTile(id, text),

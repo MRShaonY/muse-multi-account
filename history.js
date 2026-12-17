@@ -878,7 +878,7 @@ class HistoryStore {
     if (!e) {
       e = { messages: [], connected: false, reason: 'history-not-loaded', strategy: 'none',
         counts: {}, threadKey: 'main', updatedAt: 0, preview: null, previewAt: null,
-        previewKey: null, everConnected: false, baselineDone: false, seenKeys: [] };
+        previewKey: null, everConnected: false, baselineDone: false, seenKeys: [], firstSeen: {} };
       this.byProfile.set(profileId, e);
     }
     return e;
@@ -898,7 +898,16 @@ class HistoryStore {
       return this.snapshot(profileId);
     }
     e.connected = true; e.reason = null; e.everConnected = true;
-    e.messages = extraction.messages;
+    // v1.0.55: every message carries a time. Extracted timestamp wins;
+    // otherwise host first-seen time (when this message first appeared
+    // in an extraction), persisted as hash->time only (no text).
+    e.messages = extraction.messages.map(m => {
+      const key = messageKey(m);
+      if (!e.firstSeen[key]) e.firstSeen[key] = m.at || at;
+      return { ...m, at: m.at || e.firstSeen[key] };
+    });
+    const keep = new Set(e.messages.map(messageKey));
+    for (const k of Object.keys(e.firstSeen)) if (!keep.has(k) && Object.keys(e.firstSeen).length > 400) delete e.firstSeen[k];
     const latest = e.messages[e.messages.length - 1] || null;
     if (latest) {
       const key = messageKey(latest);
@@ -964,8 +973,10 @@ class HistoryStore {
       historyConnected: snap.historyConnected,
       historyReason: snap.historyReason,
       threadKey: e.threadKey,
+      syncedAt: e.updatedAt || null,
       messages: e.connected ? e.messages.map(m => ({
-        from: m.role === 'user' ? 'me' : 'them', role: m.role, text: m.text, at: m.at,
+        from: m.role === 'user' ? 'me' : 'them', role: m.role, text: m.text,
+        at: m.at || e.firstSeen[messageKey(m)] || e.updatedAt || null,
       })) : [],
     };
   }
@@ -979,7 +990,8 @@ class HistoryStore {
     // first fetch report every assistant message unread (Hermes: 24).
     const out = {};
     for (const [pid, e] of this.byProfile) {
-      if (e.baselineDone) out[pid] = { baseline: true, keys: e.seenKeys.slice(-200) };
+      if (e.baselineDone) out[pid] = { baseline: true, keys: e.seenKeys.slice(-200),
+        firstSeen: Object.fromEntries(Object.entries(e.firstSeen || {}).slice(-400)) };
     }
     return out;
   }
@@ -996,6 +1008,11 @@ class HistoryStore {
       // unread 0. New format carries baseline:true even when empty
       // (mark-seen on an empty chat), so later arrivals still count.
       e.baselineDone = Array.isArray(v) ? e.seenKeys.length > 0 : !!v.baseline;
+      if (v && v.firstSeen && typeof v.firstSeen === 'object') {
+        for (const [k, t] of Object.entries(v.firstSeen).slice(0, 400)) {
+          if (/^[0-9a-f]{16}$/.test(k) && Number.isFinite(Number(t)) && Number(t) > 0) e.firstSeen[k] = Number(t);
+        }
+      }
     }
   }
 }

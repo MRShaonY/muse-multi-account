@@ -30,14 +30,14 @@ const now = () => Date.now();
 function pageHtml(port, token, version) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Muse Multi${version ? ' — v' + esc(version) : ''} — Live Companion</title><style>
-body{font-family:Segoe UI,system-ui,sans-serif;background:#0f1115;color:#e5e7eb;margin:0;padding:16px}
-h1{font-size:20px}h1 span{color:#7c5cff}.card{background:#171a21;border:1px solid #262b36;border-radius:10px;padding:12px;margin:10px 0}
-.acc{display:flex;align-items:center;gap:10px;padding:10px;border:1px solid #262b36;border-radius:8px;margin:6px 0;background:#1f232e}
+body{font-family:Segoe UI,system-ui,sans-serif;background:#faf6ef;color:#2d2a26;margin:0;padding:16px}
+h1{font-size:20px}h1 span{color:#c96f4a}.card{background:#fffdf8;border:1px solid #e8ddcb;border-radius:10px;padding:12px;margin:10px 0}
+.acc{display:flex;align-items:center;gap:10px;padding:10px;border:1px solid #e8ddcb;border-radius:8px;margin:6px 0;background:#f5eee1}
 .acc .nm{flex:1}.dot{width:10px;height:10px;border-radius:50%}
-button{background:#7c5cff;color:#fff;border:0;padding:8px 12px;border-radius:8px;font-weight:600;cursor:pointer}
-button.ghost{background:#262b38}.on{color:#22c55e;font-weight:700}.off{color:#9ca3af}
-input,select{background:#0f1115;color:#e5e7eb;border:1px solid #333;border-radius:8px;padding:8px;width:100%}
-.allow{border-color:#f59e0b;background:#3a2a0a}
+button{background:#c96f4a;color:#fff;border:0;padding:8px 12px;border-radius:8px;font-weight:600;cursor:pointer}
+button.ghost{background:#f0e6d6}.on{color:#22c55e;font-weight:700}.off{color:#7a7264}
+input,select{background:#faf6ef;color:#2d2a26;border:1px solid #ddd0ba;border-radius:8px;padding:8px;width:100%}
+.allow{border-color:#f59e0b;background:#fdf0d5}
 </style></head><body>
 <h1>Muse <span>Multi</span>${version ? ' v' + esc(version) : ''} — Live Companion</h1>
 <p>Connected to your home PC. Work runs on the PC — this page only shows and controls it.
@@ -61,12 +61,12 @@ function render(s){const g=document.getElementById('grid');g.innerHTML='';s.acco
 // short (2h) and kept in sessionStorage only — closing tab/app re-asks.
 function landingHtml(version) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Muse Multi</title><style>body{font-family:system-ui,Segoe UI,sans-serif;background:#0f1115;color:#e5e7eb;margin:0;display:flex;min-height:100vh;align-items:center;justify-content:center}
-.card{background:#171a21;border:1px solid #262b36;border-radius:16px;padding:28px;max-width:380px;width:92%}
-h1{margin:0 0 6px}h1 span{color:#7c5cff}.hint{color:#9ca3af;font-size:14px}
-input{width:100%;box-sizing:border-box;background:#0f1115;color:#e5e7eb;border:1px solid #333;border-radius:8px;padding:12px;margin:10px 0}
-button{width:100%;background:#7c5cff;color:#fff;border:0;padding:12px;border-radius:8px;font-weight:700;cursor:pointer}
-.err{color:#f87171;min-height:20px}</style></head><body><div class="card">
+<title>Muse Multi</title><style>body{font-family:system-ui,Segoe UI,sans-serif;background:#faf6ef;color:#2d2a26;margin:0;display:flex;min-height:100vh;align-items:center;justify-content:center}
+.card{background:#fffdf8;border:1px solid #e8ddcb;border-radius:16px;padding:28px;max-width:380px;width:92%}
+h1{margin:0 0 6px}h1 span{color:#c96f4a}.hint{color:#7a7264;font-size:14px}
+input{width:100%;box-sizing:border-box;background:#faf6ef;color:#2d2a26;border:1px solid #ddd0ba;border-radius:8px;padding:12px;margin:10px 0}
+button{width:100%;background:#c96f4a;color:#fff;border:0;padding:12px;border-radius:8px;font-weight:700;cursor:pointer}
+.err{color:#c0392b;min-height:20px}</style></head><body><div class="card">
 <h1>Muse <span>Multi</span></h1>
 <p class="hint">musemulti.securefine.com<br>All your Muse accounts in one place. Logins stay on your computer; this page is only the mirror.</p>
 <p class="hint">Enter your Muse Multi password to continue. / আপনার Muse Multi পাসওয়ার্ড দিন।</p>
@@ -91,50 +91,50 @@ document.getElementById('pw').addEventListener('keydown',function(e){if(e.key===
 function mirrorHtml(version) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Muse Multi — Chats</title><style>
-*{box-sizing:border-box}html,body{height:100%}body{font-family:system-ui,Segoe UI,sans-serif;background:#0f1115;color:#e5e7eb;margin:0;display:flex;flex-direction:column}
-header{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid #262b36}
-header h1{font-size:18px;margin:0;flex:1}header h1 span{color:#7c5cff}
-button{background:#7c5cff;color:#fff;border:0;padding:9px 12px;border-radius:8px;font-weight:600;cursor:pointer;min-height:40px}
-button.ghost{background:#262b38}button.small{padding:6px 9px;min-height:34px}button:disabled{opacity:.45;cursor:default}
-input,textarea{background:#171a21;color:#e5e7eb;border:1px solid #333;border-radius:8px;padding:10px;width:100%}
-label{font-size:13px;color:#9ca3af}.hint{font-size:13px;color:#9ca3af}.err{color:#f87171}
-.card{background:#171a21;border:1px solid #262b36;border-radius:12px;padding:12px;margin:12px}
-#offlineBox{margin:10px 14px 0;border:1px solid #f59e0b;border-radius:12px;padding:10px 12px;background:#2a2008}
-#tabs{display:flex;gap:6px;padding:8px 14px;border-bottom:1px solid #262b36}
-#tabs button{flex:1;background:#1f232e}#tabs button.active{background:#7c5cff}
+*{box-sizing:border-box}html,body{height:100%}body{font-family:system-ui,Segoe UI,sans-serif;background:#faf6ef;color:#2d2a26;margin:0;display:flex;flex-direction:column}
+header{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid #e8ddcb}
+header h1{font-size:19px;margin:0;flex:1;font-family:Georgia,'Times New Roman',serif;letter-spacing:.2px}header h1 span{color:#c96f4a}
+button{background:#c96f4a;color:#fff;border:0;padding:9px 12px;border-radius:10px;font-weight:600;cursor:pointer;min-height:40px}
+button.ghost{background:#f0e6d6}button.small{padding:6px 9px;min-height:34px}button:disabled{opacity:.45;cursor:default}
+input,textarea{background:#fffdf8;color:#2d2a26;border:1px solid #ddd0ba;border-radius:8px;padding:10px;width:100%}
+label{font-size:13px;color:#7a7264}.hint{font-size:13px;color:#7a7264}.err{color:#c0392b}
+.card{background:#fffdf8;border:1px solid #e8ddcb;border-radius:12px;padding:12px;margin:12px}
+#offlineBox{margin:10px 14px 0;border:1px solid #f59e0b;border-radius:12px;padding:10px 12px;background:#fdf3d7}
+#tabs{display:flex;gap:6px;padding:8px 14px;border-bottom:1px solid #e8ddcb}
+#tabs button{flex:1;background:#f5eee1}#tabs button.active{background:#c96f4a}
 #app{flex:1;display:flex;min-height:0}
-#listPane{width:340px;flex:none;border-right:1px solid #262b36;display:flex;flex-direction:column;min-height:0}
+#listPane{width:340px;flex:none;border-right:1px solid #e8ddcb;display:flex;flex-direction:column;min-height:0}
 #searchBox{margin:10px;width:auto}
 #chatList{overflow-y:auto;flex:1}
-.chatRow{display:flex;gap:10px;align-items:center;padding:12px 14px;border-bottom:1px solid #1c2029;cursor:pointer;width:100%;background:none;text-align:left;border-radius:0;min-height:64px}
-.chatRow.sel{background:#1f232e}.chatRow .avatar{width:42px;height:42px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;font-weight:700;color:#fff}
+.chatRow{display:flex;gap:10px;align-items:center;padding:12px 14px;border-bottom:1px solid #efe5d3;cursor:pointer;width:100%;background:none;text-align:left;border-radius:0;min-height:64px}
+.chatRow.sel{background:#f5eee1}.chatRow .avatar{width:42px;height:42px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;font-weight:700;color:#fff}
 .chatRow .mid{flex:1;min-width:0}.chatRow .nm{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.chatRow .pv{font-size:13px;color:#9ca3af;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.chatRow .side{text-align:right;flex:none}.chatRow .tm{font-size:12px;color:#9ca3af}
+.chatRow .pv{font-size:13px;color:#7a7264;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chatRow .side{text-align:right;flex:none}.chatRow .tm{font-size:12px;color:#7a7264}
 .badge{display:inline-block;background:#22c55e;color:#04150a;font-weight:700;border-radius:10px;min-width:20px;padding:1px 6px;font-size:12px;text-align:center}
 .allowDot{color:#f59e0b;font-size:12px;font-weight:700}
 #rightPane{flex:1;display:flex;flex-direction:column;min-width:0;min-height:0}
 #chatPane,#controlsPane{flex:1;display:flex;flex-direction:column;min-height:0}
-#chatHead{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid #262b36}
+#chatHead{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid #e8ddcb}
 #chatTitle{font-weight:700;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #backBtn{display:none}
 #messages{flex:1;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:8px}
-.msg{max-width:78%;padding:9px 12px;border-radius:14px;background:#1f232e;white-space:pre-wrap;word-break:break-word}
-.msg.me{align-self:flex-end;background:#3b2a7a}.msg .st{display:block;font-size:11px;color:#c4b5fd;margin-top:4px}
-.sysNote{align-self:center;text-align:center;font-size:13px;color:#9ca3af;border:1px dashed #333;border-radius:10px;padding:10px;max-width:92%}
-#composer{display:flex;gap:8px;padding:10px;border-top:1px solid #262b36;align-items:flex-end}
+.msg{max-width:78%;padding:10px 13px;border-radius:16px;background:#fffdf8;border:1px solid #efe5d3;box-shadow:0 1px 3px rgba(120,90,50,.06);white-space:pre-wrap;word-break:break-word}
+.msg.me{align-self:flex-end;background:#f3ddcb}.msg .st{display:block;font-size:11px;color:#9a6a4f;margin-top:4px}
+.sysNote{align-self:center;text-align:center;font-size:13px;color:#7a7264;border:1px dashed #ddd0ba;border-radius:10px;padding:10px;max-width:92%}
+#composer{display:flex;gap:8px;padding:10px;border-top:1px solid #e8ddcb;align-items:flex-end}
 #composer textarea{flex:1;resize:none}
 #controlsPane{overflow-y:auto;padding:12px}
-.ctrlRow{border:1px solid #262b36;border-radius:10px;padding:12px;margin:0 0 10px;background:#171a21}
-.ctrlRow.allow{border-color:#f59e0b;background:#3a2a0a}
+.ctrlRow{border:1px solid #e8ddcb;border-radius:10px;padding:12px;margin:0 0 10px;background:#fffdf8}
+.ctrlRow.allow{border-color:#f59e0b;background:#fdf0d5}
 .row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.nm{flex:1;font-weight:600}
-.dot{width:10px;height:10px;border-radius:50%;flex:none}.on{color:#22c55e;font-weight:700}.off{color:#9ca3af}
+.dot{width:10px;height:10px;border-radius:50%;flex:none}.on{color:#22c55e;font-weight:700}.off{color:#7a7264}
 #accountsPane{flex:1;overflow-y:auto;padding:12px}
 #accGrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
-.accCard{border:1px solid #262b36;border-radius:14px;padding:14px 10px;background:#171a21;text-align:center}
-.accCard.sel{border-color:#7c5cff}.accCard .avatar{width:52px;height:52px;border-radius:50%;margin:0 auto 8px;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:20px;color:#fff}
+.accCard{border:1px solid #e8ddcb;border-radius:16px;padding:16px 10px;background:#fffdf8;text-align:center;box-shadow:0 1px 4px rgba(120,90,50,.08)}
+.accCard.sel{border-color:#c96f4a}.accCard .avatar{width:52px;height:52px;border-radius:50%;margin:0 auto 8px;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:20px;color:#fff}
 .accCard .nm{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.accCard .st{font-size:12px;color:#9ca3af;margin:4px 0 8px}.accCard button{width:100%;margin-top:6px}
+.accCard .st{font-size:12px;color:#7a7264;margin:4px 0 8px}.accCard button{width:100%;margin-top:6px}
 body.accounts-open #listPane,body.accounts-open #rightPane{display:none}
 #openStrip{display:flex;gap:6px;flex-wrap:wrap;padding:6px 14px}
 #results{font-size:13px;white-space:pre-wrap;word-break:break-word}
@@ -156,7 +156,7 @@ body.accounts-open #listPane,body.accounts-open #rightPane{display:none}
  <p class="hint"><b>Muse Multi password</b> — asked every visit. / প্রতিবার পাসওয়ার্ড লাগবে।</p>
  <input id="loginPw" type="password" autocomplete="current-password" placeholder="Muse Multi password" style="margin:4px 0 10px">
  <button onclick="loginPwGo()">Enter / ঢুকুন</button> <span id="loginErr" class="err"></span>
- <hr style="border-color:#262b36;margin:16px 0">
+ <hr style="border-color:#e8ddcb;margin:16px 0">
  <p class="hint" data-t="pairHint"></p>
  <label data-t="userId"></label><input id="uid" autocomplete="username" placeholder="your Muse Multi ID / email" style="margin:4px 0 10px">
  <label data-t="code"></label><input id="code" autocomplete="one-time-code" placeholder="XXXX-XXXX" style="text-transform:uppercase;margin:4px 0 10px">
@@ -197,8 +197,8 @@ body.accounts-open #listPane,body.accounts-open #rightPane{display:none}
  </section>
 </div>
 <script>
-var L={en:{pairHint:'Pair this device once with the code shown in Muse Multi on your laptop. After that, reopening this link reconnects — no password here, no Muse login copied. The laptop can revoke this device any time in Settings.',userId:'Muse Multi ID',code:'Pairing code (from laptop)',pair:'Pair',chats:'Chats',controls:'Controls',controlsHint:'Auto approve toggle is on each account card and here. Comment, close this device — auto approve and everything keep running from the main engine on your computer. Priority accounts rotate at intervals; low priority wakes briefly every 10/24h (set in desktop EXE) then sleeps.',comment:'Fill comment',sendToName:'Send to ',selectAccount:'Select an account',results:'Results',unpair:'Unpair this device',allow:'Allow',allowNeeded:'Allow needed!',aaOn:'Always Allow ON',aaOff:'Always Allow OFF',turnOn:'Turn ON',turnOff:'Turn OFF',connected:'Connected to laptop',offline:'Offline — will retry',priority:'Priority',search:'Search accounts',noHistory:'Chat history not connected yet. Sending from here still runs on the laptop tile; past Muse messages are not shown until that integration exists.',testHistory:'TEST sample conversation (inert fixture — not real Muse history).',pickChat:'Pick a chat on the left.',waitingHost:'Waiting for laptop…',pending:'… pending (not confirmed by laptop yet)',hostOk:'✓ host confirmed',done:'✓✓ done on laptop',failed:'! failed',filled:'✓ filled in laptop composer (not sent)',refresh:'Refresh',emptyChat:'No messages yet in this chat.',stalePreview:'last known preview',reasonTileAsleep:'Tile is asleep on the laptop — open the chat to wake it and load history.',reasonLoggedOut:'This Muse is logged out on the laptop — sign in there to load history.',reasonNotLoaded:'Chat history not loaded yet on the laptop tile.',reasonExtraction:'Chat history could not be read from the laptop tile yet.',updateApp:'Update app',updateChecking:'Checking for app update…',updateInAppOnly:'Open this page inside the Muse Multi Mirror app to update the app.',live:'live',sleeping:'sleeping',saved:'saved',budgetFull:'Live limit full — close another account first.',accounts:'Accounts',accountsHint:'All your Muse accounts in one place, like Clone Master. Tap Open to use one; tick 2–5 and Open selected to keep them live together. Auto approve is on each card. Logins stay on your computer.',open:'Open',openSelected:'Open selected',autoApprove:'Auto approve',maxFive:'Choose at most 5 accounts.',addAccount:'+ Add account',addTen:'+ Add 10',needsLogin:'Needs login on computer',addGuide:'Step 1 done: account created on your computer. Step 2: complete its Muse login in the main EXE tile now open there. Then it appears here automatically — no Muse login on this device.'},
-bn:{pairHint:'ল্যাপটপের Muse Multi-তে দেখানো কোড দিয়ে এই ডিভাইসটি একবার পেয়ার করুন। তারপর এই লিংক খুললেই আবার সংযুক্ত হবে — এখানে পাসওয়ার্ড লাগে না, Muse লগইন কপি হয় না। ল্যাপটপ থেকে Settings-এ যেকোনো সময় এই ডিভাইস বাতিল করা যাবে।',userId:'Muse Multi ID',code:'পেয়ারিং কোড (ল্যাপটপ থেকে)',pair:'পেয়ার করুন',chats:'চ্যাট',controls:'কন্ট্রোল',controlsHint:'Auto Allow শুধু এখানেই — চ্যাটের ভেতরে কখনো নয়। ল্যাপটপ নিশ্চিত করলেই পরিবর্তন কার্যকর হবে।',comment:'কমেন্ট বসান',sendToName:'পাঠান: ',selectAccount:'একটি অ্যাকাউন্ট বাছুন',results:'ফলাফল',unpair:'এই ডিভাইস আনপেয়ার করুন',allow:'Allow',allowNeeded:'Allow দরকার!',aaOn:'Always Allow চালু',aaOff:'Always Allow বন্ধ',turnOn:'চালু করুন',turnOff:'বন্ধ করুন',connected:'ল্যাপটপে সংযুক্ত',offline:'অফলাইন — আবার চেষ্টা হবে',priority:'Priority',search:'অ্যাকাউন্ট খুঁজুন',noHistory:'চ্যাটের পুরোনো মেসেজ এখনো সংযুক্ত হয়নি। এখান থেকে পাঠালে ল্যাপটপের টাইলেই চলবে; আগের Muse মেসেজ দেখানো হবে না যতক্ষণ না সেই সংযোগ তৈরি হয়।',testHistory:'TEST নমুনা কথোপকথন (নিষ্ক্রিয় ফিক্সচার — আসল Muse ইতিহাস নয়)।',pickChat:'বাম থেকে একটি চ্যাট বাছুন।',waitingHost:'ল্যাপটপের অপেক্ষায়…',pending:'… অপেক্ষমাণ (ল্যাপটপ এখনো নিশ্চিত করেনি)',hostOk:'✓ ল্যাপটপ নিশ্চিত করেছে',done:'✓✓ ল্যাপটপে সম্পন্ন',failed:'! ব্যর্থ',filled:'✓ ল্যাপটপের কম্পোজারে বসানো হয়েছে (পাঠানো হয়নি)',refresh:'রিফ্রেশ',emptyChat:'এই চ্যাটে এখনো কোনো মেসেজ নেই।',stalePreview:'সর্বশেষ জানা প্রিভিউ',reasonTileAsleep:'ল্যাপটপে টাইলটি ঘুমন্ত — চ্যাট খুললে জাগবে ও ইতিহাস আসবে।',reasonLoggedOut:'ল্যাপটপে এই Muse লগআউট — সেখানে সাইন ইন করলে ইতিহাস আসবে।',reasonNotLoaded:'ল্যাপটপের টাইলে চ্যাটের ইতিহাস এখনো লোড হয়নি।',reasonExtraction:'ল্যাপটপের টাইল থেকে চ্যাটের ইতিহাস এখনো পড়া যায়নি।',updateApp:'অ্যাপ আপডেট',updateChecking:'অ্যাপ আপডেট যাচাই হচ্ছে…',updateInAppOnly:'অ্যাপ আপডেট করতে এই পেজটি Muse Multi Mirror অ্যাপের ভেতরে খুলুন।',live:'চালু',sleeping:'ঘুমন্ত',saved:'সংরক্ষিত',budgetFull:'চালু সীমা পূর্ণ — আগে অন্য অ্যাকাউন্ট বন্ধ করুন।',accounts:'অ্যাকাউন্ট',accountsHint:'সব Muse অ্যাকাউন্ট এক জায়গায়, Clone Master-এর মতো। একটা ব্যবহার করতে Open চাপুন; ২–৫টা টিক দিয়ে Open selected চাপলে একসাথে চালু থাকবে। প্রতিটি কার্ডে Auto approve আছে। লগইন আপনার কম্পিউটারেই থাকে।',open:'খুলুন',openSelected:'নির্বাচিত খুলুন',autoApprove:'Auto approve',maxFive:'সর্বোচ্চ ৫টা অ্যাকাউন্ট বাছুন।',addAccount:'+ অ্যাকাউন্ট যোগ করুন',addTen:'+ ১০টা যোগ করুন',needsLogin:'কম্পিউটারে লগইন দরকার',addGuide:'ধাপ ১ শেষ: অ্যাকাউন্ট আপনার কম্পিউটারে তৈরি হয়েছে। ধাপ ২: সেখানে খোলা main EXE টাইলে Muse লগইন শেষ করুন। তারপর এখানে নিজে থেকেই আসবে — এই ডিভাইসে Muse লগইন লাগবে না।'}};
+var L={en:{pairHint:'Pair this device once with the code shown in Muse Multi on your laptop. After that, reopening this link reconnects — no password here, no Muse login copied. The laptop can revoke this device any time in Settings.',userId:'Muse Multi ID',code:'Pairing code (from laptop)',pair:'Pair',chats:'Chats',controls:'Controls',controlsHint:'Auto approve toggle is on each account card and here. Comment, close this device — auto approve and everything keep running from the main engine on your computer. Priority accounts rotate at intervals; low priority wakes briefly every 10/24h (set in desktop EXE) then sleeps.',comment:'Fill comment',sendToName:'Send to ',selectAccount:'Select an account',results:'Results',unpair:'Unpair this device',allow:'Allow',allowNeeded:'Allow needed!',aaOn:'Always Allow ON',aaOff:'Always Allow OFF',turnOn:'Turn ON',turnOff:'Turn OFF',connected:'Connected to laptop',offline:'Offline — will retry',priority:'Priority',search:'Search accounts',noHistory:'Chat history not connected yet. Sending from here still runs on the laptop tile; past Muse messages are not shown until that integration exists.',testHistory:'TEST sample conversation (inert fixture — not real Muse history).',pickChat:'Pick a chat on the left.',waitingHost:'Waiting for laptop…',pending:'… pending (not confirmed by laptop yet)',hostOk:'✓ host confirmed',done:'✓✓ done on laptop',failed:'! failed',filled:'✓ filled in laptop composer (not sent)',refresh:'Refresh',liveSync:'Live sync',updated:'updated',syncing:'syncing…',emptyChat:'No messages yet in this chat.',stalePreview:'last known preview',reasonTileAsleep:'Tile is asleep on the laptop — open the chat to wake it and load history.',reasonLoggedOut:'This Muse is logged out on the laptop — sign in there to load history.',reasonNotLoaded:'Chat history not loaded yet on the laptop tile.',reasonExtraction:'Chat history could not be read from the laptop tile yet.',updateApp:'Update app',updateChecking:'Checking for app update…',updateInAppOnly:'Open this page inside the Muse Multi Mirror app to update the app.',live:'live',sleeping:'sleeping',saved:'saved',budgetFull:'Live limit full — close another account first.',accounts:'Accounts',accountsHint:'All your Muse accounts in one place, like Clone Master. Tap Open to use one; tick 2–5 and Open selected to keep them live together. Auto approve is on each card. Logins stay on your computer.',open:'Open',openSelected:'Open selected',autoApprove:'Auto approve',maxFive:'Choose at most 5 accounts.',addAccount:'+ Add account',addTen:'+ Add 10',needsLogin:'Needs login on computer',addGuide:'Step 1 done: account created on your computer. Step 2: complete its Muse login in the main EXE tile now open there. Then it appears here automatically — no Muse login on this device.'},
+bn:{pairHint:'ল্যাপটপের Muse Multi-তে দেখানো কোড দিয়ে এই ডিভাইসটি একবার পেয়ার করুন। তারপর এই লিংক খুললেই আবার সংযুক্ত হবে — এখানে পাসওয়ার্ড লাগে না, Muse লগইন কপি হয় না। ল্যাপটপ থেকে Settings-এ যেকোনো সময় এই ডিভাইস বাতিল করা যাবে।',userId:'Muse Multi ID',code:'পেয়ারিং কোড (ল্যাপটপ থেকে)',pair:'পেয়ার করুন',chats:'চ্যাট',controls:'কন্ট্রোল',controlsHint:'Auto Allow শুধু এখানেই — চ্যাটের ভেতরে কখনো নয়। ল্যাপটপ নিশ্চিত করলেই পরিবর্তন কার্যকর হবে।',comment:'কমেন্ট বসান',sendToName:'পাঠান: ',selectAccount:'একটি অ্যাকাউন্ট বাছুন',results:'ফলাফল',unpair:'এই ডিভাইস আনপেয়ার করুন',allow:'Allow',allowNeeded:'Allow দরকার!',aaOn:'Always Allow চালু',aaOff:'Always Allow বন্ধ',turnOn:'চালু করুন',turnOff:'বন্ধ করুন',connected:'ল্যাপটপে সংযুক্ত',offline:'অফলাইন — আবার চেষ্টা হবে',priority:'Priority',search:'অ্যাকাউন্ট খুঁজুন',noHistory:'চ্যাটের পুরোনো মেসেজ এখনো সংযুক্ত হয়নি। এখান থেকে পাঠালে ল্যাপটপের টাইলেই চলবে; আগের Muse মেসেজ দেখানো হবে না যতক্ষণ না সেই সংযোগ তৈরি হয়।',testHistory:'TEST নমুনা কথোপকথন (নিষ্ক্রিয় ফিক্সচার — আসল Muse ইতিহাস নয়)।',pickChat:'বাম থেকে একটি চ্যাট বাছুন।',waitingHost:'ল্যাপটপের অপেক্ষায়…',pending:'… অপেক্ষমাণ (ল্যাপটপ এখনো নিশ্চিত করেনি)',hostOk:'✓ ল্যাপটপ নিশ্চিত করেছে',done:'✓✓ ল্যাপটপে সম্পন্ন',failed:'! ব্যর্থ',filled:'✓ ল্যাপটপের কম্পোজারে বসানো হয়েছে (পাঠানো হয়নি)',refresh:'রিফ্রেশ',liveSync:'লাইভ সিঙ্ক',updated:'আপডেট',syncing:'সিঙ্ক হচ্ছে…',emptyChat:'এই চ্যাটে এখনো কোনো মেসেজ নেই।',stalePreview:'সর্বশেষ জানা প্রিভিউ',reasonTileAsleep:'ল্যাপটপে টাইলটি ঘুমন্ত — চ্যাট খুললে জাগবে ও ইতিহাস আসবে।',reasonLoggedOut:'ল্যাপটপে এই Muse লগআউট — সেখানে সাইন ইন করলে ইতিহাস আসবে।',reasonNotLoaded:'ল্যাপটপের টাইলে চ্যাটের ইতিহাস এখনো লোড হয়নি।',reasonExtraction:'ল্যাপটপের টাইল থেকে চ্যাটের ইতিহাস এখনো পড়া যায়নি।',updateApp:'অ্যাপ আপডেট',updateChecking:'অ্যাপ আপডেট যাচাই হচ্ছে…',updateInAppOnly:'অ্যাপ আপডেট করতে এই পেজটি Muse Multi Mirror অ্যাপের ভেতরে খুলুন।',live:'চালু',sleeping:'ঘুমন্ত',saved:'সংরক্ষিত',budgetFull:'চালু সীমা পূর্ণ — আগে অন্য অ্যাকাউন্ট বন্ধ করুন।',accounts:'অ্যাকাউন্ট',accountsHint:'সব Muse অ্যাকাউন্ট এক জায়গায়, Clone Master-এর মতো। একটা ব্যবহার করতে Open চাপুন; ২–৫টা টিক দিয়ে Open selected চাপলে একসাথে চালু থাকবে। প্রতিটি কার্ডে Auto approve আছে। লগইন আপনার কম্পিউটারেই থাকে।',open:'খুলুন',openSelected:'নির্বাচিত খুলুন',autoApprove:'Auto approve',maxFive:'সর্বোচ্চ ৫টা অ্যাকাউন্ট বাছুন।',addAccount:'+ অ্যাকাউন্ট যোগ করুন',addTen:'+ ১০টা যোগ করুন',needsLogin:'কম্পিউটারে লগইন দরকার',addGuide:'ধাপ ১ শেষ: অ্যাকাউন্ট আপনার কম্পিউটারে তৈরি হয়েছে। ধাপ ২: সেখানে খোলা main EXE টাইলে Muse লগইন শেষ করুন। তারপর এখানে নিজে থেকেই আসবে — এই ডিভাইসে Muse লগইন লাগবে না।'}};
 var lang=localStorage.getItem('mm-lang')||'en';
 function t(k){return (L[lang]&&L[lang][k])||L.en[k]||k;}
 function escHtml(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
@@ -207,6 +207,7 @@ function setLang(x){lang=x;localStorage.setItem('mm-lang',x);
  var sb=document.getElementById('searchBox');if(sb)sb.placeholder=t('search');
  if(lastState)render(lastState);}
 var S=sessionStorage.getItem('mm-session')||'',lastState=null,pollTimer=null,stateHash='';
+var threadTimer=null,threadHash={},threadSyncedAt={},threadSyncing=false; // v1.0.55 live sync
 var activeTab='accounts',searchQuery='',threadCache={},pendingControls={};
 var openLeaseProfile='',inventoryInfo=null;var openSet=[];try{openSet=JSON.parse(localStorage.getItem('mm-open-set')||'[]').slice(0,5);}catch(e){openSet=[];} // v1.0.49 real client lease (Android WebView + Chrome share this page)
 // Recipient/thread = STABLE profileId, persisted across reorder, layout
@@ -279,8 +280,10 @@ function onSearch(v){searchQuery=String(v||'').toLowerCase();if(lastState)render
 function onDraftInput(){if(!selectedProfile)return;
  drafts[selectedProfile]=document.getElementById('msg').value;saveDrafts();}
 function fmtTime(ts){if(!ts)return '';var d=new Date(ts),nowD=new Date();
- if(d.toDateString()===nowD.toDateString())return d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});
- return d.toLocaleDateString([],{day:'numeric',month:'short'});}
+ var hm=d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});
+ if(d.toDateString()===nowD.toDateString())return hm;
+ return d.toLocaleDateString([],{day:'numeric',month:'short'})+' '+hm;}
+function fmtClock(ts){if(!ts)return '';return new Date(ts).toLocaleTimeString([],{hour:'numeric',minute:'2-digit',second:'2-digit'});}
 function api(p,m,b,extraHeaders){var h={'x-mirror-session':S,'content-type':'application/json'};
  if(extraHeaders)for(var k in extraHeaders)h[k]=extraHeaders[k];
  return fetch(p,{method:m||'GET',headers:h,body:b?JSON.stringify(b):undefined})
@@ -300,7 +303,13 @@ function pair(){dismissKeyboard();document.getElementById('pairBox').scrollIntoV
 function unpair(){closeLease();api('/api/mirror/revoke','POST',{}).finally(function(){S='';sessionStorage.removeItem('mm-session');location.href='/';});}
 function start(){document.getElementById('pairBox').style.display='none';
  document.getElementById('tabs').style.display='';document.getElementById('app').style.display='';
- showTab('accounts');resendPending();loadInventory();refresh();if(pollTimer)clearInterval(pollTimer);pollTimer=setInterval(refresh,3000);}
+ showTab('accounts');resendPending();loadInventory();refresh();if(pollTimer)clearInterval(pollTimer);pollTimer=setInterval(refresh,3000);
+ // v1.0.55 live sync: while a chat is open, re-fetch its thread every
+ // 6s (host re-extracts, throttled/coalesced) so replies appear with
+ // no manual Refresh. Hidden tab skips; visible again syncs at once.
+ if(threadTimer)clearInterval(threadTimer);
+ threadTimer=setInterval(function(){if(activeTab==='chats'&&selectedProfile&&!document.hidden)loadThread(selectedProfile,false,true);},6000);
+ if(document.addEventListener)document.addEventListener('visibilitychange',function(){if(!document.hidden&&activeTab==='chats'&&selectedProfile)loadThread(selectedProfile,false,true);});}
 function showOffline(){document.getElementById('conn').textContent=t('offline');
  document.getElementById('offlineBox').style.display='';
  var n=outbox.filter(function(o){return o.status==='pending';}).length;
@@ -319,12 +328,17 @@ function reasonText(a){var r=(a&&a.historyReason)||'history-not-loaded';
 // History is fetched per-thread on open (not in every idle poll). Opening
 // a conversation is the explicit mark-seen action: badge clears only
 // after the laptop host ack, never optimistically.
-function loadThread(pid,markSeen){api('/api/mirror/thread?profileId='+encodeURIComponent(pid))
- .then(function(j){if(j.error)return;threadCache[pid]=j;
-  if(lastState)renderChat(lastState);
+function loadThread(pid,markSeen,silent){if(silent&&threadSyncing)return;threadSyncing=true;
+ if(lastState&&pid===selectedProfile)renderChat(lastState);
+ api('/api/mirror/thread?profileId='+encodeURIComponent(pid))
+ .then(function(j){threadSyncing=false;if(j.error)return;
+  var h=JSON.stringify(j.messages||[])+'|'+j.historyConnected+'|'+(j.historyReason||'');
+  var changed=threadHash[pid]!==h;threadHash[pid]=h;
+  threadSyncedAt[pid]=j.syncedAt||Date.now();threadCache[pid]=j;
+  if(lastState&&(changed||pid===selectedProfile))renderChat(lastState);
   if(markSeen)api('/api/mirror/seen','POST',{profileId:pid})
    .then(function(ack){if(ack&&ack.ok){stateHash='';refresh();}}).catch(function(){});
- }).catch(function(){});}
+ }).catch(function(){threadSyncing=false;});}
 function refreshThread(){if(selectedProfile)loadThread(selectedProfile,true);}
 // v1.0.43 Android self-update: bridge exists only inside the APK.
 function checkAppUpdate(){var n=document.getElementById('updateNote');
@@ -342,7 +356,7 @@ function renderAccounts(s){if(!s)return;var g=document.getElementById('accGrid')
  var html='';
  (s.accounts||[]).forEach(function(a){var pid=profileIdOf(a);var pend=!!pendingControls[pid];
   html+='<div class="accCard'+(openSet.indexOf(pid)>=0?' sel':'')+'">'
-   +'<div class="avatar" style="background:'+escHtml(a.color||'#7c5cff')+'">'+escHtml((a.name||'?').slice(0,1).toUpperCase())+'</div>'
+   +'<div class="avatar" style="background:'+escHtml(a.color||'#c96f4a')+'">'+escHtml((a.name||'?').slice(0,1).toUpperCase())+'</div>'
    +'<div class="nm">'+escHtml(a.name)+'</div>'
    +'<div class="st">'+(a.viewStatus==='live'?'\u25cf '+escHtml(t('live')):'\u25cb '+escHtml(t('sleeping')))
    +(a.needsAllow?' \u00b7 '+escHtml(t('allowNeeded')):'')+(a.needsLogin?' \u00b7 <b>'+escHtml(t('needsLogin'))+'</b>':'')+'</div>'
@@ -377,7 +391,7 @@ function renderList(s){var g=document.getElementById('chatList');var html='';
   var pv=a.preview!=null?a.preview+(a.previewStale?' ('+t('stalePreview')+')':'')
    :(a.historyConnected?t('emptyChat'):reasonText(a));
   html+='<button class="chatRow'+(pid===selectedProfile?' sel':'')+'" data-pid="'+escHtml(pid)+'">'
-   +'<span class="avatar" style="background:'+escHtml(a.color||'#7c5cff')+'">'+escHtml((a.name||'?').slice(0,1).toUpperCase())+'</span>'
+   +'<span class="avatar" style="background:'+escHtml(a.color||'#c96f4a')+'">'+escHtml((a.name||'?').slice(0,1).toUpperCase())+'</span>'
    +'<span class="mid"><span class="nm">'+escHtml(a.name)+'</span>'
    +(a.needsAllow?' <span class="allowDot">● '+escHtml(t('allowNeeded'))+'</span>':'')
    +'<div class="pv">'+(a.viewStatus==='live'?'● '+escHtml(t('live'))+(a.openClients>1?' ('+a.openClients+')':''):'○ '+escHtml(t('sleeping')))+' · '+escHtml(pv)+'</div></span>'
@@ -394,7 +408,9 @@ function renderChat(s){var a=selectedAccount();var title=document.getElementById
   box.innerHTML='<div class="sysNote">'+escHtml(t('pickChat'))+'</div>';
   msgEl.disabled=true;document.getElementById('commentBtn').disabled=true;
   var b0=document.getElementById('sendBtn');b0.disabled=true;b0.textContent=t('selectAccount');return;}
- title.textContent=a.name;sub.textContent=(s.testMode?'TEST · ':'')+(a.viewStatus==='live'?t('live'):t('sleeping'))+(a.openClients>1?' ('+a.openClients+')':'');
+ title.textContent=a.name;
+ var syncTxt=threadSyncing?t('syncing'):(threadSyncedAt[selectedProfile]?t('liveSync')+' · '+t('updated')+' '+fmtClock(threadSyncedAt[selectedProfile]):t('liveSync'));
+ sub.textContent=(s.testMode?'TEST · ':'')+(a.viewStatus==='live'?t('live'):t('sleeping'))+(a.openClients>1?' ('+a.openClients+')':'')+' · '+syncTxt;
  var html='';var th=threadCache[selectedProfile];
  if(s.testMode)html+='<div class="sysNote">'+escHtml(t('testHistory'))+'</div>';
  else if(!a.historyConnected)html+='<div class="sysNote">'+escHtml(reasonText(a))+'</div>';
@@ -403,9 +419,15 @@ function renderChat(s){var a=selectedAccount();var title=document.getElementById
  if(th&&th.messages)th.messages.forEach(function(m){
   html+='<div class="msg'+(m.from==='me'?' me':'')+'">'+escHtml(m.text)
    +'<span class="st">'+escHtml(fmtTime(m.at))+'</span></div>';});
- outbox.filter(function(o){return o.profileId===selectedProfile;}).forEach(function(o){
-  html+='<div class="msg me">'+escHtml(o.text)+'<span class="st">'+escHtml(deliveryLabel(o))+'</span></div>';});
- box.innerHTML=html;box.scrollTop=box.scrollHeight;
+ var threadTexts={};if(th&&th.messages)th.messages.forEach(function(m){if(m.from==='me')threadTexts[m.text]=1;});
+ outbox.filter(function(o){return o.profileId===selectedProfile;})
+  .filter(function(o){return !(o.status==='done'&&threadTexts[o.text]);})
+  .forEach(function(o){
+  html+='<div class="msg me">'+escHtml(o.text)+'<span class="st">'
+   +escHtml(fmtTime(o.doneAt||o.at))+' · '+escHtml(deliveryLabel(o))+'</span></div>';});
+ var nearBottom=box.scrollHeight-box.scrollTop-box.clientHeight<120;
+ var prevTop=box.scrollTop;box.innerHTML=html;
+ box.scrollTop=nearBottom?box.scrollHeight:prevTop;
  /* Draft + recipient survive layout/reorder/restart; never overwrite a
     draft the user is typing in another thread. */
  if(document.activeElement!==msgEl)msgEl.value=drafts[selectedProfile]||'';
@@ -421,7 +443,7 @@ function renderControls(s){var g=document.getElementById('controlsList');var htm
   +'<button class="ghost small" data-bulk="10">Top 10 = Auto-approve</button></div></div>';
  (s.accounts||[]).forEach(function(a){var pid=profileIdOf(a);var pend=!!pendingControls[pid];
   html+='<div class="ctrlRow'+(a.needsAllow?' allow':'')+'"><div class="row">'
-   +'<span class="dot" style="background:'+escHtml(a.color||'#7c5cff')+'"></span>'
+   +'<span class="dot" style="background:'+escHtml(a.color||'#c96f4a')+'"></span>'
    +'<span class="nm">'+escHtml(a.name)+(a.needsAllow?' — '+escHtml(t('allowNeeded')):'')+'</span>'
    +'<span class="hint">'+escHtml(t('priority'))+' '+(a.priority+1)+'</span></div>'
    +'<div class="row" style="margin-top:8px"><span class="'+(a.alwaysAllow?'on':'off')+'">'
@@ -470,9 +492,11 @@ function deliverOutbox(o){var a=(lastState&&lastState.accounts||[]).find(functio
   if(j.error){o.status='error';}
   else{o.status='host-confirmed';o.receiptId=j.receiptId;
    o.status=j.status==='done'?'done':'error';
-   o.sent=!!(j.result&&j.result.sent);o.filled=!!(j.result&&j.result.filled);}
+   o.sent=!!(j.result&&j.result.sent);o.filled=!!(j.result&&j.result.filled);o.doneAt=Date.now();}
   saveOutbox();hideOffline();stateHash='';
-  if(o.profileId===selectedProfile)loadThread(o.profileId);
+  if(o.profileId===selectedProfile){loadThread(o.profileId);
+   setTimeout(function(){loadThread(o.profileId,false,true);},2500);
+   setTimeout(function(){loadThread(o.profileId,false,true);},7000);}
   refresh();return j;})
  .catch(function(){o.status='pending';saveOutbox();showOffline();
   if(lastState)renderChat(lastState);});}
@@ -530,7 +554,7 @@ function createMirror(actions, version, opts = {}) {
         { from: 'me', text: 'Fixture reply (TEST)', at: sampleBase - i * 3600000 + 60000 },
       ];
       return { id: 9000 + i, profileId: 'sample-' + i, name: 'Sample ' + i + ' (TEST)',
-        color: ['#7c5cff','#22c55e','#f59e0b','#0ea5e9','#ec4899'][k % 5],
+        color: ['#c96f4a','#22c55e','#f59e0b','#0ea5e9','#ec4899'][k % 5],
         tier: i === 1 ? 'auto' : (i === 2 ? 'active' : 'low'),
         preview: 'Sample fixture message for Sample ' + i + ' (TEST)',
         previewAt: sampleBase - i * 3600000, unread: i % 3, historyConnected: true };
@@ -628,7 +652,7 @@ function createMirror(actions, version, opts = {}) {
       const profileId = String(a.profileId || ('muse-' + a.id));
       return {
         id: a.id, profileId, threadId: String(a.threadId || (profileId + ':main')),
-        name: String(a.name || ('Muse ' + a.id)), color: String(a.color || '#7c5cff'),
+        name: String(a.name || ('Muse ' + a.id)), color: String(a.color || '#c96f4a'),
         alwaysAllow: aa.has(a.id), needsAllow: need.has(a.id), needsLogin: !!a.needsLogin && !(shared && a.historyConnected), mirrorShare: shared,
         tier: ['auto', 'active', 'low'].includes(a.tier) ? a.tier : (aa.has(a.id) ? 'auto' : 'active'),
         priority: order.indexOf(a.id) >= 0 ? order.indexOf(a.id) : 999,
@@ -770,7 +794,7 @@ function createMirror(actions, version, opts = {}) {
       if (testMode) {
         const n = sample.accounts.length + 1;
         acc = { id: 9000 + n, profileId: 'sample-' + n, name: name || ('Sample ' + n + ' (TEST)'), needsLogin: true };
-        sample.accounts.push({ ...acc, color: '#7c5cff', tier: 'low', preview: null, previewAt: null, unread: null, historyConnected: false });
+        sample.accounts.push({ ...acc, color: '#c96f4a', tier: 'low', preview: null, previewAt: null, unread: null, historyConnected: false });
         sample.priorityOrder.push(acc.id);
       } else {
         if (typeof actions.addAccount !== 'function') return { status: 501, body: { error: 'add-account not wired in desktop yet' } };
@@ -793,7 +817,7 @@ function createMirror(actions, version, opts = {}) {
     if (!acc) return { status: 404, body: { error: 'unknown profileId for this laptop' } };
     if (testMode) return { status: 200, body: { profileId: pid, threadId: pid + ':main',
       historyConnected: true, historyReason: null, testMode: true,
-      messages: (sampleThreads[pid] || []).map(m => ({ ...m, role: m.from === 'me' ? 'user' : 'assistant' })) } };
+      syncedAt: now(), messages: (sampleThreads[pid] || []).map(m => ({ ...m, role: m.from === 'me' ? 'user' : 'assistant' })) } };
     // v1.0.35 real history: the desktop extracts whitelisted messages from
     // the tile DOM on this laptop. Re-sanitise here (cap 50, roles only)
     // and pass the plain unavailable reason through — never fake messages.
@@ -816,7 +840,7 @@ function createMirror(actions, version, opts = {}) {
           const role = m.role === 'user' || m.from === 'me' ? 'user' : 'assistant';
           return { from: role === 'user' ? 'me' : 'them', role,
             text: String(m.text || '').slice(0, 4000),
-            at: Number.isFinite(Number(m.at)) && Number(m.at) > 0 ? Number(m.at) : null };
+            at: Number.isFinite(Number(m.at)) && Number(m.at) > 0 ? Number(m.at) : now() };
         }).filter(m => m.text);
       const connected = !!th.historyConnected;
       return { status: 200, body: { profileId: pid,
@@ -824,6 +848,7 @@ function createMirror(actions, version, opts = {}) {
         historyConnected: connected,
         historyReason: connected ? null
           : (typeof th.historyReason === 'string' ? th.historyReason.slice(0, 40) : 'history-not-loaded'),
+        syncedAt: Number(th.syncedAt) || now(), serverTime: now(),
         testMode: false, messages: connected ? messages : [] } };
     }
     return { status: 200, body: { profileId: pid, threadId: String(acc.threadId || (pid + ':main')),
