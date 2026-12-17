@@ -1,3 +1,6 @@
+## v1.0.52 (2026-12-17, published directly)
+Fixed link https://musemulti.securefine.com is LIVE (dedicated Cloudflare tunnel to this Windows origin 4780, HTTPS+password verified, unauthenticated APIs 401, no nameserver/root changes; connector running, reboot autostart not yet configured — laptop task). Sidebar shows fixed-link ready/offline status; Settings explains tunnel/autostart plainly (cloudflared service or logon task; single-laptop setup, not other-user onboarding). Add-account flow now step 1/2 with count. Accounts grid shows ALL saved accounts (owner screenshot: 11 saved showed 1 card — history-share filter hid 10; share toggle now gates history/preview only, regression 11/11 cards). Light engine unchanged. Tests clone+suites inert. APK 1052 same signer.
+
 ## v1.0.51 (2026-12-17, published directly)
 Fixed link musemulti.securefine.com: landing + Muse Multi password every visit (short session, TUNNEL.md Cloudflare steps). Clone-Master Accounts grid home in browser/Android (Open, tick 2-5 multi-open, Auto approve on card); desktop sidebar browser/phone link + pairing + Copy. Link LAN/localhost only; outside-home route = owner decision (Tailscale/tunnel). Tests clone 4/4 + suites. APK 1051.
 

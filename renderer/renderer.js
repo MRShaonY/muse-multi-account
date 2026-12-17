@@ -1167,6 +1167,9 @@ window.museMulti.onCompanionInfo((d) => {
   renderMirrorShareList(d);
   browserLinkUrl = 'https://musemulti.securefine.com';
   if ($('browserLink')) $('browserLink').textContent = d.listening ? browserLinkUrl : 'Engine link not listening yet — see Settings';
+  if ($('fixedLinkStatus')) $('fixedLinkStatus').textContent = d.listening
+    ? '● Fixed link ready on this PC (tunnel → 127.0.0.1:' + d.port + '). If the link does not open outside, the tunnel connector on this PC is stopped.'
+    : '○ Fixed link offline — engine not listening. Log in and enable mirror in Settings.';
   if ($('browserPair')) $('browserPair').textContent = d.listening
     ? ('Password asked every visit. This PC: ' + (d.mirrorUrl || '') + ((d.lanUrls || []).length ? ' · LAN: ' + d.lanUrls[0] : ' · LAN off') + ' · Pair code ' + (d.pairingCode || '—'))
     : '';
@@ -1188,6 +1191,10 @@ window.museMulti.onCompanionInfo((d) => {
     + `${exp ? ` (expires ${exp}, one-time)` : ''}.<br>`
     + `<span class="hint">Work runs on this PC — no Muse login is copied to the phone. `
     + `If Windows Firewall asks, allow Muse Multi on Private networks only. Laptop ID: <code>${esc(d.laptopId || '')}</code></span><br>`
+    + `<b>Fixed link:</b> <b>https://musemulti.securefine.com</b> <button data-copy-link="https://musemulti.securefine.com">Copy fixed link</button><br>`
+    + `<span class="hint">This single-laptop link reaches this PC through its Cloudflare tunnel connector (→ 127.0.0.1:${d.port}); password asked every visit. `
+    + `If it stops opening after a Windows restart, the connector is not autostarting yet — install it as a Windows service (cloudflared service install) or a logon Task Scheduler task on this PC. `
+    + `This setup is only for this laptop, not automatic onboarding for other users.</span><br>`
     + `Paired devices: ${devices || 'none yet'}<br>`
     + `Legacy companion: <b>${esc(d.url)}</b> · Token: <code>${esc(d.token)}</code>`;
 });

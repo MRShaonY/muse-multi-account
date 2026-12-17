@@ -1,5 +1,8 @@
 # Muse Multi — Changelog
 
+## v1.0.52 (2026-12-17, published directly)
+Fixed link https://musemulti.securefine.com is LIVE (dedicated Cloudflare tunnel to this Windows origin 4780, HTTPS+password verified, unauthenticated APIs 401, no nameserver/root changes; connector running, reboot autostart not yet configured — laptop task). Sidebar shows fixed-link ready/offline status; Settings explains tunnel/autostart plainly (cloudflared service or logon task; single-laptop setup, not other-user onboarding). Add-account flow now step 1/2 with count. Accounts grid shows ALL saved accounts (owner screenshot: 11 saved showed 1 card — history-share filter hid 10; share toggle now gates history/preview only, regression 11/11 cards). Light engine unchanged. Tests clone+suites inert. APK 1052 same signer.
+
 ## v1.0.51 (2026-12-17, published directly — owner final clarification)
 Clone Master / Dual Space for Muse: 10/20/50/100 Muse logins in one app; light Windows EXE is backend/engine on owner's computer; main UI is browser link + Android app (same page). Browser/mobile home is now an Accounts grid (all accounts, live/sleeping, Open, tick 2-5 + Open selected keeps them live together with switch strip, Auto approve toggle on every card, host-confirmed). Desktop main screen shows browser/phone link + pairing + Copy link button (localhost, or LAN URL when LAN on; no public exposure/firewall change). Outside-home access still needs owner route decision (Tailscale/tunnel) — link is LAN/localhost only today. Tests: clone 4/4 (100 inert, multi-open 5, 6th refused, link markers), inventory 10/10, acceptance 12/12, desktop 6/6, mirror 82, engine 26, history 78, tray 34, auth-entry 33. APK 1051 same signer.
 

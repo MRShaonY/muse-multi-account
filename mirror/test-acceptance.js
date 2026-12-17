@@ -1,5 +1,5 @@
 'use strict';
-// v1.0.51 owner acceptance, end to end in VM with inert profiles:
+// v1.0.52 owner acceptance, end to end in VM with inert profiles:
 // same Muse Multi login on Android A + Android B + Chrome (simulated
 // clients, same mirror page/protocol the APK WebView and Chrome use),
 // matching 50/100 saved inventory, zero wake on listing, one shared
@@ -34,7 +34,7 @@ async function run(n) {
       { role: 'assistant', text: 'inert history ' + id, at: 1700000000000 }] }),
     markSeen: async () => ({ unread: 0 }),
   };
-  const srv = start(0, 'tok', actions, '1.0.51', { activeViewBudget: 2 });
+  const srv = start(0, 'tok', actions, '1.0.52', { activeViewBudget: 2 });
   await new Promise(r => srv.on('listening', r));
   const base = 'http://127.0.0.1:' + srv.address().port;
   const pair = async (dev, uid = 'owner') => {

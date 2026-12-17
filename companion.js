@@ -197,8 +197,8 @@ body.accounts-open #listPane,body.accounts-open #rightPane{display:none}
  </section>
 </div>
 <script>
-var L={en:{pairHint:'Pair this device once with the code shown in Muse Multi on your laptop. After that, reopening this link reconnects — no password here, no Muse login copied. The laptop can revoke this device any time in Settings.',userId:'Muse Multi ID',code:'Pairing code (from laptop)',pair:'Pair',chats:'Chats',controls:'Controls',controlsHint:'Auto approve toggle is on each account card and here. Comment, close this device — auto approve and everything keep running from the main engine on your computer. Priority accounts rotate at intervals; low priority wakes briefly every 10/24h (set in desktop EXE) then sleeps.',comment:'Fill comment',sendToName:'Send to ',selectAccount:'Select an account',results:'Results',unpair:'Unpair this device',allow:'Allow',allowNeeded:'Allow needed!',aaOn:'Always Allow ON',aaOff:'Always Allow OFF',turnOn:'Turn ON',turnOff:'Turn OFF',connected:'Connected to laptop',offline:'Offline — will retry',priority:'Priority',search:'Search accounts',noHistory:'Chat history not connected yet. Sending from here still runs on the laptop tile; past Muse messages are not shown until that integration exists.',testHistory:'TEST sample conversation (inert fixture — not real Muse history).',pickChat:'Pick a chat on the left.',waitingHost:'Waiting for laptop…',pending:'… pending (not confirmed by laptop yet)',hostOk:'✓ host confirmed',done:'✓✓ done on laptop',failed:'! failed',filled:'✓ filled in laptop composer (not sent)',refresh:'Refresh',emptyChat:'No messages yet in this chat.',stalePreview:'last known preview',reasonTileAsleep:'Tile is asleep on the laptop — open the chat to wake it and load history.',reasonLoggedOut:'This Muse is logged out on the laptop — sign in there to load history.',reasonNotLoaded:'Chat history not loaded yet on the laptop tile.',reasonExtraction:'Chat history could not be read from the laptop tile yet.',updateApp:'Update app',updateChecking:'Checking for app update…',updateInAppOnly:'Open this page inside the Muse Multi Mirror app to update the app.',live:'live',sleeping:'sleeping',saved:'saved',budgetFull:'Live limit full — close another account first.',accounts:'Accounts',accountsHint:'All your Muse accounts in one place, like Clone Master. Tap Open to use one; tick 2–5 and Open selected to keep them live together. Auto approve is on each card. Logins stay on your computer.',open:'Open',openSelected:'Open selected',autoApprove:'Auto approve',maxFive:'Choose at most 5 accounts.',addAccount:'+ Add account',addTen:'+ Add 10',needsLogin:'Needs login on computer',addGuide:'New account created on your computer. Complete its Muse login in the main EXE tile now open there — then it appears here automatically. No Muse login on this device.'},
-bn:{pairHint:'ল্যাপটপের Muse Multi-তে দেখানো কোড দিয়ে এই ডিভাইসটি একবার পেয়ার করুন। তারপর এই লিংক খুললেই আবার সংযুক্ত হবে — এখানে পাসওয়ার্ড লাগে না, Muse লগইন কপি হয় না। ল্যাপটপ থেকে Settings-এ যেকোনো সময় এই ডিভাইস বাতিল করা যাবে।',userId:'Muse Multi ID',code:'পেয়ারিং কোড (ল্যাপটপ থেকে)',pair:'পেয়ার করুন',chats:'চ্যাট',controls:'কন্ট্রোল',controlsHint:'Auto Allow শুধু এখানেই — চ্যাটের ভেতরে কখনো নয়। ল্যাপটপ নিশ্চিত করলেই পরিবর্তন কার্যকর হবে।',comment:'কমেন্ট বসান',sendToName:'পাঠান: ',selectAccount:'একটি অ্যাকাউন্ট বাছুন',results:'ফলাফল',unpair:'এই ডিভাইস আনপেয়ার করুন',allow:'Allow',allowNeeded:'Allow দরকার!',aaOn:'Always Allow চালু',aaOff:'Always Allow বন্ধ',turnOn:'চালু করুন',turnOff:'বন্ধ করুন',connected:'ল্যাপটপে সংযুক্ত',offline:'অফলাইন — আবার চেষ্টা হবে',priority:'Priority',search:'অ্যাকাউন্ট খুঁজুন',noHistory:'চ্যাটের পুরোনো মেসেজ এখনো সংযুক্ত হয়নি। এখান থেকে পাঠালে ল্যাপটপের টাইলেই চলবে; আগের Muse মেসেজ দেখানো হবে না যতক্ষণ না সেই সংযোগ তৈরি হয়।',testHistory:'TEST নমুনা কথোপকথন (নিষ্ক্রিয় ফিক্সচার — আসল Muse ইতিহাস নয়)।',pickChat:'বাম থেকে একটি চ্যাট বাছুন।',waitingHost:'ল্যাপটপের অপেক্ষায়…',pending:'… অপেক্ষমাণ (ল্যাপটপ এখনো নিশ্চিত করেনি)',hostOk:'✓ ল্যাপটপ নিশ্চিত করেছে',done:'✓✓ ল্যাপটপে সম্পন্ন',failed:'! ব্যর্থ',filled:'✓ ল্যাপটপের কম্পোজারে বসানো হয়েছে (পাঠানো হয়নি)',refresh:'রিফ্রেশ',emptyChat:'এই চ্যাটে এখনো কোনো মেসেজ নেই।',stalePreview:'সর্বশেষ জানা প্রিভিউ',reasonTileAsleep:'ল্যাপটপে টাইলটি ঘুমন্ত — চ্যাট খুললে জাগবে ও ইতিহাস আসবে।',reasonLoggedOut:'ল্যাপটপে এই Muse লগআউট — সেখানে সাইন ইন করলে ইতিহাস আসবে।',reasonNotLoaded:'ল্যাপটপের টাইলে চ্যাটের ইতিহাস এখনো লোড হয়নি।',reasonExtraction:'ল্যাপটপের টাইল থেকে চ্যাটের ইতিহাস এখনো পড়া যায়নি।',updateApp:'অ্যাপ আপডেট',updateChecking:'অ্যাপ আপডেট যাচাই হচ্ছে…',updateInAppOnly:'অ্যাপ আপডেট করতে এই পেজটি Muse Multi Mirror অ্যাপের ভেতরে খুলুন।',live:'চালু',sleeping:'ঘুমন্ত',saved:'সংরক্ষিত',budgetFull:'চালু সীমা পূর্ণ — আগে অন্য অ্যাকাউন্ট বন্ধ করুন।',accounts:'অ্যাকাউন্ট',accountsHint:'সব Muse অ্যাকাউন্ট এক জায়গায়, Clone Master-এর মতো। একটা ব্যবহার করতে Open চাপুন; ২–৫টা টিক দিয়ে Open selected চাপলে একসাথে চালু থাকবে। প্রতিটি কার্ডে Auto approve আছে। লগইন আপনার কম্পিউটারেই থাকে।',open:'খুলুন',openSelected:'নির্বাচিত খুলুন',autoApprove:'Auto approve',maxFive:'সর্বোচ্চ ৫টা অ্যাকাউন্ট বাছুন।',addAccount:'+ অ্যাকাউন্ট যোগ করুন',addTen:'+ ১০টা যোগ করুন',needsLogin:'কম্পিউটারে লগইন দরকার',addGuide:'নতুন অ্যাকাউন্ট আপনার কম্পিউটারে তৈরি হয়েছে। সেখানে খোলা main EXE টাইলে Muse লগইন শেষ করুন — তারপর এখানে নিজে থেকেই আসবে। এই ডিভাইসে Muse লগইন লাগবে না।'}};
+var L={en:{pairHint:'Pair this device once with the code shown in Muse Multi on your laptop. After that, reopening this link reconnects — no password here, no Muse login copied. The laptop can revoke this device any time in Settings.',userId:'Muse Multi ID',code:'Pairing code (from laptop)',pair:'Pair',chats:'Chats',controls:'Controls',controlsHint:'Auto approve toggle is on each account card and here. Comment, close this device — auto approve and everything keep running from the main engine on your computer. Priority accounts rotate at intervals; low priority wakes briefly every 10/24h (set in desktop EXE) then sleeps.',comment:'Fill comment',sendToName:'Send to ',selectAccount:'Select an account',results:'Results',unpair:'Unpair this device',allow:'Allow',allowNeeded:'Allow needed!',aaOn:'Always Allow ON',aaOff:'Always Allow OFF',turnOn:'Turn ON',turnOff:'Turn OFF',connected:'Connected to laptop',offline:'Offline — will retry',priority:'Priority',search:'Search accounts',noHistory:'Chat history not connected yet. Sending from here still runs on the laptop tile; past Muse messages are not shown until that integration exists.',testHistory:'TEST sample conversation (inert fixture — not real Muse history).',pickChat:'Pick a chat on the left.',waitingHost:'Waiting for laptop…',pending:'… pending (not confirmed by laptop yet)',hostOk:'✓ host confirmed',done:'✓✓ done on laptop',failed:'! failed',filled:'✓ filled in laptop composer (not sent)',refresh:'Refresh',emptyChat:'No messages yet in this chat.',stalePreview:'last known preview',reasonTileAsleep:'Tile is asleep on the laptop — open the chat to wake it and load history.',reasonLoggedOut:'This Muse is logged out on the laptop — sign in there to load history.',reasonNotLoaded:'Chat history not loaded yet on the laptop tile.',reasonExtraction:'Chat history could not be read from the laptop tile yet.',updateApp:'Update app',updateChecking:'Checking for app update…',updateInAppOnly:'Open this page inside the Muse Multi Mirror app to update the app.',live:'live',sleeping:'sleeping',saved:'saved',budgetFull:'Live limit full — close another account first.',accounts:'Accounts',accountsHint:'All your Muse accounts in one place, like Clone Master. Tap Open to use one; tick 2–5 and Open selected to keep them live together. Auto approve is on each card. Logins stay on your computer.',open:'Open',openSelected:'Open selected',autoApprove:'Auto approve',maxFive:'Choose at most 5 accounts.',addAccount:'+ Add account',addTen:'+ Add 10',needsLogin:'Needs login on computer',addGuide:'Step 1 done: account created on your computer. Step 2: complete its Muse login in the main EXE tile now open there. Then it appears here automatically — no Muse login on this device.'},
+bn:{pairHint:'ল্যাপটপের Muse Multi-তে দেখানো কোড দিয়ে এই ডিভাইসটি একবার পেয়ার করুন। তারপর এই লিংক খুললেই আবার সংযুক্ত হবে — এখানে পাসওয়ার্ড লাগে না, Muse লগইন কপি হয় না। ল্যাপটপ থেকে Settings-এ যেকোনো সময় এই ডিভাইস বাতিল করা যাবে।',userId:'Muse Multi ID',code:'পেয়ারিং কোড (ল্যাপটপ থেকে)',pair:'পেয়ার করুন',chats:'চ্যাট',controls:'কন্ট্রোল',controlsHint:'Auto Allow শুধু এখানেই — চ্যাটের ভেতরে কখনো নয়। ল্যাপটপ নিশ্চিত করলেই পরিবর্তন কার্যকর হবে।',comment:'কমেন্ট বসান',sendToName:'পাঠান: ',selectAccount:'একটি অ্যাকাউন্ট বাছুন',results:'ফলাফল',unpair:'এই ডিভাইস আনপেয়ার করুন',allow:'Allow',allowNeeded:'Allow দরকার!',aaOn:'Always Allow চালু',aaOff:'Always Allow বন্ধ',turnOn:'চালু করুন',turnOff:'বন্ধ করুন',connected:'ল্যাপটপে সংযুক্ত',offline:'অফলাইন — আবার চেষ্টা হবে',priority:'Priority',search:'অ্যাকাউন্ট খুঁজুন',noHistory:'চ্যাটের পুরোনো মেসেজ এখনো সংযুক্ত হয়নি। এখান থেকে পাঠালে ল্যাপটপের টাইলেই চলবে; আগের Muse মেসেজ দেখানো হবে না যতক্ষণ না সেই সংযোগ তৈরি হয়।',testHistory:'TEST নমুনা কথোপকথন (নিষ্ক্রিয় ফিক্সচার — আসল Muse ইতিহাস নয়)।',pickChat:'বাম থেকে একটি চ্যাট বাছুন।',waitingHost:'ল্যাপটপের অপেক্ষায়…',pending:'… অপেক্ষমাণ (ল্যাপটপ এখনো নিশ্চিত করেনি)',hostOk:'✓ ল্যাপটপ নিশ্চিত করেছে',done:'✓✓ ল্যাপটপে সম্পন্ন',failed:'! ব্যর্থ',filled:'✓ ল্যাপটপের কম্পোজারে বসানো হয়েছে (পাঠানো হয়নি)',refresh:'রিফ্রেশ',emptyChat:'এই চ্যাটে এখনো কোনো মেসেজ নেই।',stalePreview:'সর্বশেষ জানা প্রিভিউ',reasonTileAsleep:'ল্যাপটপে টাইলটি ঘুমন্ত — চ্যাট খুললে জাগবে ও ইতিহাস আসবে।',reasonLoggedOut:'ল্যাপটপে এই Muse লগআউট — সেখানে সাইন ইন করলে ইতিহাস আসবে।',reasonNotLoaded:'ল্যাপটপের টাইলে চ্যাটের ইতিহাস এখনো লোড হয়নি।',reasonExtraction:'ল্যাপটপের টাইল থেকে চ্যাটের ইতিহাস এখনো পড়া যায়নি।',updateApp:'অ্যাপ আপডেট',updateChecking:'অ্যাপ আপডেট যাচাই হচ্ছে…',updateInAppOnly:'অ্যাপ আপডেট করতে এই পেজটি Muse Multi Mirror অ্যাপের ভেতরে খুলুন।',live:'চালু',sleeping:'ঘুমন্ত',saved:'সংরক্ষিত',budgetFull:'চালু সীমা পূর্ণ — আগে অন্য অ্যাকাউন্ট বন্ধ করুন।',accounts:'অ্যাকাউন্ট',accountsHint:'সব Muse অ্যাকাউন্ট এক জায়গায়, Clone Master-এর মতো। একটা ব্যবহার করতে Open চাপুন; ২–৫টা টিক দিয়ে Open selected চাপলে একসাথে চালু থাকবে। প্রতিটি কার্ডে Auto approve আছে। লগইন আপনার কম্পিউটারেই থাকে।',open:'খুলুন',openSelected:'নির্বাচিত খুলুন',autoApprove:'Auto approve',maxFive:'সর্বোচ্চ ৫টা অ্যাকাউন্ট বাছুন।',addAccount:'+ অ্যাকাউন্ট যোগ করুন',addTen:'+ ১০টা যোগ করুন',needsLogin:'কম্পিউটারে লগইন দরকার',addGuide:'ধাপ ১ শেষ: অ্যাকাউন্ট আপনার কম্পিউটারে তৈরি হয়েছে। ধাপ ২: সেখানে খোলা main EXE টাইলে Muse লগইন শেষ করুন। তারপর এখানে নিজে থেকেই আসবে — এই ডিভাইসে Muse লগইন লাগবে না।'}};
 var lang=localStorage.getItem('mm-lang')||'en';
 function t(k){return (L[lang]&&L[lang][k])||L.en[k]||k;}
 function escHtml(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
@@ -251,7 +251,7 @@ function addAccountMirror(count){var name='';
  if(count===1){name=prompt(t('addAccount'),'');if(name===null)return;}
  document.getElementById('addMsg').textContent=t('waitingHost');
  api('/api/mirror/add-account','POST',{name:name,count:count}).then(function(j){
-  document.getElementById('addMsg').textContent=j.error?j.error:t('addGuide');
+  document.getElementById('addMsg').textContent=j.error?j.error:((j.added?j.added.length:count)+' × '+t('needsLogin')+' — '+t('addGuide'));
   stateHash='';loadInventory();refresh();}).catch(showOffline);}
 function openSelected(){if(!openSet.length)return;var first=openSet[0];
  Promise.all(openSet.map(function(pid){return api('/api/mirror/open','POST',{profileId:pid}).catch(function(){});}))
@@ -619,15 +619,17 @@ function createMirror(actions, version, opts = {}) {
     const aa = new Set(s.alwaysAllow || []);
     const need = new Set(s.needsAllow || []);
     const order = Array.isArray(s.priorityOrder) ? s.priorityOrder : [];
-    // v1.0.35 per-profile mirror-share toggle (Settings on the laptop,
-    // default ON for paired devices): a disabled profile is absent from
-    // mirror state entirely — no name, preview or history leaks.
-    const accounts = (s.accounts || []).filter(a => a.mirrorShare !== false).map(a => {
+    // v1.0.52 owner screenshot fix: Accounts grid shows ALL saved
+    // accounts (11 saved showed 1 card). The per-profile share toggle
+    // now gates only history/preview/unread — never card visibility,
+    // open/use, or auto-approve (password-gated owner client).
+    const accounts = (s.accounts || []).map(a => {
+      const shared = a.mirrorShare !== false;
       const profileId = String(a.profileId || ('muse-' + a.id));
       return {
         id: a.id, profileId, threadId: String(a.threadId || (profileId + ':main')),
         name: String(a.name || ('Muse ' + a.id)), color: String(a.color || '#7c5cff'),
-        alwaysAllow: aa.has(a.id), needsAllow: need.has(a.id), needsLogin: !!a.needsLogin && !a.historyConnected,
+        alwaysAllow: aa.has(a.id), needsAllow: need.has(a.id), needsLogin: !!a.needsLogin && !(shared && a.historyConnected), mirrorShare: shared,
         tier: ['auto', 'active', 'low'].includes(a.tier) ? a.tier : (aa.has(a.id) ? 'auto' : 'active'),
         priority: order.indexOf(a.id) >= 0 ? order.indexOf(a.id) : 999,
         // Chat preview/time/unread: null when the desktop has no real chat
@@ -635,13 +637,14 @@ function createMirror(actions, version, opts = {}) {
         // stays false until tile history is actually wired (flagged in UI).
         // v1.0.39: unavailable is not empty — preview/unread null when
         // not loaded, except a previously-known preview kept + stale.
-        preview: (a.historyConnected || a.previewStale) && a.preview != null ? String(a.preview).slice(0, 160) : null,
-        previewAt: (a.historyConnected || a.previewStale) && a.previewAt != null ? Number(a.previewAt) : null,
-        unread: a.historyConnected && a.unread != null ? Number(a.unread) : null,
-        historyConnected: !!a.historyConnected,
-        historyReason: a.historyConnected ? null
+        preview: shared && (a.historyConnected || a.previewStale) && a.preview != null ? String(a.preview).slice(0, 160) : null,
+        previewAt: shared && (a.historyConnected || a.previewStale) && a.previewAt != null ? Number(a.previewAt) : null,
+        unread: shared && a.historyConnected && a.unread != null ? Number(a.unread) : null,
+        historyConnected: shared && !!a.historyConnected,
+        historyReason: !shared ? 'not-shared'
+          : a.historyConnected ? null
           : (typeof a.historyReason === 'string' ? a.historyReason.slice(0, 40) : 'history-not-loaded'),
-        previewStale: !!a.previewStale,
+        previewStale: shared && !!a.previewStale,
         viewStatus: leases.has(profileId) ? 'live'
           : (['live','sleeping','offline','failed'].includes(a.viewStatus) ? a.viewStatus : 'sleeping'),
         openClients: leases.has(profileId) ? leases.get(profileId).size : 0,
@@ -710,7 +713,7 @@ function createMirror(actions, version, opts = {}) {
     if (!/^[A-Za-z0-9-]{8,80}$/.test(id)) return { status: 400, body: { error: 'command id (idempotency key) required' } };
     if (!COMMAND_TYPES.has(body.type)) return { status: 400, body: { error: 'unknown command type' } };
     const accountId = Number(body.accountId);
-    if (!((testMode ? sample : actions.getState()).accounts || []).some(a => a.id === accountId && a.mirrorShare !== false)) {
+    if (!((testMode ? sample : actions.getState()).accounts || []).some(a => a.id === accountId)) {
       return { status: 400, body: { error: 'unknown accountId for this laptop' } };
     }
     const payload = (body.payload && typeof body.payload === 'object') ? { ...body.payload } : {};
@@ -774,8 +777,10 @@ function createMirror(actions, version, opts = {}) {
   async function thread(sess, profileId, sessHash) {
     const pid = String(profileId || '');
     const s = testMode ? sample : (actions.getState() || {});
-    const acc = (s.accounts || []).find(a => String(a.profileId || ('muse-' + a.id)) === pid
-      && a.mirrorShare !== false); // not-shared profiles are invisible here too
+    const acc = (s.accounts || []).find(a => String(a.profileId || ('muse-' + a.id)) === pid);
+    if (acc && acc.mirrorShare === false && !testMode) return { status: 200, body: { profileId: pid,
+      threadId: String(acc.threadId || (pid + ':main')), historyConnected: false,
+      historyReason: 'not-shared', testMode: false, messages: [] } };
     if (!acc) return { status: 404, body: { error: 'unknown profileId for this laptop' } };
     if (testMode) return { status: 200, body: { profileId: pid, threadId: pid + ':main',
       historyConnected: true, historyReason: null, testMode: true,
@@ -821,8 +826,7 @@ function createMirror(actions, version, opts = {}) {
   async function markSeen(sess, profileId) {
     const pid = String(profileId || '');
     const s = testMode ? sample : (actions.getState() || {});
-    const acc = (s.accounts || []).find(a => String(a.profileId || ('muse-' + a.id)) === pid
-      && a.mirrorShare !== false);
+    const acc = (s.accounts || []).find(a => String(a.profileId || ('muse-' + a.id)) === pid);
     if (!acc) return { status: 404, body: { error: 'unknown profileId for this laptop' } };
     let unread = testMode ? 0 : null; // unavailable seen-ack must not claim 0
     if (testMode) { acc.unread = 0; }
@@ -836,8 +840,7 @@ function createMirror(actions, version, opts = {}) {
 
   function findShared(profileId) {
     const s = testMode ? sample : (actions.getState() || {});
-    return (s.accounts || []).find(a => String(a.profileId || ('muse-' + a.id)) === String(profileId || '')
-      && a.mirrorShare !== false) || null;
+    return (s.accounts || []).find(a => String(a.profileId || ('muse-' + a.id)) === String(profileId || '')) || null;
   }
   // Inventory: same list every paired client, ZERO wake (no refresh,
   // no extraction, no open hook) — saved vs live counts separate.

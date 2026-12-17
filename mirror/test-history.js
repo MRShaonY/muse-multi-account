@@ -645,8 +645,12 @@ const mainWrap = kids => el('main', {}, kids);
     body: { userId: 'owner@example.com', code: srv.mirror.pairingCode(), deviceName: 'fixture phone' } });
   const sess = paired.j.sessionToken;
   const st = await req('/api/mirror/state', { session: sess });
-  ok('selected-profile gating: disabled absent entirely',
-    st.j.accounts.length === 3 && !st.text.includes('HiddenProfile'));
+  // v1.0.52: ALL saved accounts show as cards; share toggle gates
+  // history/preview only (owner: 11 saved showed 1 card).
+  const a2 = st.j.accounts.find(a => a.id === 2);
+  ok('all saved show; unshared history gated',
+    st.j.accounts.length === 4 && !!a2 && a2.mirrorShare === false
+    && a2.preview === null && a2.unread === null && a2.historyReason === 'not-shared');
   const a1 = st.j.accounts.find(a => a.id === 1);
   ok('state preview/unread/history sync', a1.preview === 'new reply' && a1.unread === 1 && a1.historyConnected === true);
   const a3 = st.j.accounts.find(a => a.id === 3);
@@ -662,11 +666,9 @@ const mainWrap = kids => el('main', {}, kids);
     && th.j.messages[2].role === 'assistant' && th.j.messages[2].from === 'them');
   ok('thread fetch alone does not mark seen',
     (await req('/api/mirror/state', { session: sess })).j.accounts.find(a => a.id === 1).unread === 1);
-  ok('disabled profile thread 404 + command rejected + seen 404',
-    (await req('/api/mirror/thread?profileId=muse-2', { session: sess })).status === 404
-    && (await req('/api/mirror/command', { method: 'POST', session: sess,
-      body: { id: crypto.randomUUID(), type: 'message', accountId: 2, payload: { text: 'x' } } })).status === 400
-    && (await req('/api/mirror/seen', { method: 'POST', session: sess, body: { profileId: 'muse-2' } })).status === 404);
+  const th2 = await req('/api/mirror/thread?profileId=muse-2', { session: sess });
+  ok('unshared profile: card usable, thread history gated not-shared',
+    th2.status === 200 && th2.j.historyReason === 'not-shared' && th2.j.messages.length === 0);
 
   const seen = await req('/api/mirror/seen', { method: 'POST', session: sess, body: { profileId: 'muse-1' } });
   ok('mark-seen host ack', seen.j.ok && seen.j.unread === 0 && !!seen.j.receiptId && seen.j.hostAckAt > 0);

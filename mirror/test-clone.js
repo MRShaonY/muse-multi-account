@@ -1,5 +1,5 @@
 'use strict';
-// v1.0.51 Clone-Master UI: Accounts grid home, multi-open 2-5 leases,
+// v1.0.52 Clone-Master UI: Accounts grid home, multi-open 2-5 leases,
 // auto-approve toggle on card, desktop browser-link markers. Inert only.
 const assert=require('assert'),fs=require('fs'),path=require('path');
 const {start}=require('../companion');
@@ -8,7 +8,7 @@ let pass=0,fail=0;async function t(n,f){try{await f();pass++;console.log('ok',n)
  let wakes=0;const accounts=Array.from({length:100},(_,k)=>({id:k+1,name:'Inert '+(k+1),mirrorShare:true}));
  const actions={userId:'owner',getState:()=>({accounts,alwaysAllow:[],needsAllow:[],priorityOrder:accounts.map(a=>a.id),engine:{live:0,sleeping:100,saved:100}}),
   refreshState:async()=>{},verifyLoginPassword:(pw)=>pw==='owner-pw',addAccount:async(name)=>{const id=accounts.length+1;const a={id,name:name||('Inert '+id),mirrorShare:true,needsLogin:true};accounts.push(a);return a;},openAccount:async()=>{wakes++;return true;},closeAccount:async()=>true};
- const srv=start(0,'tok',actions,'1.0.51',{activeViewBudget:5});
+ const srv=start(0,'tok',actions,'1.0.52',{activeViewBudget:5});
  await new Promise(r=>srv.on('listening',r));const base='http://127.0.0.1:'+srv.address().port;
  try{
   const html=await (await fetch(base+'/mirror')).text();
@@ -37,7 +37,11 @@ let pass=0,fail=0;async function t(n,f){try{await f();pass++;console.log('ok',n)
    assert.ok(ren.includes('browserLinkUrl'));assert.ok(ren.includes('navigator.clipboard'));
    const main=fs.readFileSync(path.join(__dirname,'..','main.js'),'utf8');
    assert.ok(main.includes('[1, 3, 5, 10, 24]'),'low tier 24h');
-   assert.ok(idx.includes('24 hours'));});
+   assert.ok(idx.includes('24 hours'));
+   // v1.0.52 fixed-link status + tunnel/autostart guidance + add steps
+   assert.ok(idx.includes('fixedLinkStatus'));
+   for(const p of ['Fixed link ready on this PC','tunnel connector on this PC is stopped','cloudflared service install','not automatic onboarding for other users','Copy fixed link'])assert.ok(ren.includes(p),p);
+   assert.ok(html.includes('Step 1 done'));assert.ok(html.includes('Step 2'));});
   await t('add 10 from mirror creates needs-login profiles on host',async()=>{
    const r=await api('/api/mirror/add-account','POST',{count:10});
    assert.strictEqual(r.status,200);assert.strictEqual(r.body.added.length,10);
@@ -50,6 +54,31 @@ let pass=0,fail=0;async function t(n,f){try{await f();pass++;console.log('ok',n)
    const good=await fetch(base+'/api/mirror/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:'owner-pw'})});
    assert.strictEqual(good.status,200);const j=await good.json();
    assert.ok(j.sessionToken);assert.ok(j.expiresAt-Date.now()<=2*3600000+5000);});
+  await t('regression: 11 saved, 1 shared — grid shows ALL 11 cards',async()=>{
+   const acc11=Array.from({length:11},(_,k)=>({id:k+1,name:'Muse '+(k+1),mirrorShare:k===1,
+     historyConnected:true,preview:'secret preview '+(k+1),previewAt:1,unread:3}));
+   const act11={userId:'owner',getState:()=>({accounts:acc11,alwaysAllow:[],needsAllow:[],
+     priorityOrder:acc11.map(a=>a.id),engine:{live:0,sleeping:11,saved:11}}),
+     refreshState:async()=>{},verifyLoginPassword:()=>true,
+     openAccount:async()=>true,closeAccount:async()=>true,thread:async()=>({historyConnected:true,messages:[{role:'user',text:'hi'}]})};
+   const s11=start(0,'tok',act11,'1.0.52',{activeViewBudget:5});
+   await new Promise(r=>s11.on('listening',r));const b11='http://127.0.0.1:'+s11.address().port;
+   try{
+    const pr=await fetch(b11+'/api/mirror/pair',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({userId:'owner',code:s11.mirror.pairingCode(),deviceName:'test'})});
+    const tk=(await pr.json()).sessionToken;
+    const inv=await (await fetch(b11+'/api/mirror/inventory',{headers:{'x-mirror-session':tk}})).json();
+    assert.strictEqual(inv.saved,11);assert.strictEqual(inv.accounts.length,11,'all 11 cards');
+    assert.strictEqual(inv.sleeping,11);
+    const un=inv.accounts.filter(a=>a.mirrorShare===false);
+    assert.strictEqual(un.length,10);
+    assert.ok(un.every(a=>a.preview===null&&a.unread===null&&a.historyReason==='not-shared'),'history gated, card visible');
+    // unshared account still openable/usable by owner
+    const op=await fetch(b11+'/api/mirror/open',{method:'POST',headers:{'x-mirror-session':tk,'content-type':'application/json'},body:JSON.stringify({profileId:'muse-1'})});
+    assert.strictEqual(op.status,200);
+    const th=await (await fetch(b11+'/api/mirror/thread?profileId=muse-1',{headers:{'x-mirror-session':tk}})).json();
+    assert.strictEqual(th.historyReason,'not-shared');assert.strictEqual(th.messages.length,0);
+   }finally{s11.close();}});
  }finally{srv.close();}
  console.log(`clone ${pass}/${pass+fail}`);process.exit(fail?1:0);
 })();

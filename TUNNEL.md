@@ -1,8 +1,12 @@
 # Fixed link: musemulti.securefine.com
 
 Landing page first, Muse Multi password asked every visit, short 2h
-session in sessionStorage only. Do NOT expose the tunnel before this
-password gate build (v1.0.51+) is installed and logged in on the PC.
+session in sessionStorage only. LIVE since 2026-12-17: dedicated tunnel
+to this Windows origin (127.0.0.1:4780), HTTPS + password verified,
+unauthenticated APIs 401, no nameserver/root-site changes. Connector
+running; Windows reboot autostart NOT yet configured — install
+cloudflared as a Windows service or logon task on this PC. This
+single-laptop setup is separate from onboarding other users.
 
 ## Cloudflare Tunnel steps (laptop/domain side)
 1. PC: open Muse Multi, log in. Settings → Browser + phone link shows
