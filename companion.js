@@ -574,7 +574,7 @@ function createMirror(actions, version, opts = {}) {
     }
   }
 
-  async function command(body, sess) {
+  async function command(body, sess, sessHash) {
     const id = String(body.id || '');
     if (!/^[A-Za-z0-9-]{8,80}$/.test(id)) return { status: 400, body: { error: 'command id (idempotency key) required' } };
     if (!COMMAND_TYPES.has(body.type)) return { status: 400, body: { error: 'unknown command type' } };
@@ -595,15 +595,30 @@ function createMirror(actions, version, opts = {}) {
     commands.set(id, rec);
     if (commands.size > 500) commands.delete(commands.keys().next().value);
     rec.promise = (async () => {
-      try { rec.result = await execute({ type: body.type, accountId, payload }); rec.status = rec.result && rec.result.ok ? 'done' : 'error'; }
+      // v1.0.50 use-through-host: message/comment/approve run on the ONE
+      // shared leased view. A client that has not opened the chat takes
+      // a transient lease (budget-enforced, shared wake) for the command
+      // only — no budget bypass, no second view, sleeps after if last.
+      let transientPid = null;
+      try {
+        if (['message','comment','approve'].includes(body.type) && sessHash) {
+          const pid = testMode ? 'sample-' + (accountId - 9000) : 'muse-' + accountId;
+          if (!(leases.get(pid) && leases.get(pid).has(sessHash))) {
+            const o = await openAccount(sess, pid, sessHash);
+            if (o.status !== 200) throw new Error(o.body.error || 'host could not open this account');
+            transientPid = pid;
+          }
+        }
+        rec.result = await execute({ type: body.type, accountId, payload }); rec.status = rec.result && rec.result.ok ? 'done' : 'error'; }
       catch (e) { rec.result = { ok: false, error: String(e && e.message || e) }; rec.status = 'error'; }
+      finally { if (transientPid) { try { await closeAccount(sess, transientPid, sessHash); } catch {} } }
       rec.at = now();
     })();
     await rec.promise;
     return { status: 200, body: { id, receiptId: rec.receiptId, hostAckAt: rec.hostAckAt, status: rec.status, result: rec.result, deduped: false } };
   }
 
-  async function thread(sess, profileId) {
+  async function thread(sess, profileId, sessHash) {
     const pid = String(profileId || '');
     const s = testMode ? sample : (actions.getState() || {});
     const acc = (s.accounts || []).find(a => String(a.profileId || ('muse-' + a.id)) === pid
@@ -616,7 +631,18 @@ function createMirror(actions, version, opts = {}) {
     // the tile DOM on this laptop. Re-sanitise here (cap 50, roles only)
     // and pass the plain unavailable reason through — never fake messages.
     if (typeof actions.thread === 'function') {
-      const th = (await actions.thread(acc.id)) || {};
+      // v1.0.50: thread fetch uses the shared leased view; transient
+      // lease when this client has not opened the chat (budget counts).
+      let transient = false;
+      if (sessHash && !(leases.get(pid) && leases.get(pid).has(sessHash))) {
+        const o = await openAccount(sess, pid, sessHash);
+        if (o.status !== 200) return { status: o.status, body: { error: o.body.error, profileId: pid,
+          historyConnected: false, historyReason: 'tile-asleep', testMode: false, messages: [] } };
+        transient = true;
+      }
+      let th;
+      try { th = (await actions.thread(acc.id)) || {}; }
+      finally { if (transient) { try { await closeAccount(sess, pid, sessHash); } catch {} } }
       const messages = (Array.isArray(th.messages) ? th.messages : []).slice(-50)
         .filter(m => m && (m.role === 'user' || m.role === 'assistant' || m.from === 'me' || m.from === 'them'))
         .map(m => {
@@ -746,8 +772,19 @@ function createMirror(actions, version, opts = {}) {
     laptopId, pair, auth, sanitizedState, sanitizedStateFresh, command, thread, markSeen, inventory, openAccount, closeAccount, activeViewBudget,
     pairingCode: () => currentCode,
     newPairingCode: () => { currentCode = newPairingCode(); return currentCode; },
-    revoke: token => { const h = sha256(token); for (const [pid, set] of leases) { set.delete(h); if (!set.size) leases.delete(pid); } return sessions.delete(h); },
-    revokeAll: () => sessions.clear(),
+    // v1.0.50: revoking a device releases its leases AND sleeps any
+    // view left with no client (host hook), never leaks a live view.
+    revoke: token => { const h = sha256(token);
+      for (const [pid, set] of [...leases]) { if (set.delete(h) && !set.size) { leases.delete(pid);
+        const acc = findShared(pid);
+        if (testMode) simulatedLive.delete(pid);
+        else if (acc && typeof actions.closeAccount === 'function') Promise.resolve(actions.closeAccount(acc.id)).catch(() => {}); } }
+      return sessions.delete(h); },
+    revokeAll: () => { for (const pid of [...leases.keys()]) { leases.delete(pid);
+        const acc = findShared(pid);
+        if (testMode) simulatedLive.delete(pid);
+        else if (acc && typeof actions.closeAccount === 'function') Promise.resolve(actions.closeAccount(acc.id)).catch(() => {}); }
+      sessions.clear(); },
     testMode,
     pairedDevices: () => [...sessions.values()].map(x => ({ deviceName: x.deviceName || 'device', userId: x.userId, pairedAt: x.createdAt, expiresAt: x.expiresAt })),
     _debug: () => ({ sessionHashes: [...sessions.keys()], commandIds: [...commands.keys()] }),
@@ -814,7 +851,7 @@ function start(port, token, actions, version, opts = {}) {
           return json(res, r.status, r.body);
         }
         if (url.pathname === '/api/mirror/thread' && req.method === 'GET') {
-          const r = await mirror.thread(sess, url.searchParams.get('profileId'));
+          const r = await mirror.thread(sess, url.searchParams.get('profileId'), sha256(String(req.headers['x-mirror-session'] || '')));
           return json(res, r.status, r.body);
         }
         if (url.pathname === '/api/mirror/seen' && req.method === 'POST') {
@@ -824,7 +861,7 @@ function start(port, token, actions, version, opts = {}) {
         }
         if (url.pathname === '/api/mirror/command' && req.method === 'POST') {
           const body = await readBody();
-          const r = await mirror.command(body, sess);
+          const r = await mirror.command(body, sess, sha256(String(req.headers['x-mirror-session'] || '')));
           if (!r.body.deduped) emitEvent(body.type === 'approve' ? 'allow' : body.type === 'always-allow' ? 'always_allow' : body.type, Number(body.accountId) || null);
           return json(res, r.status, r.body);
         }
