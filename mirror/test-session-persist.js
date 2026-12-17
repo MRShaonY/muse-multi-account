@@ -72,5 +72,30 @@ const close = srv => new Promise(r => srv.close(r));
     assert.ok(html.includes('voiceUnsupported') && html.includes('interimResults'));
     assert.ok(!JSON.stringify(html).match(/localStorage\.setItem\('mm-session'/));
   });
+  await t('All Auto Approve OFF beside ON, host-confirmed, then individual enable', async () => {
+    const html = companion.mirrorHtml('1.0.59');
+    assert.ok(html.includes('data-aa-all="1"') && html.includes('data-aa-all="0"'));
+    assert.ok(html.indexOf('allAaOn') < html.indexOf('allAaOff'));
+    assert.ok(html.includes("controlCmd('always-allow-all'"));
+    const { srv, base } = await boot(file);
+    const r = await fetch(base + '/api/mirror/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: 'test-password' }) });
+    const tk = (await r.json()).sessionToken;
+    const cmd = async (type, accountId, payload) => {
+      const rr = await fetch(base + '/api/mirror/command', { method: 'POST',
+        headers: { 'x-mirror-session': tk, 'content-type': 'application/json' },
+        body: JSON.stringify({ id: 'cmd-' + Math.random().toString(16).slice(2) + Date.now(), type, accountId, payload }) });
+      assert.strictEqual(rr.status, 200); const j = await rr.json(); assert.strictEqual(j.status, 'done', JSON.stringify(j)); return j; };
+    const state = async () => (await (await fetch(base + '/api/mirror/state', { headers: { 'x-mirror-session': tk } })).json()).accounts;
+    let accs = await state(); const first = accs[0].id;
+    await cmd('always-allow-all', first, { value: true });
+    accs = await state(); assert.ok(accs.every(a => a.alwaysAllow && a.tier === 'auto'));
+    await cmd('always-allow-all', first, { value: false });
+    accs = await state(); assert.ok(accs.every(a => !a.alwaysAllow && a.tier !== 'auto'));
+    await cmd('always-allow', accs[1].id, { value: true });
+    accs = await state();
+    assert.strictEqual(accs.filter(a => a.alwaysAllow).length, 1);
+    assert.strictEqual(accs.find(a => a.alwaysAllow).id, accs[1].id);
+    await close(srv);
+  });
   console.log(`session-persist ${pass}/${pass} PASS`);
 })().catch(e => { console.error(e); process.exit(1); });

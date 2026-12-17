@@ -2976,6 +2976,27 @@ function bulkTopTier(n, source) {
   saveState(); pushState();
   return { top: top.length, demoted };
 }
+// v1.0.59 All Auto Approve ON/OFF (website): OFF clears Always Allow
+// AND demotes auto tier -> Active for every account (so rotation cannot
+// re-enable anyone); individual toggles then enable chosen accounts.
+function setAllAutoApprove(value, source) {
+  let changed = 0;
+  for (const acc of ACCOUNTS) {
+    if (value) {
+      if (tierOf(acc.id) !== 'auto') { setTier(acc.id, 'auto', source || 'all-auto-approve'); changed += 1; }
+      else if (!alwaysAllow.has(acc.id)) { alwaysAllow.add(acc.id); maybeStartPendingCountdown(acc.id); changed += 1; }
+    } else {
+      if (tierOf(acc.id) === 'auto') { setTier(acc.id, 'active', source || 'all-auto-approve'); changed += 1; }
+      if (alwaysAllow.has(acc.id)) { alwaysAllow.delete(acc.id); cancelCountdown(acc.id, true); }
+    }
+  }
+  recordEvent(value ? 'always_allow_all_on' : 'always_allow_all_off');
+  ensureHiddenAlwaysAllowViews('all-auto-approve');
+  syncTileLoading(); resetSweepSchedule(); saveState(); layoutViews(); pushState();
+  logEvent('always-allow-all', null,
+    `All Auto Approve ${value ? 'ON' : 'OFF'} (${source || 'mirror'}): ${changed} changed, ${ACCOUNTS.length} total`);
+  return { changed, total: ACCOUNTS.length };
+}
 function tierIntervalMs(tier) {
   if (tier === 'auto') return sweepIntervalMs();
   if (tier === 'active') return ACTIVE_TIER_SYNC_MS;
@@ -8358,21 +8379,7 @@ function startCompanion(portTry) {
         saveState(); layoutViews();
         return true;
       },
-      alwaysAllowAll: (value) => {
-        recordEvent(value ? 'always_allow_all_on' : 'always_allow_all_off');
-        if (value) {
-          ACCOUNTS.forEach(a => alwaysAllow.add(a.id));
-          ACCOUNTS.forEach(a => maybeStartPendingCountdown(a.id));
-          for (const k of Object.keys(tileScanLatest)) delete tileScanLatest[k].indicatorSig;
-        } else {
-          alwaysAllow.clear();
-          for (const id of [...pendingCountdowns.keys()]) cancelCountdown(id, true);
-        }
-        ensureHiddenAlwaysAllowViews('companion-toggle-all');
-        syncTileLoading(); resetSweepSchedule();
-        saveState(); layoutViews();
-        return true;
-      },
+      alwaysAllowAll: (value) => setAllAutoApprove(!!value, 'mirror-controls'),
       tier: async (id, p) => setTier(id, p && p.tier, 'mirror-controls'),
       bulkTopTier: async (n) => bulkTopTier(n, 'mirror-controls'),
       priority: async (id, p) => {
