@@ -1152,11 +1152,23 @@ function renderMirrorShareList(d) {
     el.onchange = () => window.museMulti.toggleMirrorShare(Number(el.getAttribute('data-mirror-share')), el.checked);
   });
 }
+let browserLinkUrl = '';
+if ($('copyBrowserLinkBtn')) $('copyBrowserLinkBtn').onclick = async () => {
+  if (!browserLinkUrl) return;
+  try { await navigator.clipboard.writeText(browserLinkUrl); $('copyBrowserLinkBtn').textContent = 'Copied ✓'; }
+  catch { $('copyBrowserLinkBtn').textContent = browserLinkUrl; }
+  setTimeout(() => { $('copyBrowserLinkBtn').textContent = 'Copy link'; }, 2000);
+};
 window.museMulti.onCompanionInfo((d) => {
   const esc = (x) => String(x == null ? '' : x).replace(/&/g, '&amp;').replace(/</g, '&lt;');
   const exp = d.pairingExpiresAt ? new Date(d.pairingExpiresAt).toLocaleTimeString() : '';
   const devices = (d.pairedDevices || []).map(x => esc(x.deviceName || 'device')).join(', ');
   renderMirrorShareList(d);
+  browserLinkUrl = (d.lan && (d.lanUrls || []).length) ? d.lanUrls[0] : (d.mirrorUrl || '');
+  if ($('browserLink')) $('browserLink').textContent = d.listening ? browserLinkUrl : 'Engine link not listening yet — see Settings';
+  if ($('browserPair')) $('browserPair').textContent = d.listening
+    ? ('Pair once: ID ' + (d.userId || '—') + ' · code ' + (d.pairingCode || '—') + (d.lan ? ' · same Wi-Fi' : ' · this PC only (turn LAN on in Settings for phone)'))
+    : '';
   if (!d.enabled) {
     $('companionBox').innerHTML = '<b>Mirror: OFF</b> — turn on "Enable mirror/companion" above. Nothing is listening.';
     return;

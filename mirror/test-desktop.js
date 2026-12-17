@@ -1,5 +1,5 @@
 'use strict';
-// v1.0.50 desktop-first acceptance (inert, VM): many saved profiles,
+// v1.0.51 desktop-first acceptance (inert, VM): many saved profiles,
 // owner chooses 2/3/4/5 simultaneous, easy switching into the grid,
 // independent login partitions untouched. No real accounts.
 const assert = require('assert');

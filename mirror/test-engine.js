@@ -34,8 +34,8 @@ const listen = srv => new Promise(r => srv.listening ? r() : srv.once('listening
   ok('auto approve pause gates countdown+sweep+wake',
     (main.match(/autoApprovePaused/g) || []).length >= 8
     && main.includes('if (!loggedIn || autoApprovePaused) return'));
-  ok('low tier 1/3/5/10h brief staggered wake-check-sleep',
-    main.includes('[1, 3, 5, 10]') && main.includes('lastLowWakeStartAt')
+  ok('low tier 1/3/5/10/24h brief staggered wake-check-sleep',
+    main.includes('[1, 3, 5, 10, 24]') && main.includes('lastLowWakeStartAt')
     && main.includes('brief connect/check/sync, then sleep again')
     && main.includes('sleeping again, next wake in'));
   ok('tiers auto/active/low + bulk top', main.includes('function setTier') && main.includes('function bulkTopTier'));

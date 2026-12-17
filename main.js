@@ -1320,7 +1320,7 @@ function applyStateObject(s) {
       if (known.has(Number(k)) && ['auto', 'active', 'low'].includes(v)) accountTiers[k] = v;
     }
   }
-  if ([1, 3, 5, 10].includes(s.lowTierHours)) lowTierHours = s.lowTierHours;
+  if ([1, 3, 5, 10, 24].includes(s.lowTierHours)) lowTierHours = s.lowTierHours;
   if (s.tierLastSyncAt && typeof s.tierLastSyncAt === 'object') tierLastSyncAt = s.tierLastSyncAt;
   if (s.mirrorSeen && typeof s.mirrorSeen === 'object') historyStore.restoreSeen(s.mirrorSeen);
   // v1.0.5: the old optional PIN is gone (superseded by the mandatory
@@ -2812,7 +2812,7 @@ function startIdleSleepTimer() {
 //           then visible in mobile/browser; asleep between checks.
 // All wakes share the hard pool: shown <=4 + hidden batch <=2.
 let accountTiers = {}; // id -> 'auto'|'active'|'low'
-let lowTierHours = 3; // 1|3|5|10 — brief wake-check-sleep, then asleep (Muse works server-side)
+let lowTierHours = 3; // 1|3|5|10|24 — brief wake-check-sleep, then asleep (Muse works server-side)
 let tierLastSyncAt = {}; // id -> ms, persisted (spacing survives restart)
 let tierAwake = new Set();
 let tierTimer = null;
@@ -8548,7 +8548,7 @@ onApp('toggle-auto-approve-paused', (_e, value) => setAutoApprovePaused(!!value,
 onApp('set-tier', (_e, d) => { if (d) setTier(Number(d.id), d.tier, 'settings'); });
 onApp('bulk-top-tier', (_e, n) => { bulkTopTier(n, 'settings'); });
 onApp('set-low-tier-hours', (_e, value) => {
-  if ([1, 3, 5, 10].includes(Number(value))) {
+  if ([1, 3, 5, 10, 24].includes(Number(value))) {
     lowTierHours = Number(value); saveState();
     logEvent('tier', null, `low tier sync interval set to ${lowTierHours}h`);
     pushState();

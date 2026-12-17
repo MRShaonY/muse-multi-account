@@ -1,5 +1,11 @@
 # Muse Multi — Changelog
 
+## v1.0.51 (2026-12-17, published directly — owner final clarification)
+Clone Master / Dual Space for Muse: 10/20/50/100 Muse logins in one app; light Windows EXE is backend/engine on owner's computer; main UI is browser link + Android app (same page). Browser/mobile home is now an Accounts grid (all accounts, live/sleeping, Open, tick 2-5 + Open selected keeps them live together with switch strip, Auto approve toggle on every card, host-confirmed). Desktop main screen shows browser/phone link + pairing + Copy link button (localhost, or LAN URL when LAN on; no public exposure/firewall change). Outside-home access still needs owner route decision (Tailscale/tunnel) — link is LAN/localhost only today. Tests: clone 4/4 (100 inert, multi-open 5, 6th refused, link markers), inventory 10/10, acceptance 12/12, desktop 6/6, mirror 82, engine 26, history 78, tray 34, auth-entry 33. APK 1051 same signer.
+
+## v1.0.50 (2026-12-17, published directly)
+Desktop 1-5 simultaneous views, easy switching; mobile/other devices fully interactive via Windows host. See memory topic.
+
 ## v1.0.49 (2026-12-17, published — owner workflow: direct publication, automatic update)
 
 Simultaneous-open race fix + real client wiring. v1.0.48: two truly simultaneous opens of one account returned 200/200 with two wake calls and openClients 1/1 (lease recorded only after the async wake). Now the lease is reserved/refcounted synchronously before any await: one shared wake, openClients 2, budget counts reservations, close/revoke during wake handled. Mirror page (Android WebView + Chrome, same client) now uses inventory (zero-wake listing, saved/live/sleeping counts + per-account live/sleeping), open lease on chat open, close on back/switch/unpair/unload; 429 budget-full shown plainly. User data/partitions/auth/integrity/OS permission checks preserved. Tests: inventory concurrent regression (delayed wake), suites, APK 1049 same signer.
