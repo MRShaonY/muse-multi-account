@@ -541,7 +541,13 @@ const mainWrap = kids => el('main', {}, kids);
     runExtractor([mainWrap([]), composer()], '/')));
   ok('root never-connected: preview/unread null',
     !rootFresh.historyConnected && rootFresh.preview === null && rootFresh.unread === null);
-  ok('thread empty while unavailable (no stale messages served)', store.thread('muse-1').messages.length === 0);
+  // v1.0.64: stored thread served STALE while unavailable (sleeping /
+  // syncing must not blank a known chat to 'No messages yet').
+  const staleTh = store.thread('muse-1');
+  ok('thread served stale while unavailable (sleeping)', staleTh.messages.length === 3
+    && staleTh.stale === true && staleTh.historyConnected === false
+    && staleTh.historyReason === 'tile-asleep'
+    && staleTh.messages[0].from === 'me' && staleTh.messages[1].from === 'them');
   const fresh = new HistoryStore();
   const s2 = fresh.markUnavailable('muse-9', 'logged-out');
   ok('never-connected preview/unread null', s2.preview === null && s2.unread === null);
@@ -707,6 +713,133 @@ const mainWrap = kids => el('main', {}, kids);
     && !JSON.stringify(legacy.serializeSeen()).includes('firstSeen'));
 }
 
+// Shape S (v1.0.64 owner screenshot MD 02): user bubbles + assistant
+// prose, each turn in its OWN wrapper (no shared sibling group).
+// User-only strategy (data-testid) used to win best-by-count and
+// assistant prose was dropped unknown/noAnchor — web chat showed
+// only the owner's green messages. Expect both roles, DOM order,
+// user right (me) / assistant left (them), unknown time stays null.
+{
+  const turns = [];
+  for (let i = 0; i < 3; i++) {
+    turns.push(el('div', { class: 'wrap-u' + i }, [
+      el('div', { 'data-testid': 'user-message', class: 'flex justify-end' }, [
+        el('div', { class: 'rounded-2xl bg-neutral-200' }, [],
+          'owner question fixture S ' + i + ' with enough text')])]));
+    turns.push(el('div', { class: 'wrap-a' + i }, [
+      el('div', { class: 'prose markdown container' }, [
+        el('p', {}, [], 'assistant answer fixture S ' + i + ' with enough text to be real')])]));
+  }
+  const n = normalizeExtraction(runExtractor([
+    mainWrap([el('div', { class: 'chat-container' }, turns)]), composer()], '/'));
+  ok('shape S MD02 own-wrapper user+assistant both extracted in order',
+    n.connected && n.messages.length === 6
+    && n.messages.map(m => m.role).join(',') === 'user,assistant,user,assistant,user,assistant',
+    n.strategy + ' ' + JSON.stringify(n.counts) + ' ' + formatParity(n.parity, 'Muse 2'));
+  const storeS = new HistoryStore();
+  storeS.update('muse-2', n);
+  const thS = storeS.thread('muse-2');
+  ok('shape S thread roles user=me/right assistant=them/left, time unknown',
+    thS.messages[0].from === 'me' && thS.messages[1].from === 'them'
+    && thS.messages.every(m => m.at === null && m.atLabel === null));
+}
+// Assistant prose with NO user anchor at all, logged-in chat surface:
+// prose is assistant (chat container + composer), not unknown.
+{
+  const n = normalizeExtraction(runExtractor([
+    mainWrap([el('div', { class: 'chat-container' }, [
+      el('div', { class: 'wrap-a0' }, [el('div', { class: 'prose' }, [
+        el('p', {}, [], 'assistant only fixture answer one with enough text')])]),
+      el('div', { class: 'wrap-a1' }, [el('div', { class: 'prose' }, [
+        el('p', {}, [], 'assistant only fixture answer two with enough text')])]),
+    ])]), composer()], '/'));
+  ok('assistant prose no user anchor -> assistant in logged-in chat',
+    n.connected && !n.needsLogin && n.messages.length === 2
+    && n.messages.every(m => m.role === 'assistant'),
+    n.strategy + ' ' + JSON.stringify(n.counts));
+}
+// Logged-in chat whose assistant prose contains an intro heading +
+// get-started button: chat content, NOT needs-login (v1.0.62 flipped
+// this to needs-login and emptied history). Intro landing fixture
+// above still needs-login with zero messages (no fake intro).
+{
+  const n = normalizeExtraction(runExtractor([
+    mainWrap([el('div', { class: 'chat-container' }, [
+      el('div', { 'data-message-author-role': 'user' }, [], 'what is Muse fixture?'),
+      el('div', { class: 'prose markdown' }, [
+        el('h2', {}, [], 'Welcome to Muse'),
+        el('p', {}, [], 'Here is the tour you asked about, with enough detail.'),
+        el('button', {}, [], 'Get started'),
+      ]),
+    ])]), composer()], '/'));
+  ok('in-prose intro heading/button does not flip logged-in chat to needs-login',
+    n.connected && !n.needsLogin && n.messages.length === 2
+    && n.messages[1].role === 'assistant', JSON.stringify(n.counts));
+  // Sign-in visible but chat container present, composer not yet
+  // rendered (just-woken sleeping tile): transient, not needs-login.
+  const waking = normalizeExtraction(runExtractor([
+    mainWrap([el('div', { class: 'chat-container' }, [
+      el('button', {}, [], 'Sign in'),
+    ])] )], '/'));
+  ok('sign-in + chat container + no composer yet -> not needs-login transient',
+    !waking.needsLogin && waking.reason !== 'needs-login', waking.reason);
+}
+// Store preservation (v1.0.64): empty / user-only / subset /
+// needs-login transient reads never erase stored history.
+{
+  const extS = msgs => normalizeExtraction({ strategy: 'data-role', counts: {},
+    threadKey: 't1', hasComposer: true, hasMain: true, messages: msgs });
+  const full = [
+    { role: 'user', text: 'q fixture store', at: null },
+    { role: 'assistant', text: 'a fixture store answer', at: null },
+    { role: 'user', text: 'q2 fixture store', at: null },
+    { role: 'assistant', text: 'a2 fixture store answer', at: null }];
+  const store = new HistoryStore();
+  store.update('muse-1', extS(full));
+  // Connected-empty transient (AiSolution went empty this way).
+  let snap = store.update('muse-1', extS([]));
+  ok('connected-empty transient preserves stored history stale',
+    !snap.historyConnected && snap.historyReason === 'history-not-loaded'
+    && snap.messageCount === 4 && snap.preview === 'a2 fixture store answer'
+    && snap.previewStale === true && store.thread('muse-1').messages.length === 4
+    && store.thread('muse-1').stale === true);
+  // User-only transient merges, assistant kept.
+  snap = store.update('muse-1', extS([
+    { role: 'user', text: 'q fixture store', at: null },
+    { role: 'user', text: 'q2 fixture store', at: null },
+    { role: 'user', text: 'q3 new fixture store', at: null }]));
+  ok('user-only transient merges, assistant preserved',
+    snap.historyConnected && snap.messageCount === 5
+    && store.thread('muse-1').messages.filter(m => m.role === 'assistant').length === 2
+    && snap.preview === 'q3 new fixture store');
+  // Subset partial read keeps fuller stored copy.
+  snap = store.update('muse-1', extS(full.slice(0, 2)));
+  ok('subset partial read keeps fuller stored history',
+    snap.messageCount === 5 && store.thread('muse-1').messages.length === 5);
+  // Needs-login transient: hidden (zero served, login prompt), not erased.
+  const introExt = normalizeExtraction(runExtractor([mainWrap([
+    el('h1', {}, [], 'A guided tour of Muse'),
+    el('button', {}, [], 'Sign in'),
+  ])], '/'));
+  snap = store.update('muse-1', introExt);
+  ok('needs-login transient hides stored history, does not erase it',
+    snap.needsLogin && snap.messageCount === 0 && snap.preview === null
+    && snap.storedMessageCount === 5 && store.thread('muse-1').messages.length === 0
+    && store.thread('muse-1').needsLogin === true);
+  // Next connected user-only read restores assistant from stored copy.
+  snap = store.update('muse-1', extS([{ role: 'user', text: 'q3 new fixture store', at: null }]));
+  ok('after needs-login transient, connected read restores assistant',
+    snap.historyConnected && !snap.needsLogin
+    && store.thread('muse-1').messages.some(m => m.role === 'assistant'));
+  // Sustained needs-login (3 consecutive) drops stored copy for good
+  // (real logout / intro account: no fake intro ever served).
+  store.update('muse-1', introExt);
+  store.update('muse-1', introExt);
+  snap = store.update('muse-1', introExt);
+  ok('sustained needs-login x3 clears stored history',
+    snap.needsLogin && snap.storedMessageCount === 0 && snap.messageCount === 0);
+}
+
 // ------------------------------------------------- companion integration
 (async () => {
   const store = new HistoryStore();
@@ -717,6 +850,7 @@ const mainWrap = kids => el('main', {}, kids);
   store.update('muse-1', ext([{ role: 'user', text: 'q', at: 1000 }, { role: 'assistant', text: 'a', at: 2000 },
     { role: 'assistant', text: 'new reply', at: 3000 }]));
   let messageCalls = 0, refreshCalls = 0, threadCalls = 0, cachedEmpty = true;
+  const openCalls = [];
   const state = {
     accounts: [
       { id: 1, name: 'Shared', color: '#111', mirrorShare: true },
@@ -748,6 +882,11 @@ const mainWrap = kids => el('main', {}, kids);
         store.update('muse-3', ext([{ role: 'assistant', text: 'late reply', at: 4000 }])); }
       return store.thread('muse-' + id); },
     markSeen: async id => store.markSeen('muse-' + id),
+    // v1.0.64 sleeping open: wake + extract on open (host action).
+    openAccount: async id => { openCalls.push(id);
+      if (id === 4) store.update('muse-4', ext([{ role: 'assistant', text: 'woken on open reply', at: 5000 }]));
+      return true; },
+    threadCached: async id => store.thread('muse-' + id),
     onEvent: () => {},
   };
   const srv = start(0, 'legacy', actions, '1.0.35', { laptopId: 'laptop-H' });
@@ -843,6 +982,33 @@ const mainWrap = kids => el('main', {}, kids);
   await req('/api/mirror/state', { session: sess });
   ok('state fetch triggers host refresh each time (host throttles 2s/profile)',
     refreshCalls === refreshBefore + 2, 'refreshCalls=' + refreshCalls);
+  // v1.0.64 sleeping open wakes + extracts, then thread serves it.
+  const opened = await req('/api/mirror/open', { method: 'POST', session: sess, body: { profileId: 'muse-4' } });
+  const th4 = await req('/api/mirror/thread?profileId=muse-4', { session: sess });
+  ok('sleeping open wakes+extracts, thread returns history',
+    opened.status === 200 && openCalls.includes(4)
+    && th4.j.historyConnected === true && th4.j.messages.length === 1
+    && th4.j.messages[0].text === 'woken on open reply'
+    && th4.j.messages[0].from === 'them' && th4.j.messages[0].role === 'assistant');
+  // Budget full (4 leases held) + known stored chat: stale served,
+  // never blanked to empty / tile-asleep with zero messages.
+  state.accounts.push({ id: 5, name: 'BudgetStale', color: '#555', mirrorShare: true });
+  state.priorityOrder.push(5);
+  store.update('muse-5', ext([{ role: 'user', text: 'budget q', at: 6000 },
+    { role: 'assistant', text: 'budget stale reply', at: 7000 }]));
+  store.markUnavailable('muse-5', 'tile-asleep');
+  for (const pid of ['muse-1', 'muse-2', 'muse-3']) {
+    await req('/api/mirror/open', { method: 'POST', session: sess, body: { profileId: pid } });
+  }
+  const th5 = await req('/api/mirror/thread?profileId=muse-5', { session: sess });
+  ok('budget-full thread serves stored history stale, not empty',
+    th5.status === 200 && th5.j.stale === true && th5.j.historyConnected === false
+    && th5.j.messages.length === 2 && th5.j.messages[1].text === 'budget stale reply'
+    && th5.j.messages[0].from === 'me' && th5.j.messages[1].from === 'them',
+    JSON.stringify(th5.j).slice(0, 200));
+  const pageStale = (await req('/mirror')).text;
+  ok('page stale-note branch for stored chat while sleeping/syncing',
+    pageStale.includes('th&&!th.historyConnected&&(th.messages||[]).length'));
   // Parity line per fetch is a main.js log contract: static markers.
   const mainSrc = require('fs').readFileSync(require('path').join(__dirname, '..', 'main.js'), 'utf8');
   ok('main logs history+parity per fetch, thread/state sources wired',
@@ -850,6 +1016,11 @@ const mainWrap = kids => el('main', {}, kids);
     && mainSrc.includes('refreshMirrorHistoryForStateFetch')
     && mainSrc.includes('FetchThrottle(2000)')
     && mainSrc.includes("logEvent('mirror-parity'"));
+  ok('main sleeping open extracts + threadCached + coalesce upgrade wired',
+    mainSrc.includes("extractHistory(id, { wake: false, source: 'thread' })")
+    && mainSrc.includes('threadCached: async')
+    && mainSrc.includes('existing.promise.catch')
+    && mainSrc.includes('wasSleeping'));
   srv.close();
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);

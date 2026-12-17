@@ -157,6 +157,9 @@ const staggerTimers = new Map(); // v1.0.62 id -> timer (light startup tile stag
 // so a restart never silently stays paused.
 let engineMode = true;
 let startInTray = true;
+let autoStartEngine = true; // v1.0.64 auto-start tray engine on Windows login (per-user)
+let engineAutostartLaunch = false; // launched by the Windows login item (--engine-autostart)
+let engineWatchdogTimer = null;
 let idleSleepMinutes = 10; // 0 = never, else 5|10|30
 let engineNoticeShown = false;
 let trayDefaultV55 = false; // v1.0.55 owner: desktop tray-only by default
@@ -1420,6 +1423,7 @@ function applyStateObject(s) {
   }
   if (typeof s.engineMode === 'boolean') engineMode = s.engineMode;
   if (typeof s.startInTray === 'boolean') startInTray = s.startInTray;
+  if (typeof s.autoStartEngine === 'boolean') autoStartEngine = s.autoStartEngine;
   if ([0, 5, 10, 30].includes(s.idleSleepMinutes)) idleSleepMinutes = s.idleSleepMinutes;
   if (typeof s.engineNoticeShown === 'boolean') engineNoticeShown = s.engineNoticeShown;
   if (typeof s.trayDefaultV55 === 'boolean') trayDefaultV55 = s.trayDefaultV55;
@@ -1476,7 +1480,7 @@ function saveState() {
       autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, instantUiUpdates, advancedMode, companionEnabled, companionLan, companionTestMode, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
       mirrorShareOff: [], mirrorSeen: historyStore.serializeSeen(),
       accountNames: ACCOUNTS.map(a => ({ id: a.id, name: a.name, autoName: a.autoName || null, nameSource: a.nameSource || null })),
-      engineMode, startInTray, idleSleepMinutes, engineNoticeShown, trayDefaultV55,
+      engineMode, startInTray, autoStartEngine, idleSleepMinutes, engineNoticeShown, trayDefaultV55,
       accountTiers, lowTierHours, tierLastSyncAt,
       nextAccountIdFloor,
     }, null, 2);
@@ -1542,7 +1546,7 @@ function statePayload() {
       auth: authPayload(), delays: {}, focusedId, history: [], language, layout,
       needsAllow: [], noButton: {}, pinnedSets: { A: null, B: null, C: null },
       priorityMode, priorityOrder: [], queue: [], scheduled: [], sleepInactive,
-      autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, instantUiUpdates, advancedMode, soundOn, starred: [], templates: [], theme, engineMode, startInTray, idleSleepMinutes, autoApprovePaused, update: updateState, usageReport: null, version: app.getVersion(), uiVersion: currentUiVersion(), uiSource: activeUiSource, lastUiUpdate, viewLoad: {}, diagnostics: { logPath: '', recentLog: [], tileScan: {}, uploadStatus: '', ui: uiDiagnostics(), ram: null },
+      autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, instantUiUpdates, advancedMode, soundOn, starred: [], templates: [], theme, engineMode, startInTray, autoStartEngine, idleSleepMinutes, autoApprovePaused, update: updateState, usageReport: null, version: app.getVersion(), uiVersion: currentUiVersion(), uiSource: activeUiSource, lastUiUpdate, viewLoad: {}, diagnostics: { logPath: '', recentLog: [], tileScan: {}, uploadStatus: '', ui: uiDiagnostics(), ram: null },
     };
   }
   return {
@@ -1554,7 +1558,7 @@ function statePayload() {
     noButton,
     pinnedSets, priorityMode, priorityOrder, queue: queue.map(q => ({ at: q.at, id: q.id, snoozedUntil: q.snoozedUntil })),
     autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, instantUiUpdates, advancedMode, companionEnabled, companionLan, companionTestMode, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
-    engineMode, startInTray, idleSleepMinutes, autoApprovePaused, engine: engineStatus(), lowTierHours,
+    engineMode, startInTray, autoStartEngine, idleSleepMinutes, autoApprovePaused, engine: engineStatus(), lowTierHours,
     update: updateState,
     usageReport: usageReportPayload(),
     version: app.getVersion(),
@@ -1735,6 +1739,9 @@ function ensureHiddenAlwaysAllowViews(reason) {
   for (const id of [...liteAwakeHidden]) {
     if (visibleIds().includes(id) && !idleSleptShown.has(id)) { liteAwakeHidden.delete(id); hiddenCreatedViews.delete(id); continue; }
     if (!alwaysAllow.has(id)) sleepAccountView(id, 'Always Allow OFF while hidden');
+    // v1.0.64: a stuck rotation entry with no view (view destroyed
+    // by another path) blocked that account's wake forever.
+    if (!views.has(id) && !accountBusy(id)) { liteAwakeHidden.delete(id); hiddenCreatedViews.delete(id); }
   }
   const hidden = hiddenAlwaysAllowIds();
   if (!hidden.length) return;
@@ -1753,6 +1760,11 @@ function ensureHiddenAlwaysAllowViews(reason) {
   for (const id of queue) {
     if (awake >= slots) break;
     if (liteAwakeHidden.has(id) || hiddenLoadTimers.has(id)) continue;
+    // Already live (web lease / tier / deferred shown): checked in
+    // place by the sweep tick + preload, parked full-size by
+    // layoutViews — it must not consume a rotation slot or starve
+    // the queue when tray slots are 0.
+    if (views.has(id) && viewLoadState(id).status === 'loaded') continue;
     const due = liteWakePriority.includes(id) || now >= (liteWakeNextAt[id] || 0);
     if (!due) continue;
     liteWakePriority = liteWakePriority.filter(x => x !== id);
@@ -2015,17 +2027,24 @@ function layoutViews(opts) {
     // v1.0.62 remote-login tile: park offscreen full-size (like hidden
     // auto-approve) so capturePage has a real 1000x750 surface even in
     // tray / not shown; a shown tile keeps its normal bounds.
-    if ((idx === -1 || idleSleptShown.has(acc.id)) && loggedIn
-        && remoteLoginIds.has(acc.id)
-        && st !== 'failed' && st !== 'sleeping') {
+    // v1.0.64 tray-hidden approval (owner: engine in tray did NOT
+    // approve; opening from Start menu approved at once). Any live
+    // view that must detect/click while the window is hidden —
+    // Always-Allow (rotation, web-leased, tier, manual wake),
+    // mirror-leased, tier-awake, remote-login — parks offscreen
+    // FULL-SIZE. The old rule parked only rotation-wake views and
+    // gave every other hidden live view 0x0 bounds: the page then
+    // has no layout rects, so approval detection/click (which
+    // require getClientRects) rejected every card in tray.
+    const windowHidden = !win.isVisible() || win.isMinimized()
+      || inTray || trayHideInProgress || shownTilesDeferred;
+    if (loggedIn && st !== 'failed' && st !== 'sleeping'
+        && (remoteLoginIds.has(acc.id) || mirrorLeasedIds.has(acc.id)
+          || tierAwake.has(acc.id)
+          || (alwaysAllow.has(acc.id)
+            && (idx === -1 || idleSleptShown.has(acc.id) || windowHidden || settingsOpen)))) {
       assertTileView(acc.id, v, HIDDEN_OFFSCREEN_BOUNDS, true);
-      expectedTileViews.set(acc.id, { bounds: HIDDEN_OFFSCREEN_BOUNDS, visible: true, hidden: true });
-      continue;
-    }
-    if ((idx === -1 || idleSleptShown.has(acc.id)) && loggedIn && alwaysAllow.has(acc.id)
-        && liteAwakeHidden.has(acc.id)
-        && st !== 'failed' && st !== 'sleeping') {
-      assertTileView(acc.id, v, HIDDEN_OFFSCREEN_BOUNDS, true);
+      try { v.webContents.setBackgroundThrottling(false); } catch {}
       expectedTileViews.set(acc.id, { bounds: HIDDEN_OFFSCREEN_BOUNDS, visible: true, hidden: true });
       continue;
     }
@@ -2337,6 +2356,10 @@ function startTileViewWatchdog() {
   if (tileViewWatchdogTimer) return;
   tileViewWatchdogTimer = setInterval(() => {
     if (!loggedIn || settingsOpen || !win) return;
+    if (!win.isVisible() || win.isMinimized() || inTray) {
+      layoutViews({ push: false }); // keep hidden AA views parked full-size
+      return;
+    }
     for (const id of visibleIds()) {
       if (idleSleptShown.has(id)) continue; // v1.0.36 idle-slept: no watchdog wake
       const t = logTileViewState(id, false);
@@ -2683,7 +2706,7 @@ function maybeRefreshFirebaseSession(reason) {
 function engineStatus() {
   const lite = liteStats();
   return {
-    engineMode, startInTray, idleSleepMinutes, autoApprovePaused,
+    engineMode, startInTray, autoStartEngine, idleSleepMinutes, autoApprovePaused,
     windowVisible: !!(win && win.isVisible() && !win.isMinimized()),
     saved: lite.saved, shown: lite.shown, live: lite.live,
     sleeping: lite.sleeping, maxLive: lite.maxLive, tiers: tierCounts(),
@@ -2732,6 +2755,62 @@ function createTray() {
 }
 function destroyTray() {
   if (tray) { try { tray.destroy(); } catch {} tray = null; }
+}
+// v1.0.64 auto-start on Windows login (owner: tray engine must be
+// alive and approving without opening the app). Electron login item
+// = per-user HKCU Run entry, NO admin. The login item launches with
+// --engine-autostart: with an existing local login the engine enters
+// straight into the tray (like update-resume); a fresh install with
+// no login record still shows the create-login gate, never bypassed.
+const ENGINE_AUTOSTART_ARG = '--engine-autostart';
+function registerAutoStartEngine(reason) {
+  const want = !!(engineMode && autoStartEngine);
+  if (process.platform !== 'win32' || !app.isPackaged) {
+    logEvent('engine', null,
+      `auto-start on Windows login ${want ? 'ON' : 'OFF'} (registration skipped: ${process.platform}${app.isPackaged ? '' : ', unpackaged'}; marker=autostart-${want ? 'on' : 'off'})`);
+    return want;
+  }
+  try {
+    app.setLoginItemSettings({ openAtLogin: want, path: process.execPath, args: [ENGINE_AUTOSTART_ARG] });
+    let verified = null;
+    try {
+      verified = app.getLoginItemSettings({ path: process.execPath, args: [ENGINE_AUTOSTART_ARG] }).openAtLogin;
+    } catch {}
+    logEvent('engine', null,
+      `auto-start on Windows login ${want ? 'registered' : 'removed'} (per-user, no admin; ${reason || 'settings'}; verified=${verified}; marker=autostart-${want ? 'on' : 'off'})`);
+    return verified == null ? want : verified;
+  } catch (e) {
+    logEvent('engine', null, `auto-start registration failed (${(e && e.message) || e}) — engine still runs this session`);
+    return false;
+  }
+}
+// v1.0.64 engine watchdog: while logged in, the tray engine must
+// never silently die — tray icon, approval sweep, tile scan, tier
+// scheduler, companion server and hidden rotation are re-asserted
+// every 15s (all starters are idempotent), and hidden Always-Allow
+// views are re-parked full-size. Companion death is covered here
+// too (the older companion-only watchdog remains as a second net).
+function startEngineWatchdog() {
+  if (engineWatchdogTimer) return;
+  engineWatchdogTimer = setInterval(() => {
+    if (quitting || !loggedIn) return;
+    try {
+      if (engineMode && !tray) { createTray(); if (tray) logEvent('engine', null, 'watchdog: tray icon recreated — engine alive in tray'); }
+      startApprovalSweepTimer();
+      startTileScanTimer();
+      startTierScheduler();
+      startIdleSleepTimer();
+      if (companionEnabled && !companionStatus.listening) {
+        logEvent('engine', null, 'watchdog: companion not listening — restarting it');
+        startCompanion();
+      }
+      ensureHiddenAlwaysAllowViews('engine-watchdog');
+      layoutViews({ push: false });
+    } catch (e) {
+      logEvent('engine', null, `watchdog tick failed (${(e && e.message) || e}) — retrying next tick`);
+    }
+  }, 15000);
+  if (engineWatchdogTimer.unref) engineWatchdogTimer.unref();
 }
 async function captureComposerDraft(id) {
   const view = views.get(id);
@@ -3138,7 +3217,7 @@ function enterApp(enterReason) {
   // If no tray icon can be created, fall back to normal shown tiles
   // — never strand the user without a window.
   let startTrayActive = false;
-  if (engineMode && startInTray && !engineStartHideDone) {
+  if (engineMode && (startInTray || engineAutostartLaunch) && !engineStartHideDone) {
     engineStartHideDone = true;
     createTray();
     if (tray) {
@@ -3180,6 +3259,8 @@ function enterApp(enterReason) {
   startTileScanTimer();
   startAccountNameTimer(); // v1.0.24 name re-scan
   startApprovalSweepTimer();
+  registerAutoStartEngine('app entered'); // v1.0.64 Windows-login autostart
+  startEngineWatchdog(); // v1.0.64 tray engine never silently dies
   startTileViewWatchdog(); // v1.0.23 bounds/visibility drift repair
   ensureHiddenAlwaysAllowViews('enter-app');
   // Update-restart / first entry: re-assert every shown tile once the
@@ -3279,8 +3360,9 @@ function createWindow() {
   // secrets — just yes/no, so a screenshot/log can settle it at once.
   logEvent('startup', null, `v${app.getVersion()} — firebase config loaded: ${firebaseConfig ? 'yes' : 'no'}; local login record exists: ${loginRecord ? 'yes' : 'no'}`);
   if (!ACCOUNTS.some(a => a.id === focusedId)) focusedId = priorityOrder[0];
+  engineAutostartLaunch = process.argv.includes(ENGINE_AUTOSTART_ARG);
   win = new BrowserWindow({
-    height: 900, width: 1600,
+    height: 900, width: 1600, show: !engineAutostartLaunch,
     webPreferences: { backgroundThrottling: false, contextIsolation: true, nodeIntegration: false, preload: path.join(__dirname, 'preload-ui.js') },
   });
   win.loadFile(shellIndexPath()); // v1.0.22 bundled or cached UI bundle
@@ -3293,7 +3375,11 @@ function createWindow() {
     maybeCheckUpdatesOnFocus(); // v1.0.17
     maybeRefreshFirebaseSession('window focus'); // v1.0.27
   });
-  win.webContents.on('render-process-gone', () => recordEvent('crash_or_hang'));
+  win.webContents.on('render-process-gone', () => {
+    recordEvent('crash_or_hang');
+    logEvent('engine', null, 'renderer process gone — reloading shell; tray engine/approval keep running in main');
+    try { win.webContents.reload(); } catch {}
+  });
   win.webContents.on('unresponsive', () => recordEvent('crash_or_hang'));
   // v1.0.9: update check runs at startup, before login — if a newer
   // release exists, the Update button shows on the login screen.
@@ -3321,6 +3407,18 @@ function createWindow() {
   // shows the create-login gate — the flag never creates/bypasses a
   // first login. Update-resume above wins when both apply.
   logEvent('auth-qa', null, `QA enter requested: ${authEntry.qaEnterRequested(process.env, process.argv) ? 'yes' : 'no'}; loggedIn: ${loggedIn ? 'yes' : 'no'}`);
+  // v1.0.64 Windows-login auto-start: enter the tray engine with the
+  // existing local login, window stays hidden, approval/companion run
+  // from boot. No login record = gate is shown, never bypassed.
+  if (engineAutostartLaunch && !loggedIn) {
+    if (authEntry.hasLoginRecord(loginRecord)) {
+      logEvent('engine', null, 'Windows login auto-start — entering tray engine with existing local login (window hidden)');
+      enterWithExistingLocalLogin('Windows login auto-start');
+    } else {
+      logEvent('engine', null, 'Windows login auto-start but no local login yet — showing create-login gate');
+      if (win) win.show();
+    }
+  }
   const qaDecision = authEntry.decideQaEntry({
     qaRequested: authEntry.qaEnterRequested(process.env, process.argv),
     loggedIn, loginRecord,
@@ -3356,10 +3454,10 @@ function createWindow() {
       hideToTray('window close');
     }
   });
-  win.on('hide', () => { if (!windowHiddenSince) windowHiddenSince = Date.now(); });
-  win.on('minimize', () => { if (!windowHiddenSince) windowHiddenSince = Date.now(); });
-  win.on('show', () => { windowHiddenSince = 0; maybeCheckUpdatesOnTrayShow('window show'); });
-  win.on('restore', () => { windowHiddenSince = 0; maybeCheckUpdatesOnTrayShow('window restore'); });
+  win.on('hide', () => { if (!windowHiddenSince) windowHiddenSince = Date.now(); layoutViews({ push: false }); });
+  win.on('minimize', () => { if (!windowHiddenSince) windowHiddenSince = Date.now(); layoutViews({ push: false }); });
+  win.on('show', () => { windowHiddenSince = 0; layoutViews({ push: false }); maybeCheckUpdatesOnTrayShow('window show'); });
+  win.on('restore', () => { windowHiddenSince = 0; layoutViews({ push: false }); maybeCheckUpdatesOnTrayShow('window restore'); });
 }
 
 // ------------------------------------------------------------- auth flow
@@ -5753,8 +5851,7 @@ function sweepIntervalMs() {
 }
 function resetSweepSchedule(from = Date.now()) {
   const interval = sweepIntervalMs();
-  const shown = visibleIds();
-  const on = ACCOUNTS.filter(a => alwaysAllow.has(a.id) && shown.includes(a.id));
+  const on = ACCOUNTS.filter(a => alwaysAllow.has(a.id)); // v1.0.64 all AA, incl. tray-hidden
   on.forEach((acc, i) => {
     // Stagger across the interval so tiles never sweep all at once.
     sweepNextAt[acc.id] = from + Math.min(20000 + i * 10000, Math.round(interval * (i + 1) / (on.length + 1))); // v1.0.63 first sweep soon
@@ -5780,12 +5877,13 @@ function startApprovalSweepTimer() {
     // gated by the toggle (inside wakeHiddenAccount).
     ensureHiddenAlwaysAllowViews('sweep-timer');
     if (!approvalSweep) return;
-    const shown = visibleIds();
     for (const acc of ACCOUNTS) {
-      // Shown ON tiles sweep on their own schedule. Hidden ON accounts
-      // are swept by their rotation wake, never twice.
+      // v1.0.64: every LIVE Always-Allow view sweeps on schedule —
+      // shown, tray-hidden, minimized, web-leased or tier-awake.
+      // Rotation-wake views are swept by their wake, never twice.
       if (!alwaysAllow.has(acc.id) || !views.has(acc.id)) continue;
-      if (!shown.includes(acc.id)) continue;
+      if (liteAwakeHidden.has(acc.id)) continue;
+      if (viewLoadState(acc.id).status !== 'loaded') continue;
       if (!sweepNextAt[acc.id]) {
         sweepNextAt[acc.id] = now + sweepIntervalMs();
         continue;
@@ -8273,16 +8371,29 @@ function mirrorProfileId(id) { return 'muse-' + id; }
 async function extractHistory(id, { wake = false, source = 'timer' } = {}) {
   // Coalesce concurrent extractions for the same profile; sequential
   // fetches each re-extract (v1.0.43: never serve cached empty).
-  if (mirrorHistoryInFlight.has(id)) return mirrorHistoryInFlight.get(id);
+  // v1.0.64: a wake/thread open must not ride an in-flight state/timer
+  // extraction (wake:false marks a sleeping tile tile-asleep and
+  // returns empty) — it chains a fresh waking extraction after it.
+  const existing = mirrorHistoryInFlight.get(id);
+  if (existing) {
+    if ((wake || source === 'thread') && !existing.wake && existing.source !== 'thread') {
+      return existing.promise.catch(() => {}).then(() => extractHistory(id, { wake, source }));
+    }
+    return existing.promise;
+  }
   const run = extractHistoryInner(id, { wake, source });
-  mirrorHistoryInFlight.set(id, run);
-  try { return await run; } finally { mirrorHistoryInFlight.delete(id); }
+  const entry = { promise: run, wake, source };
+  mirrorHistoryInFlight.set(id, entry);
+  try { return await run; } finally {
+    if (mirrorHistoryInFlight.get(id) === entry) mirrorHistoryInFlight.delete(id);
+  }
 }
 async function extractHistoryInner(id, { wake = false, source = 'timer' } = {}) {
   mirrorHistoryFetchGate.stamp(id);
   const pid = mirrorProfileId(id);
   const wasHidden = !visibleIds().includes(id);
-  if (!views.has(id) || viewLoadState(id).status !== 'loaded') {
+  const wasSleeping = !views.has(id) || viewLoadState(id).status !== 'loaded';
+  if (wasSleeping) {
     if (!wake) {
       return historyStore.markUnavailable(pid,
         viewLoadState(id).status === 'failed' ? 'tile-failed' : 'tile-asleep');
@@ -8308,25 +8419,28 @@ async function extractHistoryInner(id, { wake = false, source = 'timer' } = {}) 
     for (let attempt = 0; ; attempt++) {
       const raw = await view.webContents.executeJavaScript(mirrorHistory.extractorScript());
       norm = mirrorHistory.normalizeExtraction(raw);
-      snap = historyStore.update(pid, norm);
-      if (snap.messageCount > 0) break;
+      // v1.0.64: transient reads are NOT applied to the store (an
+      // empty / user-only / needs-login first read on a just-woken
+      // sleeping tile used to clear stored history, then the retry
+      // had nothing left to restore). Only the final read updates.
+      const hasAssistant = (norm.messages || []).some(m => m.role === 'assistant');
       const loadedAt = viewLoadState(id).loadedAt || 0;
       const justLoaded = loadedAt && Date.now() - loadedAt < 30000;
-      const retryable = snap.historyReason !== 'needs-login' && (!snap.historyConnected
-        || snap.historyReason === 'history-not-loaded'
-        || snap.historyReason === 'extraction-empty'
-        || justLoaded);
-      if (!retryable || attempt >= retryDelays.length) break;
+      const retryable = attempt < retryDelays.length && (
+        (norm.messages.length === 0 && (justLoaded || wasSleeping || !norm.connected))
+        || (norm.messages.length > 0 && !hasAssistant && (justLoaded || wasSleeping)));
+      if (!retryable) break;
       await sleep(retryDelays[attempt]);
       if (!views.has(id)) break;
     }
+    snap = historyStore.update(pid, norm);
     // v1.0.62: persist detected not-logged-in state (intro/landing) so
     // every surface shows Login here; a connected extraction clears it.
     try {
       const acc = ACCOUNTS.find(a => a.id === id);
       if (acc) {
         const want = norm.needsLogin || snap.historyReason === 'needs-login' ? true
-          : snap.historyConnected ? false : !!acc.needsLogin;
+          : (norm.connected || snap.historyConnected) ? false : !!acc.needsLogin;
         if (!!acc.needsLogin !== want) {
           acc.needsLogin = want; saveAccounts(); pushState();
           logEvent('mirror', id, `Muse ${id} ${want ? 'not logged in (needs-login detected)' : 'logged in — needs-login cleared'}`);
@@ -8605,7 +8719,17 @@ function startCompanion(portTry) {
       message: async (id, text) => sendMessageInTile(id, text),
       // v1.0.48 open/use lease: wake on demand, one shared host view;
       // close draft-safe-sleeps (sleepAccountView defers when busy).
-      openAccount: async (id) => { mirrorLeasedIds.add(id); const ok = await ensureViewLoaded(id, 'mirror open'); if (!ok) mirrorLeasedIds.delete(id); return ok; },
+      openAccount: async (id) => {
+        mirrorLeasedIds.add(id);
+        const wasLive = views.has(id) && viewLoadState(id).status === 'loaded';
+        const ok = await ensureViewLoaded(id, 'mirror open');
+        if (!ok) { mirrorLeasedIds.delete(id); return ok; }
+        // v1.0.64: opening a sleeping account wakes it AND extracts
+        // its history at once (was: wake only, chat stayed empty /
+        // sleeping-syncing until a later poll happened to read it).
+        if (!wasLive) { try { await extractHistory(id, { wake: false, source: 'thread' }); } catch {} }
+        return ok;
+      },
       closeAccount: async (id) => {
         mirrorLeasedIds.delete(id);
         if (visibleIds().includes(id) || alwaysAllow.has(id)) return true;
@@ -8624,6 +8748,8 @@ function startCompanion(portTry) {
         await extractHistory(id, { wake: true, source: 'thread' });
         return historyStore.thread(mirrorProfileId(id));
       },
+      // Stored thread without waking (budget-full stale serving).
+      threadCached: async (id) => historyStore.thread(mirrorProfileId(id)),
       markSeen: async (id) => {
         const ack = historyStore.markSeen(mirrorProfileId(id));
         saveState(); // persist lastSeen hashes locally
@@ -9100,9 +9226,15 @@ onApp('toggle-engine-mode', (_e, value) => {
     ? 'engine mode ON — close hides to tray, phone/browser is main'
     : 'engine mode OFF — close quits the app');
   if (engineMode) createTray(); else destroyTray();
+  registerAutoStartEngine('engine mode toggle');
   pushState(); refreshTray();
 });
 onApp('toggle-start-in-tray', (_e, value) => { startInTray = !!value; saveState(); pushState(); });
+onApp('toggle-auto-start-engine', (_e, value) => {
+  autoStartEngine = !!value; saveState();
+  registerAutoStartEngine('settings toggle');
+  pushState();
+});
 onApp('set-idle-sleep-minutes', (_e, value) => {
   if ([0, 5, 10, 30].includes(Number(value))) { idleSleepMinutes = Number(value); saveState(); pushState(); }
 });
@@ -9267,6 +9399,12 @@ app.on('second-instance', (_event, argv) => {
   // v1.0.58: a relaunch with --qa-enter while the gate process is still
   // alive (single-instance lock) must enter, not just show the window —
   // argv was previously discarded, so the flag silently did nothing.
+  if (!loggedIn && (argv || []).includes(ENGINE_AUTOSTART_ARG)
+      && authEntry.hasLoginRecord(loginRecord)) {
+    engineAutostartLaunch = true;
+    logEvent('engine', null, 'Windows login auto-start (second launch) — entering tray engine hidden');
+    if (enterWithExistingLocalLogin('Windows login auto-start')) return;
+  }
   if (!loggedIn && authEntry.qaEnterRequested(process.env, argv || [])) {
     logEvent('auth-qa', null, 'QA enter flag received via second launch — entering with existing local login');
     if (enterWithExistingLocalLogin('QA enter flag (second launch)')) return;
@@ -9280,7 +9418,7 @@ app.whenReady().then(() => {
   // (and flush pending uploads) instead of failing silently.
   try {
     if (powerMonitor && typeof powerMonitor.on === 'function') {
-      powerMonitor.on('resume', () => { maybeRefreshFirebaseSession('system resume'); if (loggedIn && companionEnabled && !companionStatus.listening) startCompanion(); });
+      powerMonitor.on('resume', () => { maybeRefreshFirebaseSession('system resume'); if (loggedIn) { if (companionEnabled && !companionStatus.listening) startCompanion(); ensureHiddenAlwaysAllowViews('system-resume'); layoutViews({ push: false }); } });
     }
   } catch {}
 });

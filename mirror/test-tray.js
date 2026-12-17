@@ -10,7 +10,7 @@ const ok = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(`${
 (async () => {
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
-  ok('version 1.0.63', pkg.version === '1.0.63', pkg.version);
+  ok('version 1.0.64', pkg.version === '1.0.64', pkg.version);
   ok('MAX_TRAY_LIVE = 2 total in tray', main.includes('const MAX_TRAY_LIVE = 2'));
   ok('hide unloads shown immediately', main.includes('unloadShownForTray(reason')
     && main.includes('tray hide unload shown view'));
@@ -107,6 +107,51 @@ const ok = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(`${
   ok('peak simulation hide + start-in-tray <=2', sim.hidePeak <= 2 && sim.peakTray <= 2);
   ok('evidence scheduled dues staggered priority-wise',
     ev.scheduled[0].dueOffsetMs === 0 && ev.scheduled[9].dueOffsetMs === 96000);
+
+  // v1.0.64 tray-hidden approval (owner: tray engine did NOT approve;
+  // opening from Start menu approved at once) + Windows-login autostart.
+  const preload = fs.readFileSync(path.join(__dirname, '..', 'preload-ui.js'), 'utf8');
+  const renderer = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'renderer.js'), 'utf8');
+  const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'index.html'), 'utf8');
+  ok('hidden AA/leased/tier views park offscreen full-size (not 0x0)',
+    main.includes('mirrorLeasedIds.has(acc.id)')
+    && main.includes('tierAwake.has(acc.id)')
+    && main.includes('windowHidden || settingsOpen')
+    && main.includes('HIDDEN_OFFSCREEN_BOUNDS, true'));
+  ok('sweep tick covers every live AA view, not only shown',
+    main.includes('every LIVE Always-Allow view sweeps on schedule')
+    && !main.includes('if (!shown.includes(acc.id)) continue;'));
+  ok('stuck rotation entry cleared; live hidden AA checked in place',
+    main.includes('stuck rotation entry with no view')
+    && main.includes("viewLoadState(id).status === 'loaded') continue;"));
+  ok('engine watchdog re-asserts tray/sweep/companion/rotation',
+    main.includes('function startEngineWatchdog()')
+    && main.includes("ensureHiddenAlwaysAllowViews('engine-watchdog')")
+    && main.includes('watchdog: companion not listening')
+    && main.includes('startEngineWatchdog(); // v1.0.64'));
+  ok('autostart registration per-user login item + marker',
+    main.includes('app.setLoginItemSettings({ openAtLogin: want, path: process.execPath, args: [ENGINE_AUTOSTART_ARG] })')
+    && main.includes('marker=autostart-')
+    && main.includes('per-user, no admin'));
+  ok('autostart launch enters tray engine hidden, gate never bypassed fresh',
+    main.includes("const ENGINE_AUTOSTART_ARG = '--engine-autostart'")
+    && main.includes('show: !engineAutostartLaunch')
+    && main.includes('Windows login auto-start — entering tray engine with existing local login (window hidden)')
+    && main.includes('no local login yet — showing create-login gate'));
+  ok('autostart setting persisted + settings checkbox wired',
+    main.includes('autoStartEngine') && main.includes("onApp('toggle-auto-start-engine'")
+    && preload.includes('toggleAutoStartEngine')
+    && renderer.includes('autoStartEngineOn') && indexHtml.includes('autoStartEngineOn'));
+  ok('window hide/minimize/show re-parks AA views',
+    main.includes("win.on('minimize'") && main.includes('layoutViews({ push: false }); });'));
+  // Parking predicate simulation (same shape as layoutViews).
+  const parks = ({ aa, leased, tier, remote, idx, idleSlept, hidden, settings }) =>
+    remote || leased || tier || (aa && (idx === -1 || idleSlept || hidden || settings));
+  ok('parking predicate: tray-hidden leased AA parks, shown visible AA normal',
+    parks({ aa: true, leased: true, idx: 0, idleSlept: true, hidden: true }) === true
+    && parks({ aa: true, idx: 0, idleSlept: false, hidden: false, settings: false }) === false
+    && parks({ aa: true, idx: 0, idleSlept: false, hidden: true }) === true
+    && parks({ aa: false, leased: true, idx: -1, hidden: true }) === true);
 
   console.log(`\ntest-tray: ${pass} pass, ${fail} fail`);
   process.exit(fail ? 1 : 0);

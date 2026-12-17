@@ -176,6 +176,7 @@ function applyI18n() {
   if ($('companionTestOn')) $('companionTestOn').checked = !!state.companionTestMode;
   if ($('engineModeOn')) $('engineModeOn').checked = state.engineMode !== false;
   if ($('startInTrayOn')) $('startInTrayOn').checked = state.startInTray !== false;
+  if ($('autoStartEngineOn')) $('autoStartEngineOn').checked = state.autoStartEngine !== false;
   if ($('autoApprovePausedOn')) $('autoApprovePausedOn').checked = !!state.autoApprovePaused;
   if ($('idleSleepSel')) $('idleSleepSel').value = String(state.idleSleepMinutes != null ? state.idleSleepMinutes : 10);
   if ($('lowTierSel')) $('lowTierSel').value = String(state.lowTierHours || 3);
@@ -869,6 +870,7 @@ if ($('companionLanOn')) $('companionLanOn').onchange = (e) => window.museMulti.
 if ($('companionTestOn')) $('companionTestOn').onchange = (e) => window.museMulti.toggleCompanionTest(e.target.checked);
 if ($('engineModeOn')) $('engineModeOn').onchange = (e) => window.museMulti.toggleEngineMode(e.target.checked);
 if ($('startInTrayOn')) $('startInTrayOn').onchange = (e) => window.museMulti.toggleStartInTray(e.target.checked);
+if ($('autoStartEngineOn')) $('autoStartEngineOn').onchange = (e) => window.museMulti.toggleAutoStartEngine(e.target.checked);
 if ($('autoApprovePausedOn')) $('autoApprovePausedOn').onchange = (e) => window.museMulti.toggleAutoApprovePaused(e.target.checked);
 if ($('idleSleepSel')) $('idleSleepSel').onchange = (e) => window.museMulti.setIdleSleepMinutes(Number(e.target.value));
 if ($('lowTierSel')) $('lowTierSel').onchange = (e) => window.museMulti.setLowTierHours(Number(e.target.value));

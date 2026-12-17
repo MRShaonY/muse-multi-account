@@ -86,6 +86,7 @@ contextBridge.exposeInMainWorld('museMulti', {
   toggleCompanionTest: (v) => ipcRenderer.send('toggle-companion-test', v),
   toggleEngineMode: (v) => ipcRenderer.send('toggle-engine-mode', v),
   toggleStartInTray: (v) => ipcRenderer.send('toggle-start-in-tray', v),
+  toggleAutoStartEngine: (v) => ipcRenderer.send('toggle-auto-start-engine', v),
   setIdleSleepMinutes: (v) => ipcRenderer.send('set-idle-sleep-minutes', v),
   toggleAutoApprovePaused: (v) => ipcRenderer.send('toggle-auto-approve-paused', v),
   setTier: (id, tier) => ipcRenderer.send('set-tier', { id, tier }),

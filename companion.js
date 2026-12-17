@@ -501,6 +501,8 @@ function renderChat(s){var a=selectedAccount();var title=document.getElementById
  else if(s.testMode)html+='<div class="sysNote">'+escHtml(t('testHistory'))+'</div>';
  else if(th&&!(th.messages||[]).length)
   html+='<div class="sysNote">'+escHtml(th.historyConnected?t('emptyChat'):reasonText(th))+'</div>';
+ else if(th&&!th.historyConnected&&(th.messages||[]).length)
+  html+='<div class="sysNote">'+escHtml(reasonText(th))+'</div>'; // v1.0.64 stale stored chat while sleeping/syncing
  else if(!th&&!a.historyConnected)html+='<div class="sysNote">'+escHtml(reasonText(a))+'</div>';
  if(th&&th.messages)th.messages.forEach(function(m){
   var mt=m.atLabel||fmtTime(m.at);
@@ -1061,6 +1063,17 @@ function createMirror(actions, version, opts = {}) {
     }
     return { status: 200, body: { ok: true, added, needsLogin: true } };
   }
+  function sanitizeThreadMessages(raw) {
+    return dedupeMessages((Array.isArray(raw) ? raw : []).slice(-50)
+      .filter(m => m && (m.role === 'user' || m.role === 'assistant' || m.from === 'me' || m.from === 'them'))
+      .map(m => {
+        const role = m.role === 'user' || m.from === 'me' ? 'user' : 'assistant';
+        const at = Number.isFinite(Number(m.at)) && Number(m.at) > 0 ? Number(m.at) : null;
+        return { from: role === 'user' ? 'me' : 'them', role,
+          text: String(m.text || '').slice(0, 4000),
+          at, atLabel: at ? null : validTimeLabel(m.atLabel) };
+      }).filter(m => m.text && !validTimeLabel(m.text)));
+  }
   async function thread(sess, profileId, sessHash) {
     const pid = String(profileId || '');
     const s = testMode ? sample : (actions.getState() || {});
@@ -1079,22 +1092,34 @@ function createMirror(actions, version, opts = {}) {
       let transient = false;
       if (sessHash && !(leases.get(pid) && leases.get(pid).has(sessHash))) {
         const o = await openAccount(sess, pid, sessHash);
-        if (o.status !== 200) return { status: o.status, body: { error: o.body.error, profileId: pid,
-          historyConnected: false, historyReason: 'tile-asleep', testMode: false, messages: [] } };
+        if (o.status !== 200) {
+          // v1.0.64: budget-full / wake-failed must not blank a known
+          // chat — serve the host's stored thread stale, no wake.
+          if (typeof actions.threadCached === 'function') {
+            const cached = (await actions.threadCached(acc.id)) || {};
+            const cachedNeedsLogin = !!cached.needsLogin
+              || cached.historyReason === 'needs-login' || cached.historyReason === 'logged-out';
+            const cachedMessages = cachedNeedsLogin ? []
+              : sanitizeThreadMessages(cached.messages);
+            if (cachedMessages.length || cachedNeedsLogin) {
+              return { status: 200, body: { profileId: pid, needsLogin: cachedNeedsLogin,
+                threadId: String(acc.threadId || (pid + ':main')),
+                historyConnected: false,
+                historyReason: cachedNeedsLogin ? 'needs-login' : 'tile-asleep',
+                stale: cachedMessages.length > 0,
+                syncedAt: Number(cached.syncedAt) || now(), serverTime: now(),
+                testMode: false, messages: cachedMessages } };
+            }
+          }
+          return { status: o.status, body: { error: o.body.error, profileId: pid,
+            historyConnected: false, historyReason: 'tile-asleep', testMode: false, messages: [] } };
+        }
         transient = true;
       }
       let th;
       try { th = (await actions.thread(acc.id)) || {}; }
       finally { if (transient) { try { await closeAccount(sess, pid, sessHash); } catch {} } }
-      const messages = dedupeMessages((Array.isArray(th.messages) ? th.messages : []).slice(-50)
-        .filter(m => m && (m.role === 'user' || m.role === 'assistant' || m.from === 'me' || m.from === 'them'))
-        .map(m => {
-          const role = m.role === 'user' || m.from === 'me' ? 'user' : 'assistant';
-          const at = Number.isFinite(Number(m.at)) && Number(m.at) > 0 ? Number(m.at) : null;
-          return { from: role === 'user' ? 'me' : 'them', role,
-            text: String(m.text || '').slice(0, 4000),
-            at, atLabel: at ? null : validTimeLabel(m.atLabel) };
-        }).filter(m => m.text && !validTimeLabel(m.text)));
+      const messages = sanitizeThreadMessages(th.messages);
       const connected = !!th.historyConnected;
       const needsLogin = !!th.needsLogin || th.historyReason === 'needs-login' || th.historyReason === 'logged-out';
       return { status: 200, body: { profileId: pid, needsLogin,
@@ -1103,8 +1128,12 @@ function createMirror(actions, version, opts = {}) {
         historyReason: connected ? null
           : (typeof th.historyReason === 'string' && th.historyReason !== 'not-shared'
             ? th.historyReason.slice(0, 40) : 'history-not-loaded'),
+        // v1.0.64: stored messages served stale while sleeping /
+        // syncing / not-loaded (only needs-login hides them) — a
+        // known chat never blanks to 'No messages yet'.
+        stale: !connected && !needsLogin && messages.length > 0,
         syncedAt: Number(th.syncedAt) || now(), serverTime: now(),
-        testMode: false, messages: connected && !needsLogin ? messages : [] } };
+        testMode: false, messages: needsLogin ? [] : messages } };
     }
     return { status: 200, body: { profileId: pid, threadId: String(acc.threadId || (pid + ':main')),
       historyConnected: false, historyReason: 'history-not-loaded', testMode: false, messages: [],

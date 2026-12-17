@@ -231,6 +231,12 @@ function extractorScript() {
     // never converted to a fabricated date/first-seen time.
     return { role: role, text: text, at: at, atLabel: at ? null : timeLabelOf(el) };
   }
+  var _ordEls = null;
+  function ordOf(el) {
+    if (!_ordEls) _ordEls = all(document, '*');
+    var i = _ordEls.indexOf(el);
+    return i < 0 ? 999999 : i;
+  }
   function collect(els, roleOf) {
     var out = [], seen = [];
     for (var i = 0; i < els.length; i++) {
@@ -248,7 +254,7 @@ function extractorScript() {
       }
       if (nested) continue;
       var m = toMessage(el, roleOf(el));
-      if (m) { out.push(m); seen.push(el); }
+      if (m) { m._ord = ordOf(el); out.push(m); seen.push(el); }
     }
     return out;
   }
@@ -326,6 +332,62 @@ function extractorScript() {
     while (n && hops++ < 30) { if (n === scopeEl) return true; n = parentOf(n); }
     return false;
   }
+  // v1.0.64 page context, computed BEFORE the broad strategies.
+  // Root cause of the MD 02 regression: assistant prose in its own
+  // wrapper (no user anchor in the same sibling/signature group) was
+  // dropped as unknown/noAnchor, while a user-only strategy
+  // (data-testid/class user bubbles) won best-by-count — web chat
+  // showed only the owner's green messages. Prose is assistant when
+  // the PAGE is a logged-in conversation (composer + conversation
+  // path / chat container / already-extracted messages), never on a
+  // logged-out intro/landing (needsLogin, no fake intro messages).
+  var path = '', search = '';
+  try { path = String(location.pathname || '/'); search = String(location.search || ''); } catch (e) {}
+  var threadKey = 'main';
+  var mPath = path.match(/\\/(?:chat|c|conversation|thread)\\/([A-Za-z0-9_-]{4,80})/);
+  if (mPath) threadKey = mPath[1];
+  else {
+    var mQuery = search.match(/[?&](?:chatId|threadId|conversationId)=([A-Za-z0-9_-]{4,80})/);
+    if (mQuery) threadKey = mQuery[1];
+  }
+  var conversationPath = !!mPath || threadKey !== 'main';
+  var hasComposer = all(document, 'textarea, [contenteditable="true"]').length > 0;
+  var hasChatContainer = all(document, '[data-testid*="chat"], [data-testid*="conversation"], [class*="chat-container"], [class*="conversation"], [class*="thread"]').length > 0;
+  var hasMain = all(document, 'main, [role="main"]').length > 0 || hasChatContainer;
+  var hasPassword = all(document, 'input[type="password"]').length > 0;
+  var loginPage = hasPassword || /\\/(login|signin|sign-in|auth)(\\/|$)/i.test(path);
+  // A sign-in/get-started button or intro heading INSIDE a message
+  // (assistant prose quoting one) is chat content, not a logged-out
+  // landing signal — v1.0.62 counted those and could flip a real
+  // logged-in chat to needs-login, emptying its history.
+  function inMessageContent(el) {
+    var n = el, hops = 0;
+    while (n && hops++ < 12) {
+      var c = cls(n);
+      if (/(^|[\\s_-])(prose|markdown|message-bubble|chat-message|user-message|assistant-message)([\\s_-]|$)/i.test(c)) return true;
+      var dr = String(attr(n, 'data-message-author-role') || attr(n, 'data-role') || '');
+      if (/^(user|assistant)$/i.test(dr)) return true;
+      n = parentOf(n);
+    }
+    return false;
+  }
+  var signInButtons = all(document, 'button, [role="button"], a').filter(function (b) {
+    if (inMessageContent(b)) return false;
+    var bt = rawText(b).trim();
+    return bt.length <= 40 && /^(sign in|log in|login|sign up|get started|continue with .+)$/i.test(bt);
+  }).length;
+  var headingText = all(document, 'h1, h2, h3').filter(function (h) {
+    return !inMessageContent(h);
+  }).map(function (h) { return rawText(h); }).join(' ');
+  var introHeading = /(guided tour|learn more about muse|welcome to muse|meet muse|get to know muse|discover muse)/i.test(headingText);
+  // Sign-in with no composer is needs-login only with no conversation
+  // surface at all: a chat container whose composer has not rendered
+  // yet (just-woken sleeping tile) is a transient, not a logout.
+  var needsLogin = loginPage
+    || (signInButtons > 0 && introHeading)
+    || (signInButtons > 0 && !hasComposer && !conversationPath && !hasChatContainer);
+  var loggedInChatContext = !needsLogin && hasComposer
+    && (conversationPath || hasChatContainer || s1.length + s2.length + s3.length > 0);
   // Strategy 4: aria-labelled messages + role=log/listitem entries.
   var candidateBlocks = 0, candidateTextChars = 0, parityPartial = null;
   function broadStrategies() {
@@ -344,8 +406,16 @@ function extractorScript() {
   var s5 = collect(allEls.filter(function (el) {
     if (excluded(el) || !inMain(el) || hasComposerInside(el) || isControlEl(el)) return false;
     if (!/(^|[\\s_-])(prose|markdown|md-content|rendered-markdown)([\\s_-]|$)/i.test(cls(el))) return false;
-    return cleanText(el).length >= 2 && !!signalRole(el);
-  }), signalRole);
+    if (cleanText(el).length < 2) return false;
+    // v1.0.64: prose in a logged-in conversation is assistant even
+    // with no user anchor in its group (dominant user bubble still
+    // wins inside bubbleRole); prose with no chat context (landing)
+    // stays unknown, never guessed.
+    return !!signalRole(el)
+      || (loggedInChatContext && bubbleRole(el, true) === 'assistant');
+  }), function (el) {
+    return signalRole(el) || (loggedInChatContext ? bubbleRole(el, true) : null);
+  });
   // Strategy 6 + parity (v1.0.42): candidate-block pipeline over ALL
   // repeated-sibling groups in main (not just the single best parent),
   // merged without overlap so nested wrappers / virtualized items /
@@ -535,9 +605,15 @@ function extractorScript() {
     });
     // v1.0.43 signature fallback: blocks each in their own wrapper (no
     // repeated-sibling parent) but sharing a tag+class signature, with
-    // >=2 known role anchors. Only when no sibling group was accepted,
-    // so landing/sidebar repeats without anchors never count.
-    if (!accepted.length || accepted.every(function (g) { return !g.known; })) {
+    // known role anchors. v1.0.64: ALWAYS considered and merged when
+    // non-overlapping — MD 02 shape is user bubbles sharing one
+    // signature and assistant prose sharing another, each in its own
+    // wrapper; the old only-if-nothing-accepted rule kept whichever
+    // group won and dropped the other role entirely. Landing/sidebar
+    // repeats without anchors (and no logged-in chat context) still
+    // never count.
+    {
+      var sigMin = loggedInChatContext ? 2 : 4;
       var sigMap = {};
       allEls.forEach(function (el) {
         if (!inMain(el)) return;
@@ -548,7 +624,7 @@ function extractorScript() {
       var sigGroups = [];
       Object.keys(sigMap).forEach(function (sig) {
         var els = sigMap[sig];
-        if (els.length < 4) return;
+        if (els.length < sigMin) return;
         var classified = els.map(classifyKid)
           .filter(function (x) { return x.cat === 'plausible'; });
         // outermost only: drop nested duplicates of a kept block
@@ -557,26 +633,26 @@ function extractorScript() {
           if (kept.some(function (k) { return overlaps(k.el, x.el); })) return;
           kept.push(x);
         });
-        if (kept.length < 4) return;
-        var known = kept.filter(function (x) { return prelimRole(x.el, parentOf(x.el)); }).length;
+        if (kept.length < sigMin) return;
+        var known = kept.filter(function (x) {
+          return prelimRole(x.el, parentOf(x.el))
+            || (loggedInChatContext && bubbleRole(x.el, true));
+        }).length;
         var total = kept.reduce(function (a, x) { return a + x.text.length; }, 0);
-        if (known < 2 || total < 80) return;
+        if (known < (loggedInChatContext ? 1 : 2) || total < 80) return;
         sigGroups.push({ par: parentOf(kept[0].el), classified: kept,
           plausible: kept, total: total, known: known, score: total + known * 500 });
       });
       sigGroups.sort(function (a, b) { return b.score - a.score; });
-      if (sigGroups.length) {
-        accepted = [];
-        sigGroups.forEach(function (g) {
-          if (accepted.length >= 3) return;
-          var clash = g.classified.some(function (x) {
-            return accepted.some(function (a) {
-              return a.classified.some(function (y) { return overlaps(y.el, x.el); });
-            });
+      sigGroups.forEach(function (g) {
+        if (accepted.length >= 8) return;
+        var clash = g.classified.some(function (x) {
+          return accepted.some(function (a) {
+            return a.classified.some(function (y) { return overlaps(y.el, x.el); });
           });
-          if (!clash) accepted.push(g);
         });
-      }
+        if (!clash) accepted.push(g);
+      });
     }
     var messages = [], unknown = 0, seenIdentity = [];
     accepted.forEach(function (g) {
@@ -611,8 +687,11 @@ function extractorScript() {
       });
       var prelim = seq.map(function (x) { return prelimRole(x.el, g.par); });
       // Prose = assistant once chat context is established by any
-      // known anchor in the same group; prose alone stays unknown.
-      var chatCtx = prelim.some(function (r) { return !!r; });
+      // known anchor in the same group OR by the page being a
+      // logged-in conversation (v1.0.64: assistant prose in its own
+      // wrapper/group has no user anchor beside it); prose with no
+      // chat context at all stays unknown.
+      var chatCtx = loggedInChatContext || prelim.some(function (r) { return !!r; });
       var roles = seq.map(function (x, i) {
         return prelim[i] || bubbleRole(x.el, chatCtx);
       });
@@ -648,7 +727,7 @@ function extractorScript() {
     parityPartial = { visibleBlocks: visible, excluded: excludedCounts,
       unknown: unknown, candidateDepths: depths, heightBuckets: heights,
       scrollContainers: Math.min(scrollContainers, 999) };
-    return messages.map(function (x) { return x.m; });
+    return messages.map(function (x) { x.m._ord = allEls.indexOf(x.el); return x.m; });
   }
   var s6 = candidatePipeline();
   return { s4: s4, s5: s5, s6: s6 };
@@ -719,39 +798,31 @@ function extractorScript() {
   var best = strategies.filter(function (s) { return s.messages.length; })
     .sort(function (a, b) { return b.messages.length - a.messages.length; })[0] || null;
 
-  var path = '', search = '';
-  try { path = String(location.pathname || '/'); search = String(location.search || ''); } catch (e) {}
-  var threadKey = 'main';
-  var mPath = path.match(/\\/(?:chat|c|conversation|thread)\\/([A-Za-z0-9_-]{4,80})/);
-  if (mPath) threadKey = mPath[1];
-  else {
-    var mQuery = search.match(/[?&](?:chatId|threadId|conversationId)=([A-Za-z0-9_-]{4,80})/);
-    if (mQuery) threadKey = mQuery[1];
+  // Page context (path/threadKey/composer/needsLogin/...) was computed
+  // before the broad strategies (v1.0.64, see loggedInChatContext).
+  // v1.0.62 rule kept: intro/marketing text is NEVER a message —
+  // needsLogin empties the extraction, whatever a strategy matched.
+  var merged = [];
+  if (best && !needsLogin) {
+    merged = best.messages.slice();
+    strategies.forEach(function (st) {
+      if (st === best) return;
+      st.messages.forEach(function (m) {
+        var dup = merged.some(function (x) {
+          return x.text === m.text
+            || (m.text.length >= 8 && x.text.indexOf(m.text) >= 0)
+            || (x.text.length >= 8 && m.text.indexOf(x.text) >= 0);
+        });
+        if (!dup) merged.push(m);
+      });
+    });
+    merged.sort(function (a, b) {
+      return (a._ord == null ? 999999 : a._ord) - (b._ord == null ? 999999 : b._ord);
+    });
   }
-  var conversationPath = !!mPath || threadKey !== 'main';
-  var hasComposer = all(document, 'textarea, [contenteditable="true"]').length > 0;
-  var hasChatContainer = all(document, '[data-testid*="chat"], [data-testid*="conversation"], [class*="chat-container"], [class*="conversation"], [class*="thread"]').length > 0;
-  var hasMain = all(document, 'main, [role="main"]').length > 0 || hasChatContainer;
-  var hasPassword = all(document, 'input[type="password"]').length > 0;
-  var loginPage = hasPassword || /\\/(login|signin|sign-in|auth)(\\/|$)/i.test(path);
-  // v1.0.62 not-logged-in detection (owner screenshot: Muse 6 intro
-  // 'A guided tour of Muse...' + 'Learn more about Muse' extracted as
-  // fake chat messages). Logged-out landing = sign-in/log-in buttons
-  // plus marketing intro headings, or sign-in with no composer/chat.
-  // Intro/marketing text is NEVER a message: needsLogin empties the
-  // extraction. Logged-in chats have a composer and no sign-in button,
-  // so they are unaffected; a chat merely mentioning 'sign in' in prose
-  // (no such button, composer present) does not trip this.
-  var signInButtons = all(document, 'button, [role="button"], a').filter(function (b) {
-    var bt = rawText(b).trim();
-    return bt.length <= 40 && /^(sign in|log in|login|sign up|get started|continue with .+)$/i.test(bt);
-  }).length;
-  var headingText = all(document, 'h1, h2, h3').map(function (h) { return rawText(h); }).join(' ');
-  var introHeading = /(guided tour|learn more about muse|welcome to muse|meet muse|get to know muse|discover muse)/i.test(headingText);
-  var needsLogin = loginPage
-    || (signInButtons > 0 && introHeading)
-    || (signInButtons > 0 && !hasComposer && !conversationPath);
-  var messages = needsLogin ? [] : (best ? best.messages.slice(-MAXM) : []);
+  var messages = needsLogin ? [] : merged.slice(-MAXM).map(function (m) {
+    return { role: m.role, text: m.text, at: m.at, atLabel: m.atLabel };
+  });
   // Parity: counts only. extracted/roles describe the FINAL served
   // messages; excluded/depths/heights describe classified candidates.
   // visibleBlocks is recomputed host-side as extracted + sum(excluded).
@@ -764,7 +835,7 @@ function extractorScript() {
     unknown: parity.unknown || 0,
   };
   parity.excluded = parity.excluded || {};
-  parity.excluded.capped = best ? Math.max(0, best.messages.length - messages.length) : 0;
+  parity.excluded.capped = Math.max(0, merged.length - messages.length);
   var shape = domShape();
   var populatedLooking = !loginPage && candidateBlocks >= 2 && candidateTextChars >= 80;
   return {
@@ -1074,7 +1145,7 @@ class HistoryStore {
       e = { messages: [], connected: false, reason: 'history-not-loaded', strategy: 'none',
         counts: {}, threadKey: 'main', updatedAt: 0, preview: null, previewAt: null,
         previewKey: null, everConnected: false, baselineDone: false, seenKeys: [],
-        needsLogin: false };
+        needsLogin: false, needsLoginStreak: 0 };
       this.byProfile.set(profileId, e);
     }
     return e;
@@ -1083,6 +1154,7 @@ class HistoryStore {
   // Apply one normalised extraction. Returns the public snapshot.
   update(profileId, extraction, at = Date.now()) {
     const e = this._entry(profileId);
+    const prevThreadKey = e.threadKey;
     e.strategy = extraction.strategy; e.counts = extraction.counts || {};
     e.threadKey = extraction.threadKey || e.threadKey;
     e.updatedAt = at;
@@ -1092,21 +1164,60 @@ class HistoryStore {
       e.connected = false;
       e.reason = REASONS.includes(extraction.reason) ? extraction.reason : 'extraction-empty';
       e.needsLogin = e.reason === 'needs-login' || e.reason === 'logged-out';
-      if (e.needsLogin) { // intro/marketing is not history: drop it all
-        e.messages = []; e.preview = null; e.previewAt = null; e.previewKey = null;
+      if (e.needsLogin) {
+        // v1.0.64: a needs-login TRANSIENT (just-woken tile, sign-in
+        // flash, composer not rendered) must not erase real stored
+        // history — it is hidden (snapshot/thread serve zero + the
+        // login prompt, so intro/marketing is never shown as chat)
+        // and restored by the next connected read. Only a sustained
+        // needs-login (3 consecutive reads: a real logout / intro
+        // account) drops the stored copy for good.
+        e.needsLoginStreak = (e.needsLoginStreak || 0) + 1;
+        if (e.needsLoginStreak >= 3) {
+          e.messages = []; e.preview = null; e.previewAt = null; e.previewKey = null;
+        }
+      } else {
+        e.needsLoginStreak = 0;
       }
       return this.snapshot(profileId);
     }
-    e.connected = true; e.reason = null; e.everConnected = true; e.needsLogin = false;
+    e.needsLoginStreak = 0;
+    const sameThread = !extraction.threadKey || extraction.threadKey === 'main'
+      || prevThreadKey === 'main' || extraction.threadKey === prevThreadKey;
     // v1.0.61: unknown message time stays unknown. The v1.0.55
     // first-seen fill stamped every old message with the sync time
     // (owner screenshot: all 5:00 PM). Only a real extracted
     // timestamp (at) or visible label (atLabel) is ever shown.
-    e.messages = dedupeMessages((extraction.messages || []).map(m => ({
+    const fresh = dedupeMessages((extraction.messages || []).map(m => ({
       role: m.role, text: m.text,
       at: Number.isFinite(Number(m.at)) && Number(m.at) > 0 ? Number(m.at) : null,
       atLabel: Number(m.at) > 0 ? null : validTimeLabel(m.atLabel),
     })));
+    // v1.0.64: a connected-but-empty / user-only / subset read is a
+    // partial transient (SPA remount, virtual list unmounted,
+    // assistant prose not rendered yet), NOT proof the chat emptied.
+    // It must never erase stored history (AiSolution went empty this
+    // way; MD 02 lost every assistant message). A full read that
+    // includes assistant messages still replaces, so thread switches
+    // and deletions are reflected.
+    const storedHasAssistant = e.messages.some(m => m.role === 'assistant');
+    const freshHasAssistant = fresh.some(m => m.role === 'assistant');
+    if (sameThread && e.messages.length && !fresh.length) {
+      e.connected = false; e.reason = 'history-not-loaded'; e.needsLogin = false;
+      return this.snapshot(profileId); // stored kept, served stale
+    }
+    e.connected = true; e.reason = null; e.everConnected = true; e.needsLogin = false;
+    if (sameThread && storedHasAssistant && fresh.length && !freshHasAssistant) {
+      const known = new Set(e.messages.map(m => m.role + '|' + m.text));
+      e.messages = dedupeMessages([...e.messages,
+        ...fresh.filter(m => !known.has(m.role + '|' + m.text))]).slice(-MAX_MESSAGES);
+    } else if (sameThread && storedHasAssistant && fresh.length
+        && fresh.length < e.messages.length
+        && fresh.every(m => e.messages.some(x => x.role === m.role && x.text === m.text))) {
+      // Subset partial read: keep the fuller stored copy.
+    } else {
+      e.messages = fresh;
+    }
     const latest = e.messages[e.messages.length - 1] || null;
     if (latest) {
       e.preview = latest.text.replace(/\s+/g, ' ').slice(0, MAX_PREVIEW);
@@ -1127,7 +1238,10 @@ class HistoryStore {
     e.reason = REASONS.includes(reason) ? reason : 'extraction-empty';
     if (e.reason === 'needs-login' || e.reason === 'logged-out') {
       e.needsLogin = true;
-      e.messages = []; e.preview = null; e.previewAt = null; e.previewKey = null;
+      e.needsLoginStreak = (e.needsLoginStreak || 0) + 1;
+      if (e.needsLoginStreak >= 3) { // sustained: drop stored copy
+        e.messages = []; e.preview = null; e.previewAt = null; e.previewKey = null;
+      }
     }
     e.updatedAt = Date.now();
     return this.snapshot(profileId);
@@ -1155,16 +1269,23 @@ class HistoryStore {
 
   snapshot(profileId) {
     const e = this._entry(profileId);
+    const hideForLogin = !!e.needsLogin && !e.connected;
     return {
       historyConnected: e.connected,
       historyReason: e.connected ? null : e.reason,
-      needsLogin: !!e.needsLogin && !e.connected,
-      preview: e.everConnected ? e.preview : null,
-      previewAt: e.everConnected ? e.previewAt : null,
-      previewStale: e.everConnected && !e.connected && e.preview != null,
+      needsLogin: hideForLogin,
+      // While needs-login, stored history is hidden (never served as
+      // chat — intro/marketing must not show), but a transient does
+      // not erase it internally (see update()).
+      preview: hideForLogin ? null : (e.everConnected ? e.preview : null),
+      previewAt: hideForLogin ? null : (e.everConnected ? e.previewAt : null),
+      previewStale: !hideForLogin && e.everConnected && !e.connected && e.preview != null,
       unread: e.connected ? this.unreadOf(e) : null, // unavailable != 0 unread
       threadKey: e.threadKey,
-      strategy: e.strategy, counts: e.counts, messageCount: e.messages.length,
+      strategy: e.strategy, counts: e.counts,
+      messageCount: hideForLogin ? 0 : e.messages.length,
+      storedMessageCount: e.messages.length,
+      storedHasAssistant: e.messages.some(m => m.role === 'assistant'),
       updatedAt: e.updatedAt,
     };
   }
@@ -1178,10 +1299,16 @@ class HistoryStore {
       needsLogin: snap.needsLogin,
       threadKey: e.threadKey,
       syncedAt: e.updatedAt || null,
-      messages: e.connected ? e.messages.map(m => ({
+      // v1.0.64: stored messages are served stale while the tile is
+      // asleep / not loaded / extraction-empty (sleeping + syncing
+      // showed 'No messages yet' over a known chat). Only needs-login
+      // hides them (intro is never chat). Roles: user right (me),
+      // assistant left (them); unknown time stays at:null.
+      stale: !e.connected && !snap.needsLogin && e.messages.length > 0,
+      messages: snap.needsLogin ? [] : e.messages.map(m => ({
         from: m.role === 'user' ? 'me' : 'them', role: m.role, text: m.text,
         at: m.at || null, atLabel: m.at ? null : (m.atLabel || null),
-      })) : [],
+      })),
     };
   }
 
