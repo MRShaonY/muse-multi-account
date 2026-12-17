@@ -370,6 +370,12 @@ function createMirror(actions, version, opts = {}) {
   const sessions = new Map();     // sha256(token) -> {userId,laptopId,deviceName,createdAt,expiresAt}
   const commands = new Map();     // id -> {id,type,accountId,status,result,at,promise}
   const pairAttempts = new Map(); // ip -> [timestamps]
+  // v1.0.48 inventory/open leases: listing wakes zero views; opening
+  // wakes ONE shared host view per account (refcounted across clients);
+  // bounded active-view budget; last close draft-safe-sleeps via host.
+  const activeViewBudget = Math.max(1, Math.min(10, Number(opts.activeViewBudget) || 4));
+  const leases = new Map(); // profileId -> Set<sessionHash>
+  const simulatedLive = new Set(); // testMode only
   let pairing = null;             // {hash, expiresAt} — code itself never stored
   const testMode = !!(opts.testMode || actions.testMode);
   // v1.0.30 TEST mode: isolated inert sample profiles. Real accounts,
@@ -478,6 +484,9 @@ function createMirror(actions, version, opts = {}) {
         historyReason: a.historyConnected ? null
           : (typeof a.historyReason === 'string' ? a.historyReason.slice(0, 40) : 'history-not-loaded'),
         previewStale: !!a.previewStale,
+        viewStatus: leases.has(profileId) ? 'live'
+          : (['live','sleeping','offline','failed'].includes(a.viewStatus) ? a.viewStatus : 'sleeping'),
+        openClients: leases.has(profileId) ? leases.get(profileId).size : 0,
       };
     }).sort((x, y) => x.priority - y.priority);
     const body = {
@@ -486,8 +495,9 @@ function createMirror(actions, version, opts = {}) {
       engine: s.engine && typeof s.engine === 'object' ? {
         live: Number(s.engine.live) || 0, sleeping: Number(s.engine.sleeping) || 0,
         saved: Number(s.engine.saved) || accounts.length,
+        activeViewBudget, leasedViews: leases.size,
         lowTierHours: [1, 3, 5, 10].includes(s.engine.lowTierHours) ? s.engine.lowTierHours : 3,
-      } : { live: 0, sleeping: 0, saved: accounts.length, lowTierHours: 3 },
+      } : { live: leases.size, sleeping: Math.max(0, accounts.length - leases.size), saved: accounts.length, lowTierHours: 3, activeViewBudget, leasedViews: leases.size },
       accounts, pendingApprovals: accounts.filter(a => a.needsAllow).map(a => a.id),
       recentResults: [...commands.values()].slice(-20).map(c => ({ id: c.id, receiptId: c.receiptId, hostAckAt: c.hostAckAt, type: c.type, accountId: c.accountId, profileId: c.profileId, status: c.status, result: c.result, at: c.at })),
     };
@@ -618,6 +628,56 @@ function createMirror(actions, version, opts = {}) {
       receiptId: 'rcpt-' + crypto.randomBytes(6).toString('hex'), hostAckAt: now() } };
   }
 
+  function findShared(profileId) {
+    const s = testMode ? sample : (actions.getState() || {});
+    return (s.accounts || []).find(a => String(a.profileId || ('muse-' + a.id)) === String(profileId || '')
+      && a.mirrorShare !== false) || null;
+  }
+  // Inventory: same list every paired client, ZERO wake (no refresh,
+  // no extraction, no open hook) — saved vs live counts separate.
+  function inventory(sess) {
+    const st = sanitizedState(sess);
+    return { status: 200, body: { laptopId, testMode, saved: st.accounts.length,
+      live: st.accounts.filter(a => a.viewStatus === 'live').length,
+      sleeping: st.accounts.filter(a => a.viewStatus === 'sleeping').length,
+      activeViewBudget, accounts: st.accounts, serverTime: now() } };
+  }
+  async function openAccount(sess, profileId, sessHash) {
+    const acc = findShared(profileId);
+    if (!acc) return { status: 404, body: { error: 'unknown profileId for this laptop' } };
+    const pid = String(acc.profileId || ('muse-' + acc.id));
+    const existing = leases.get(pid);
+    if (!existing && leases.size >= activeViewBudget) {
+      return { status: 429, body: { error: 'active-view budget full (' + activeViewBudget + ' live) — close another account first',
+        activeViewBudget, leasedViews: leases.size, viewStatus: 'sleeping' } };
+    }
+    let shared = !!existing;
+    if (!existing) {
+      let ok = true;
+      if (testMode) simulatedLive.add(pid);
+      else if (typeof actions.openAccount === 'function') ok = !!(await actions.openAccount(acc.id));
+      if (!ok) return { status: 503, body: { error: 'host could not wake this account', viewStatus: 'offline', profileId: pid } };
+      leases.set(pid, new Set());
+    }
+    leases.get(pid).add(sessHash);
+    return { status: 200, body: { ok: true, profileId: pid, viewStatus: 'live', shared,
+      openClients: leases.get(pid).size, leasedViews: leases.size, activeViewBudget,
+      receiptId: 'rcpt-' + crypto.randomBytes(6).toString('hex'), hostAckAt: now() } };
+  }
+  async function closeAccount(sess, profileId, sessHash) {
+    const acc = findShared(profileId);
+    if (!acc) return { status: 404, body: { error: 'unknown profileId for this laptop' } };
+    const pid = String(acc.profileId || ('muse-' + acc.id));
+    const set = leases.get(pid);
+    if (set) { set.delete(sessHash); if (!set.size) {
+      leases.delete(pid);
+      if (testMode) simulatedLive.delete(pid);
+      else if (typeof actions.closeAccount === 'function') { try { await actions.closeAccount(acc.id); } catch {} }
+    } }
+    return { status: 200, body: { ok: true, profileId: pid,
+      viewStatus: leases.has(pid) ? 'live' : 'sleeping',
+      openClients: leases.has(pid) ? leases.get(pid).size : 0, leasedViews: leases.size } };
+  }
   // v1.0.43: state FETCH re-extracts first (host throttles per profile,
   // ~2s; live shared tiles only, never wakes sleeping tiles for a poll)
   // so a cached-empty snapshot is never served without an attempt.
@@ -629,10 +689,10 @@ function createMirror(actions, version, opts = {}) {
   }
 
   return {
-    laptopId, pair, auth, sanitizedState, sanitizedStateFresh, command, thread, markSeen,
+    laptopId, pair, auth, sanitizedState, sanitizedStateFresh, command, thread, markSeen, inventory, openAccount, closeAccount, activeViewBudget,
     pairingCode: () => currentCode,
     newPairingCode: () => { currentCode = newPairingCode(); return currentCode; },
-    revoke: token => sessions.delete(sha256(token)),
+    revoke: token => { const h = sha256(token); for (const [pid, set] of leases) { set.delete(h); if (!set.size) leases.delete(pid); } return sessions.delete(h); },
     revokeAll: () => sessions.clear(),
     testMode,
     pairedDevices: () => [...sessions.values()].map(x => ({ deviceName: x.deviceName || 'device', userId: x.userId, pairedAt: x.createdAt, expiresAt: x.expiresAt })),
@@ -687,6 +747,17 @@ function start(port, token, actions, version, opts = {}) {
             return json(res, 200, { notModified: true, stateHash: st.stateHash, serverTime: st.serverTime });
           }
           return json(res, 200, st);
+        }
+        if (url.pathname === '/api/mirror/inventory' && req.method === 'GET') {
+          const r = mirror.inventory(sess); return json(res, r.status, r.body);
+        }
+        if ((url.pathname === '/api/mirror/open' || url.pathname === '/api/mirror/close') && req.method === 'POST') {
+          const body = await readBody();
+          const h = sha256(String(req.headers['x-mirror-session'] || ''));
+          const r = url.pathname.endsWith('/open')
+            ? await mirror.openAccount(sess, body.profileId, h)
+            : await mirror.closeAccount(sess, body.profileId, h);
+          return json(res, r.status, r.body);
         }
         if (url.pathname === '/api/mirror/thread' && req.method === 'GET') {
           const r = await mirror.thread(sess, url.searchParams.get('profileId'));
