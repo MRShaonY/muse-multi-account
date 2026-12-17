@@ -446,10 +446,66 @@ const AUTO_INSTALL_DELAY_MS = Number(process.env.MUSE_MULTI_AUTO_INSTALL_DELAY_M
 // applies). { version, count } — count is consecutive failures.
 let updateInstallFailure = null;
 function updateFailureMessage(version, count, error) {
-  const base = `Update v${version} failed to install — click to retry. Nothing was changed; you are still on v${app.getVersion()}.${error ? ` Reason: ${error}` : ''}`;
-  return count >= 2
-    ? `${base} If it keeps failing, download the Muse-Multi-Setup-${version}-firebase.zip and extract it over the app folder (app closed first) — logins and settings are preserved.`
-    : base;
+  const base = `Update v${version} failed to install. Nothing was changed; you are still on v${app.getVersion()}.${error ? ` Reason: ${error}` : ''}`;
+  const retry = ` It will retry automatically in about ${Math.round(updateRetryBackoffMs(count) / 60000)} min — or click the Update button to retry now.`;
+  return count >= 3
+    ? `${base}${retry} If it keeps failing, download Muse-Multi-Setup-${version}.exe from the release page and run it — logins and settings are preserved.`
+    : `${base}${retry}`;
+}
+// v1.0.54 (owner stuck on v1.0.51, orange "click to retry (v1.0.53)"):
+// a failed install used to block automatic install for that version
+// FOREVER (maybeScheduleAutoInstall returned early, persisted across
+// launches) and click-retry re-ran the identical failing route. Now:
+// automatic retry with backoff (5/10/20/40/60 min by failure count),
+// click retry clears the block and falls back to the other route
+// (NSIS <-> zip) when the first route cannot start.
+const UPDATE_RETRY_BASE_MS = Number(process.env.MUSE_MULTI_UPDATE_RETRY_BASE_MS) || 5 * 60 * 1000;
+function updateRetryBackoffMs(count) {
+  const n = Math.max(1, Number(count) || 1);
+  return Math.min(60 * 60 * 1000, UPDATE_RETRY_BASE_MS * (2 ** (n - 1)));
+}
+let updateRetryTimer = null;
+function noteUpdateInstallFailure(version, error) {
+  eventStore.updateFailStreak = (eventStore.updateFailStreak || 0) + 1;
+  eventStore.lastUpdateFailure = {
+    version, at: new Date().toISOString(),
+    count: eventStore.updateFailStreak, error: error || null,
+  };
+  updateInstallFailure = { ...eventStore.lastUpdateFailure };
+  saveEventStore();
+  logEvent('update-install-failed', null,
+    `v${version} install failed (${updateInstallFailure.count} time(s)): ${error || 'unknown reason'} — automatic retry in about ${Math.round(updateRetryBackoffMs(updateInstallFailure.count) / 60000)} min, click retries now`);
+}
+// Schedule the automatic retry for a staged-but-failed update. When the
+// backoff has already elapsed, go straight back to ready + countdown.
+function scheduleUpdateAutoRetry(reason) {
+  if (!stagedUpdate || !updateInstallFailure
+      || updateInstallFailure.version !== stagedUpdate.version) return false;
+  const version = stagedUpdate.version;
+  const failedAt = Date.parse(updateInstallFailure.at || '') || 0;
+  const nextAt = failedAt + updateRetryBackoffMs(updateInstallFailure.count);
+  const waitMs = nextAt - Date.now();
+  if (waitMs <= 0) {
+    autoInstallAttempted.delete(version);
+    setUpdateState({
+      message: `Update ready: v${version}. Retrying automatic install now (previous attempt failed${updateInstallFailure.error ? `: ${updateInstallFailure.error}` : ''}).`,
+      progress: null, status: 'ready', version, asset: stagedUpdate.asset || updateState.asset || null,
+    });
+    logEvent('update-auto-retry', null, `v${version}: backoff elapsed (${reason || 'schedule'}) — automatic install retrying`);
+    maybeScheduleAutoInstall();
+    return true;
+  }
+  setUpdateState({
+    message: updateFailureMessage(version, updateInstallFailure.count, updateInstallFailure.error),
+    progress: null, status: 'install-failed', version,
+    asset: stagedUpdate.asset || updateState.asset || null,
+  });
+  if (updateRetryTimer) clearTimeout(updateRetryTimer);
+  updateRetryTimer = setTimeout(() => scheduleUpdateAutoRetry('backoff timer'), waitMs + 1000);
+  if (updateRetryTimer.unref) updateRetryTimer.unref();
+  logEvent('update-auto-retry', null,
+    `v${version}: automatic install retry in about ${Math.max(1, Math.round(waitMs / 60000))} min (${reason || 'schedule'})`);
+  return true;
 }
 let autoDownloadInFlight = null; // version currently downloading in background
 let updateNotifiedVersion = null;
@@ -1164,11 +1220,7 @@ function loadEventStore() {
         count: eventStore.updateFailStreak,
         error,
       };
-      updateInstallFailure = {
-        version: applyResult.version,
-        count: eventStore.updateFailStreak,
-        error,
-      };
+      updateInstallFailure = { ...eventStore.lastUpdateFailure };
       logEvent('update-install-failed', null, `v${applyResult.version} apply failed: ${error}`);
     }
     if (eventStore.pendingUpdateVersion === applyResult.version) {
@@ -1191,15 +1243,14 @@ function loadEventStore() {
       eventCounts.recordCount(eventStore, app.getVersion(), 'update_fail');
       eventCounts.recordCount(eventStore, app.getVersion(), 'update_install_fail');
       eventStore.updateFailStreak = (eventStore.updateFailStreak || 0) + 1;
+      const reason = 'the installer ran but the app reopened on the old version (install did not take, or an old shortcut/copy was reopened)';
       eventStore.lastUpdateFailure = {
         version: eventStore.pendingUpdateVersion,
         at: new Date().toISOString(),
         count: eventStore.updateFailStreak,
+        error: reason,
       };
-      updateInstallFailure = {
-        version: eventStore.pendingUpdateVersion,
-        count: eventStore.updateFailStreak,
-      };
+      updateInstallFailure = { ...eventStore.lastUpdateFailure };
     }
     eventStore.pendingUpdateVersion = null;
   } else if (eventStore.lastUpdateFailure
@@ -1210,6 +1261,7 @@ function loadEventStore() {
       version: eventStore.lastUpdateFailure.version,
       count: eventStore.lastUpdateFailure.count || eventStore.updateFailStreak || 1,
       error: eventStore.lastUpdateFailure.error || null,
+      at: eventStore.lastUpdateFailure.at || null,
     };
   }
   saveEventStore();
@@ -7099,9 +7151,17 @@ function maybeScheduleAutoInstall() {
   const version = stagedUpdate.version;
   if (updateState.status !== 'ready' || updateState.version !== version) return;
   if (autoInstallTimer) return; // countdown already running
-  if (autoInstallAttempted.has(version)) return; // one auto attempt per launch
   if (autoInstallPostponedVersion === version) return; // Cancel pressed
-  if (updateInstallFailure && updateInstallFailure.version === version) return;
+  // v1.0.54: a previous failure delays, never permanently blocks.
+  if (updateInstallFailure && updateInstallFailure.version === version) {
+    const failedAt = Date.parse(updateInstallFailure.at || '') || 0;
+    if (Date.now() - failedAt < updateRetryBackoffMs(updateInstallFailure.count)) {
+      scheduleUpdateAutoRetry('countdown gate');
+      return;
+    }
+    autoInstallAttempted.delete(version); // backoff elapsed: retry allowed
+  }
+  if (autoInstallAttempted.has(version)) return; // one attempt per backoff window
   if (!app.isPackaged && !process.env.MUSE_MULTI_INSTALL_DIR) return;
   // v1.0.17: never count down to an apply that cannot write the install
   // folder — banner instead, app stays open. v1.0.18: the NSIS route
@@ -7209,11 +7269,8 @@ function restoreStagedUpdate() {
   };
   lastAvailableVersion = ready.version;
   if (updateInstallFailure && updateInstallFailure.version === ready.version) {
-    setUpdateState({
-      message: updateFailureMessage(ready.version, updateInstallFailure.count, updateInstallFailure.error),
-      progress: null, status: 'install-failed', version: ready.version, asset: ready.asset || null,
-    });
-    logEvent('update-install-failed', null, `v${ready.version} failed to install ${updateInstallFailure.count} time(s) — showing retry, not a silent ready loop`);
+    logEvent('update-install-failed', null, `v${ready.version} failed to install ${updateInstallFailure.count} time(s) — automatic retry with backoff, click retries now`);
+    scheduleUpdateAutoRetry('startup restore');
     return;
   }
   setUpdateState({
@@ -7231,10 +7288,7 @@ async function downloadUpdateInBackground(res) {
   if (!version || !asset) return false;
   if (stagedUpdate && stagedUpdate.version === version) {
     if (updateInstallFailure && updateInstallFailure.version === version) {
-      setUpdateState({
-        message: updateFailureMessage(version, updateInstallFailure.count, updateInstallFailure.error),
-        progress: null, status: 'install-failed', version, asset,
-      });
+      scheduleUpdateAutoRetry('already staged');
     } else {
       setUpdateState({
         message: `Update ready: v${version}.`,
@@ -7277,11 +7331,7 @@ async function downloadUpdateInBackground(res) {
     fs.writeFileSync(path.join(base, 'ready.json'), JSON.stringify(stagedUpdate, null, 2));
     recordEvents(['update_downloaded_auto', 'update_download_success']);
     if (updateInstallFailure && updateInstallFailure.version === version) {
-      setUpdateState({
-        asset,
-        message: updateFailureMessage(version, updateInstallFailure.count, updateInstallFailure.error),
-        progress: null, status: 'install-failed', version,
-      });
+      scheduleUpdateAutoRetry('fresh download');
     } else {
       setUpdateState({
         asset,
@@ -7389,9 +7439,8 @@ async function checkUpdatesInner(manual, reason) {
       if (updateInstallFailure && updateInstallFailure.version === res.version) {
         setUpdateState({
           asset: res.asset, exeAsset: res.exeAsset || null, zipAsset: res.zipAsset || null, lastCheckedAt: at,
-          message: updateFailureMessage(res.version, updateInstallFailure.count, updateInstallFailure.error),
-          progress: null, status: 'install-failed', version: res.version,
         });
+        scheduleUpdateAutoRetry('check cycle');
       } else {
         setUpdateState({
           asset: res.asset, exeAsset: res.exeAsset || null, zipAsset: res.zipAsset || null, lastCheckedAt: at,
@@ -7580,8 +7629,10 @@ async function applyStagedUpdate(version, stagingRoot, installDir) {
     deleteResumeToken();
     eventStore.pendingUpdateVersion = null;
     saveEventStore();
-    const msg = `Update v${version} could not start installing (the update helper did not respond) — nothing was changed and the app stays open. Click to retry.`;
+    noteUpdateInstallFailure(version, 'the update helper did not respond');
+    const msg = updateFailureMessage(version, updateInstallFailure.count, updateInstallFailure.error);
     setUpdateState({ message: msg, progress: null, status: 'install-failed', version });
+    scheduleUpdateAutoRetry('heartbeat abort');
     logEvent('updater', null, `apply heartbeat not seen within ${Math.round(heartbeatWaitMs / 1000)}s — aborting update v${version}, app NOT quitting`);
     recordEvents(['update_fail', 'update_install_fail', 'heartbeat_abort']);
     return false;
@@ -7624,14 +7675,26 @@ async function applyNsisUpdate(version, installerPath) {
   eventStore.pendingUpdateVersion = version;
   saveEventStore();
   writeResumeToken(version);
-  const waitMs = Number(process.env.MUSE_MULTI_INSTALLER_WAIT_MS) || 2000;
-  const res = await updater.spawnInstaller(installerPath, { waitMs });
+  // v1.0.54: install into THIS copy's folder when it is writable, so
+  // the update cannot land in a different copy while the owner's
+  // shortcut keeps opening the old version. Program Files (admin)
+  // keeps the default per-user target. Quit as soon as the installer
+  // is confirmed started — it waits for this app to close.
+  const installDir = currentInstallDir();
+  const args = ['/S', '--force-run'];
+  if (!/\\program files/i.test(installDir) && updater.isInstallDirWritable(installDir).ok) {
+    args.push(`/D=${installDir}`);
+  }
+  const waitMs = Number(process.env.MUSE_MULTI_INSTALLER_WAIT_MS) || 800;
+  const res = await updater.spawnInstaller(installerPath, { waitMs, args });
   if (!res.alive) {
     deleteResumeToken();
     eventStore.pendingUpdateVersion = null;
     saveEventStore();
-    const msg = `Update v${version} could not start installing (the installer did not start${res.error ? `: ${res.error}` : ''}) — nothing was changed and the app stays open. Click to retry.`;
+    noteUpdateInstallFailure(version, `the installer did not start${res.error ? `: ${res.error}` : ''}`);
+    const msg = updateFailureMessage(version, updateInstallFailure.count, updateInstallFailure.error);
     setUpdateState({ message: msg, progress: null, status: 'install-failed', version });
+    scheduleUpdateAutoRetry('installer not started');
     logEvent('updater', null, `NSIS installer not started for v${version} (${res.error || 'unknown'}) — aborting update, app NOT quitting`);
     recordEvents(['update_fail', 'update_install_fail']);
     return false;
@@ -7645,32 +7708,85 @@ async function applyNsisUpdate(version, installerPath) {
 async function installUpdate() {
   // 'install-failed' is the retry click after a rolled-back apply:
   // with staging present it re-applies; without, it re-downloads.
-  const ready = (['ready', 'countdown', 'install-failed', 'install-blocked'].includes(updateState.status)) && stagedUpdate;
+  // v1.0.54: click retry always really retries — clears the backoff/
+  // attempted/postponed blocks, verifies the staged files still exist
+  // (missing/corrupt staging re-downloads), and if the first route
+  // cannot start it falls back to the other route (NSIS <-> zip)
+  // instead of looping the identical failure.
+  let ready = (['ready', 'countdown', 'install-failed', 'install-blocked'].includes(updateState.status)) && stagedUpdate;
+  if (ready) {
+    const stagedPath = stagedUpdate.kind === 'nsis' ? stagedUpdate.installerPath : stagedUpdate.stagingRoot;
+    if (!stagedPath || !fs.existsSync(stagedPath)) {
+      logEvent('update-retry', null, `staged v${stagedUpdate.version} files missing — re-downloading instead of retrying a broken staging`);
+      cleanupStagedUpdate(stagedUpdate.version);
+      ready = false;
+    }
+  }
   if (ready) clearAutoInstallTimer(); // manual click / auto fire: countdown over
-  if (!ready && !((updateState.status === 'available' || updateState.status === 'install-failed') && updateState.asset)) return;
+  if (!ready && !((updateState.status === 'available' || updateState.status === 'install-failed') && (updateState.asset || updateState.version))) return;
   const version = ready ? stagedUpdate.version : updateState.version;
   const asset = ready ? stagedUpdate.asset : updateState.asset;
+  autoInstallAttempted.delete(version);
+  if (autoInstallPostponedVersion === version) autoInstallPostponedVersion = null;
+  if (updateRetryTimer) { clearTimeout(updateRetryTimer); updateRetryTimer = null; }
   const installDir = currentInstallDir();
   if (!app.isPackaged && !process.env.MUSE_MULTI_INSTALL_DIR) {
     setUpdateState({ message: 'In-app update works in the packaged app, not in this dev run.', status: 'error' });
     return;
   }
   if (ready) {
+    const firstKind = stagedUpdate.kind;
+    let started = false;
     try {
-      if (stagedUpdate.kind === 'nsis' && stagedUpdate.installerPath) {
+      if (firstKind === 'nsis' && stagedUpdate.installerPath) {
         // v1.0.18: no writable guard — the installer installs per-user
         // itself (also the migration out of Program Files/portable).
-        await applyNsisUpdate(version, stagedUpdate.installerPath);
+        started = await applyNsisUpdate(version, stagedUpdate.installerPath);
       } else {
         // Zip fallback keeps the v1.0.17 writable guard + heartbeat.
         if (!guardInstallWritable(version, asset, installDir)) return;
-        await applyStagedUpdate(version, stagedUpdate.stagingRoot, installDir);
+        started = await applyStagedUpdate(version, stagedUpdate.stagingRoot, installDir);
       }
     } catch (e) {
       recordEvents(['update_fail', 'update_install_fail']);
-      const msg = `Update failed: ${(e && e.message) || e} Nothing was changed — click to retry.`;
+      noteUpdateInstallFailure(version, (e && e.message) || String(e));
+      const msg = updateFailureMessage(version, updateInstallFailure.count, updateInstallFailure.error);
       setUpdateState({ message: msg, progress: null, status: 'install-failed', version, asset });
       logEvent('update-failed', null, msg);
+      scheduleUpdateAutoRetry('apply exception');
+    }
+    if (started) return;
+    // v1.0.54 fallback route: the first route could not start — try
+    // the other one now (fresh download) rather than looping.
+    logEvent('update-retry', null, `v${version} ${firstKind} route could not start — falling back to ${firstKind === 'nsis' ? 'zip' : 'installer'} route`);
+    const urls = updater.assetUrls(version);
+    const base = updateStagingBase();
+    const versionDir = path.join(base, `v${version}`);
+    try {
+      fs.rmSync(versionDir, { force: true, recursive: true });
+      fs.mkdirSync(versionDir, { recursive: true });
+      let staged = null;
+      if (firstKind === 'nsis') {
+        if (!guardInstallWritable(version, urls.zipAsset, installDir)) return;
+        staged = await downloadZipAsset(version, urls.zipAsset, versionDir);
+      } else {
+        staged = await downloadInstallerAsset(version, urls.exeAsset, versionDir);
+      }
+      stagedUpdate = staged;
+      fs.mkdirSync(base, { recursive: true });
+      fs.writeFileSync(path.join(base, 'ready.json'), JSON.stringify(stagedUpdate, null, 2));
+      const ok = staged.kind === 'nsis'
+        ? await applyNsisUpdate(version, staged.installerPath)
+        : await applyStagedUpdate(version, staged.stagingRoot, installDir);
+      if (!ok) scheduleUpdateAutoRetry('fallback route failed');
+    } catch (e) {
+      recordEvents(['update_fail', 'update_download_fail']);
+      noteUpdateInstallFailure(version, `fallback download/apply failed: ${(e && e.message) || e}`);
+      setUpdateState({
+        message: updateFailureMessage(version, updateInstallFailure.count, updateInstallFailure.error),
+        progress: null, status: 'install-failed', version, asset,
+      });
+      scheduleUpdateAutoRetry('fallback exception');
     }
     return;
   }

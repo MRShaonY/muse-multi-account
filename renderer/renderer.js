@@ -416,14 +416,18 @@ function renderUpdate() {
   const ub2 = $('updateBanner');
   if (ub2) {
     // v1.0.17: banner also for install-blocked (admin install folder).
-    const show = u.status === 'countdown' || u.status === 'install-blocked';
+    // v1.0.54: install-failed banner shows the plain reason + automatic
+    // retry time (message from main), not just an orange button.
+    const show = u.status === 'countdown' || u.status === 'install-blocked' || u.status === 'install-failed';
     ub2.classList.toggle('hidden', !show);
     if (show) {
-      $('updateBannerText').textContent = (u.status === 'install-blocked' ? t('updBlockedBanner') : t('updBanner'))
-        .replace('{version}', u.version || '')
-        .replace('{sec}', u.countdownSec != null ? u.countdownSec : '');
+      $('updateBannerText').textContent = u.status === 'install-failed'
+        ? (u.message || t('updInstallFailed'))
+        : (u.status === 'install-blocked' ? t('updBlockedBanner') : t('updBanner'))
+          .replace('{version}', u.version || '')
+          .replace('{sec}', u.countdownSec != null ? u.countdownSec : '');
       $('updateBannerCancel').textContent = t('updCancel');
-      $('updateBannerCancel').classList.toggle('hidden', u.status === 'install-blocked');
+      $('updateBannerCancel').classList.toggle('hidden', u.status !== 'countdown');
     }
   }
 }
@@ -622,7 +626,7 @@ function renderAuth() {
         : `Installing v${u.version} — the app will close and reopen…`;
   }
   const us = $('authUpdateStatus');
-  const showStatus = ['idle', 'checking', 'up-to-date', 'no-release', 'error'].includes(u.status);
+  const showStatus = ['idle', 'checking', 'up-to-date', 'no-release', 'error', 'install-failed', 'install-blocked'].includes(u.status);
   us.classList.toggle('hidden', !showStatus);
   if (showStatus) us.textContent = u.status === 'checking' ? 'Checking for updates…' : (u.message || '');
 }

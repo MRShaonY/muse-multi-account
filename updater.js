@@ -775,18 +775,27 @@ async function spawnInstaller(installerPath, opts) {
   child.on('exit', (code) => { exited = code; });
   child.unref();
   const pid = child.pid || null;
-  // NSIS silent install takes seconds; a process that dies inside the
-  // wait window (blocked, bad binary, instant error) is NOT started.
+  // v1.0.54: only a spawn error or a NONZERO early exit means the
+  // installer did not start. Exit code 0 inside the wait window means
+  // it handed off / finished its first stage — the old code treated
+  // that as failure, kept the app open, and every retry looped the
+  // same way while the installer waited for the app to close.
   const deadline = Date.now() + waitMs;
   while (Date.now() < deadline) {
     if (spawnError) return { pid, alive: false, error: spawnError };
     if (exited !== null) {
-      return { pid, alive: false, error: `installer exited immediately (code ${exited})` };
+      return exited === 0
+        ? { pid, alive: true, exitedZero: true, error: null }
+        : { pid, alive: false, error: `installer exited immediately (code ${exited})` };
     }
-    await new Promise(r => setTimeout(r, 200));
+    await new Promise(r => setTimeout(r, 100));
   }
   if (spawnError) return { pid, alive: false, error: spawnError };
-  if (exited !== null) return { pid, alive: false, error: `installer exited immediately (code ${exited})` };
+  if (exited !== null) {
+    return exited === 0
+      ? { pid, alive: true, exitedZero: true, error: null }
+      : { pid, alive: false, error: `installer exited immediately (code ${exited})` };
+  }
   let alive = false;
   if (pid) {
     try { process.kill(pid, 0); alive = true; } catch { alive = false; }
