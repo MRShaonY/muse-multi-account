@@ -1026,3 +1026,7 @@ needs the normal auto update once; restart-free applies after that.
 - Caveat: real GitHub asset download + real Windows remain user-PC
   proofs. Parent publishes ONLY with user permission; release assets
   must include EXE + zip + ui-bundle-1.0.22.zip + ui-manifest.json.
+
+
+## v1.0.48 PRIVATE (inventory/open leases)
+Zero-wake inventory, shared-view open/close leases, active-view budget. See CHANGELOG. DO NOT PUBLISH.
