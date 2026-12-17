@@ -589,6 +589,7 @@ const mainWrap = kids => el('main', {}, kids);
   const ext = msgs => normalizeExtraction({ strategy: 'data-role', counts: {}, threadKey: 't1',
     hasComposer: true, hasMain: true, messages: msgs });
   store.update('muse-1', ext([{ role: 'user', text: 'q', at: 1000 }, { role: 'assistant', text: 'a', at: 2000 }]));
+  store.update('muse-2', ext([{ role: 'assistant', text: 'hidden no more', at: 2500 }]));
   store.update('muse-1', ext([{ role: 'user', text: 'q', at: 1000 }, { role: 'assistant', text: 'a', at: 2000 },
     { role: 'assistant', text: 'new reply', at: 3000 }]));
   let messageCalls = 0, refreshCalls = 0, threadCalls = 0, cachedEmpty = true;
@@ -645,12 +646,13 @@ const mainWrap = kids => el('main', {}, kids);
     body: { userId: 'owner@example.com', code: srv.mirror.pairingCode(), deviceName: 'fixture phone' } });
   const sess = paired.j.sessionToken;
   const st = await req('/api/mirror/state', { session: sess });
-  // v1.0.52: ALL saved accounts show as cards; share toggle gates
-  // history/preview only (owner: 11 saved showed 1 card).
+  // v1.0.56: ALL saved accounts show AND history loads for all — the
+  // old share-OFF flag in host state no longer gates the owner UI.
   const a2 = st.j.accounts.find(a => a.id === 2);
-  ok('all saved show; unshared history gated',
-    st.j.accounts.length === 4 && !!a2 && a2.mirrorShare === false
-    && a2.preview === null && a2.unread === null && a2.historyReason === 'not-shared');
+  ok('all saved show; share-OFF history now loads for all',
+    st.j.accounts.length === 4 && !!a2 && a2.mirrorShare === true
+    && a2.preview === 'hidden no more' && a2.historyConnected === true
+    && a2.historyReason === null);
   const a1 = st.j.accounts.find(a => a.id === 1);
   ok('state preview/unread/history sync', a1.preview === 'new reply' && a1.unread === 1 && a1.historyConnected === true);
   const a3 = st.j.accounts.find(a => a.id === 3);
@@ -667,8 +669,10 @@ const mainWrap = kids => el('main', {}, kids);
   ok('thread fetch alone does not mark seen',
     (await req('/api/mirror/state', { session: sess })).j.accounts.find(a => a.id === 1).unread === 1);
   const th2 = await req('/api/mirror/thread?profileId=muse-2', { session: sess });
-  ok('unshared profile: card usable, thread history gated not-shared',
-    th2.status === 200 && th2.j.historyReason === 'not-shared' && th2.j.messages.length === 0);
+  ok('previously unshared profile: thread messages returned',
+    th2.status === 200 && th2.j.historyConnected === true
+    && th2.j.historyReason === null && th2.j.messages.length === 1
+    && th2.j.messages[0].text === 'hidden no more');
 
   const seen = await req('/api/mirror/seen', { method: 'POST', session: sess, body: { profileId: 'muse-1' } });
   ok('mark-seen host ack', seen.j.ok && seen.j.unread === 0 && !!seen.j.receiptId && seen.j.hostAckAt > 0);
@@ -692,7 +696,8 @@ const mainWrap = kids => el('main', {}, kids);
   const page = (await req('/mirror')).text;
   ok('page mark-seen on open + refresh + reasons + empty',
     page.includes('/api/mirror/seen') && page.includes('loadThread(selectedProfile,true)')
-    && page.includes('refreshThread') && page.includes('reasonTileAsleep') && page.includes('emptyChat'));
+    && page.includes('refreshThread') && page.includes('reasonTileAsleep') && page.includes('emptyChat')
+    && page.includes('reasonText(th)') && !page.includes('not-shared'));
   ok('page Update app button + Android bridge + browser note',
     page.includes('updateAppBtn') && page.includes('checkAppUpdate')
     && page.includes('MuseMultiAndroid') && page.includes('updateInAppOnly'));

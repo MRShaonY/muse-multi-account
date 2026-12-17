@@ -9,7 +9,7 @@ async function t(name, fn) { try { await fn(); pass++; console.log('ok', name); 
   catch (e) { fail++; console.log('FAIL', name, e.message); } }
 (async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
-  await t('version 1.0.55', () => assert.strictEqual(pkg.version, '1.0.55'));
+  await t('version 1.0.56', () => assert.strictEqual(pkg.version, '1.0.56'));
   await t('first-seen time fills missing timestamp, stable later', () => {
     const s = new HistoryStore();
     const ex = msgs => ({ connected: true, strategy: 'x', counts: {}, threadKey: 'main', messages: msgs });
@@ -69,6 +69,72 @@ async function t(name, fn) { try { await fn(); pass++; console.log('ok', name); 
     const wake = main.slice(main.indexOf('async function wakeHiddenAccount'),
       main.indexOf('async function wakeHiddenAccount') + 400);
     assert.ok(wake.includes('alwaysAllow.has(id)'), 'ON-only check');
+  });
+  await t('v1.0.56 names persist in userData across simulated update', () => {
+    const os = require('os');
+    const store = require('../accounts-store');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mm56-'));
+    const userDataFile = path.join(dir, 'userData', 'muse-multi-accounts.json');
+    const bundledFile = path.join(dir, 'app', 'accounts.json');
+    fs.mkdirSync(path.dirname(bundledFile), { recursive: true });
+    const named = [
+      { id: 1, name: 'Muse 1', autoName: 'AiSolution', nameSource: 'auto', partition: 'persist:muse-1' },
+      { id: 2, name: 'MD 02', autoName: null, nameSource: 'manual', partition: 'persist:muse-2' },
+      { id: 3, name: 'Muse 3', autoName: 'LinkedIn Engagement', nameSource: 'auto', partition: 'persist:muse-3' },
+      ...Array.from({ length: 8 }, (_, k) => ({ id: k + 4, name: 'Muse ' + (k + 4), partition: 'persist:muse-' + (k + 4) })),
+    ];
+    // first run: bundled seed migrates into userData
+    fs.writeFileSync(bundledFile, JSON.stringify({ accounts: named }));
+    let r = store.loadAccounts({ userDataFile, bundledFile, defaults: [] });
+    assert.strictEqual(r.migrated, true);
+    assert.ok(fs.existsSync(userDataFile), 'userData file written');
+    assert.deepStrictEqual(r.accounts.slice(0, 3).map(a => store.displayNameOf(a)),
+      ['AiSolution', 'MD 02', 'LinkedIn Engagement']);
+    // simulated update: app folder replaced with generic seed
+    fs.writeFileSync(bundledFile, JSON.stringify({ accounts: named.map(a =>
+      ({ id: a.id, name: 'Muse ' + a.id, autoName: null, nameSource: null, partition: a.partition })) }));
+    r = store.loadAccounts({ userDataFile, bundledFile, defaults: [] });
+    assert.strictEqual(r.accounts.length, 11);
+    assert.deepStrictEqual(r.accounts.slice(0, 3).map(a => store.displayNameOf(a)),
+      ['AiSolution', 'MD 02', 'LinkedIn Engagement'], 'names survive update');
+    assert.ok(r.accounts.every(a => a.partition === 'persist:muse-' + a.id), 'partitions unchanged');
+    // generic userData + non-generic seed merges names in
+    store.saveAccountsTo(userDataFile, named.map(a =>
+      ({ ...a, name: 'Muse ' + a.id, autoName: null, nameSource: null })));
+    fs.writeFileSync(bundledFile, JSON.stringify({ accounts: named }));
+    r = store.loadAccounts({ userDataFile, bundledFile, defaults: [] });
+    assert.strictEqual(r.merged, 3);
+    assert.deepStrictEqual(r.accounts.slice(0, 3).map(a => store.displayNameOf(a)),
+      ['AiSolution', 'MD 02', 'LinkedIn Engagement']);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  await t('v1.0.56 profile download never erases local names / drops accounts', () => {
+    const store = require('../accounts-store');
+    const local = [
+      { id: 1, name: 'Muse 1', autoName: 'AiSolution', nameSource: 'auto', partition: 'persist:muse-1' },
+      { id: 2, name: 'MD 02', nameSource: 'manual', partition: 'persist:muse-2' },
+      { id: 11, name: 'Extra', partition: 'persist:muse-11' },
+    ];
+    const remoteGeneric = [1, 2].map(id => ({ id, name: 'Muse ' + id, autoName: null, nameSource: null, partition: 'persist:muse-' + id }));
+    const merged = store.mergeProfileAccounts(local, remoteGeneric);
+    assert.strictEqual(merged.length, 3, 'local 11 kept');
+    assert.deepStrictEqual(merged.slice(0, 2).map(a => store.displayNameOf(a)), ['AiSolution', 'MD 02']);
+    const remoteNamed = [{ id: 1, name: 'Muse 1', autoName: 'RemoteName', nameSource: 'auto', partition: 'persist:muse-1' }];
+    assert.strictEqual(store.displayNameOf(store.mergeProfileAccounts(
+      [{ id: 1, name: 'Muse 1', partition: 'persist:muse-1' }], remoteNamed)[0]), 'RemoteName');
+  });
+  await t('v1.0.56 main markers: userData accounts, gate cleared, thread retry, name rescan', () => {
+    const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+    for (const m of ['muse-multi-accounts.json', 'accountsStore.loadAccounts',
+      'accountsStore.mergeProfileAccounts', 'mirror share gate cleared',
+      'mirrorShareOff: []', 'accountNames:', 'retryDelays', '[1200, 2500]',
+      'every wake/load rescans', 'second rescan after load', 'mirrorShare: true'])
+      assert.ok(main.includes(m), 'missing ' + m);
+    assert.ok(!main.includes("markUnavailable(pid, 'not-shared')"), 'no not-shared path');
+    assert.ok(!main.includes('mirrorShareOff.has'), 'no share gate checks');
+    const comp = fs.readFileSync(path.join(__dirname, '..', 'companion.js'), 'utf8');
+    assert.ok(comp.includes('const shared = true'), 'companion all shared');
+    assert.ok(!comp.includes("historyReason: 'not-shared'"), 'companion no not-shared');
   });
   console.log(`sync ${pass}/${pass + fail}`);
   process.exit(fail ? 1 : 0);

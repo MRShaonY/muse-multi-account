@@ -23,6 +23,7 @@ const diagLog = require('./diagnostics'); // v1.0.16 sanitized log auto-upload
 const uiUpdate = require('./ui-update'); // v1.0.22 restart-free UI bundle
 const mirrorHistory = require('./history'); // v1.0.35 tile chat-history extraction + store
 const authEntry = require('./auth-entry'); // v1.0.45 install-over Cancel + QA enter decisions
+const accountsStore = require('./accounts-store'); // v1.0.56 accounts in userData (names survive updates)
 
 // Test hook (VM fake-Muse server); unset in normal use.
 const MUSE_URL = process.env.MUSE_MULTI_URL || 'https://muse.ai';
@@ -52,7 +53,20 @@ function clampLayout(n) {
 }
 
 // ---------------------------------------------------------------- accounts
-function accountsFilePath() { return path.join(__dirname, 'accounts.json'); }
+// v1.0.56: accounts live in Electron userData, NOT the app folder.
+// accounts.json inside the packaged asar/app folder is overwritten by
+// every update/install (and writes into an asar fail), which wiped
+// detected/manual names (AiSolution / MD 02 / LinkedIn Engagement) back
+// to Muse 1..N. The bundled accounts.json is now only a first-run seed:
+// it migrates into userData, and non-generic seed names merge into
+// generic userData entries. Partitions stay persist:muse-<id> exactly.
+function bundledAccountsFilePath() { return path.join(__dirname, 'accounts.json'); }
+function accountsFilePath() {
+  try {
+    const dir = process.env.MUSE_MULTI_USER_DATA_DIR || app.getPath('userData');
+    return path.join(dir, 'muse-multi-accounts.json');
+  } catch { return bundledAccountsFilePath(); }
+}
 function defaultAccounts(n) {
   return Array.from({ length: n }, (_, i) => ({
     id: i + 1, name: `Muse ${i + 1}`, partition: `persist:muse-${i + 1}`,
@@ -60,37 +74,17 @@ function defaultAccounts(n) {
   }));
 }
 function loadAccounts() {
-  try {
-    const raw = JSON.parse(fs.readFileSync(accountsFilePath(), 'utf8'));
-    const list = Array.isArray(raw) ? raw : raw.accounts;
-    if (!Array.isArray(list) || list.length === 0) return defaultAccounts(10);
-    const seenIds = new Set();
-    return list
-      .filter(a => a && Number.isInteger(a.id) && a.id > 0
-        && !seenIds.has(a.id) && seenIds.add(a.id))
-      .slice(0, MAX_ACCOUNTS)
-      .map(a => ({
-        id: a.id, name: a.name || `Muse ${a.id}`,
-        partition: a.partition || `persist:muse-${a.id}`,
-        color: a.color || PALETTE[(a.id - 1) % PALETTE.length],
-        group: a.group || 'Main', needsAllow: false,
-        autoName: typeof a.autoName === 'string' ? a.autoName : null,
-        // A pre-existing non-generic name was set by the user: manual wins.
-        nameSource: a.nameSource === 'manual' || a.nameSource === 'auto'
-          ? a.nameSource
-          : (a.name && a.name !== `Muse ${a.id}` ? 'manual' : null),
-      }))
-      .sort((x, y) => x.id - y.id);
-  } catch { return defaultAccounts(10); }
+  const { accounts } = accountsStore.loadAccounts({
+    userDataFile: accountsFilePath(),
+    bundledFile: bundledAccountsFilePath(),
+    defaults: defaultAccounts(10),
+  });
+  return accounts.length ? accounts : defaultAccounts(10);
 }
 const ACCOUNTS = loadAccounts();
 function saveAccounts() {
-  try {
-    fs.writeFileSync(accountsFilePath(), JSON.stringify({
-      accounts: ACCOUNTS.map(a => ({ autoName: a.autoName || null, color: a.color, group: a.group, id: a.id, name: a.name, nameSource: a.nameSource || null, partition: a.partition })),
-      note: 'Names, groups and colors only. No passwords, no cookies, no tokens in this repo. New accounts get the next id and partition persist:muse-<id>.',
-    }, null, 2));
-  } catch (e) { console.error('saveAccounts failed', e); }
+  try { accountsStore.saveAccountsTo(accountsFilePath(), ACCOUNTS); }
+  catch (e) { console.error('saveAccounts failed', e); }
 }
 // v1.0.27: never reuse an id (its partition may still hold the removed
 // account's login on disk). The floor persists in the state file.
@@ -138,13 +132,15 @@ let companionEnabled = true;
 let companionLan = false;
 let companionTestMode = process.env.MUSE_MULTI_MIRROR_TEST === '1';
 let companionStatus = { listening: false, host: '127.0.0.1', port: 4780, error: '' };
-// v1.0.35 real chat history via the Surface host only. Per-profile
-// mirror-share toggle: DEFAULT ON for paired devices (pairing itself is
-// the explicit user approval; the phone/browser then sees the chats it
-// paired for). Turning a profile OFF in Settings removes it from mirror
-// state/thread/commands entirely and drops its cached history. Logins
-// stay in the tile partitions; only whitelisted message text/role/time
-// is extracted. lastSeen hashes persist locally (never synced, no text).
+// v1.0.35 real chat history via the Surface host only.
+// v1.0.56 owner rule: history loads for ALL accounts by default in the
+// password-gated owner web/mobile UI. The old per-profile mirror-share
+// gate (an MD 02-only test left 10 of 11 accounts OFF) made every other
+// chat show "Chat history not loaded yet" / empty forever, so the gate
+// no longer blocks the owner: mirrorShareOff is cleared/ignored on load
+// and always saved empty. Logins stay in the tile partitions; only
+// whitelisted message text/role/time is extracted. lastSeen hashes
+// persist locally (never synced, no text).
 let mirrorShareOff = new Set();
 const mirrorLeasedIds = new Set(); // v1.0.50 accounts with a client lease: never sleep under a client
 // v1.0.36 engine-first (user direction 2026-12-15): phone/browser is the
@@ -836,17 +832,13 @@ function applyDownloadedProfile(profile) {
     // Replace the account list in place (ACCOUNTS is const). Partitions
     // come from the profile and stay persist:muse-<id> — renaming one
     // would log that account out, so they are carried over exactly.
-    const localManual = new Map(ACCOUNTS
-      .filter(a => a.nameSource === 'manual').map(a => [a.id, a.name]));
+    // v1.0.56: a downloaded profile with generic/null names must never
+    // erase local auto/manual names, and local accounts missing from an
+    // older remote profile are kept instead of dropped.
+    const mergedAccounts = accountsStore.mergeProfileAccounts(ACCOUNTS, clean.accounts);
     ACCOUNTS.length = 0;
-    for (const a of clean.accounts.slice(0, MAX_ACCOUNTS)) { // v1.0.27 Lite cap
-      const acc = { ...a, needsAllow: false };
-      // Manual rename wins over a synced auto/default name.
-      if (localManual.has(acc.id) && acc.nameSource !== 'manual') {
-        acc.name = localManual.get(acc.id);
-        acc.nameSource = 'manual';
-      }
-      ACCOUNTS.push(acc);
+    for (const a of mergedAccounts.slice(0, MAX_ACCOUNTS)) { // v1.0.27 Lite cap
+      ACCOUNTS.push({ ...a, needsAllow: false });
     }
     clearFalseAutoNames('profile download');
     saveAccounts();
@@ -1380,7 +1372,23 @@ function applyStateObject(s) {
   if (typeof s.companionEnabled === 'boolean') companionEnabled = s.companionEnabled;
   if (typeof s.companionLan === 'boolean') companionLan = s.companionLan;
   if (typeof s.companionTestMode === 'boolean' && process.env.MUSE_MULTI_MIRROR_TEST !== '1') companionTestMode = s.companionTestMode;
-  if (Array.isArray(s.mirrorShareOff)) mirrorShareOff = new Set(s.mirrorShareOff.filter(id => known.has(id)));
+  // v1.0.56: old mirror-share OFF list is cleared/ignored — history is
+  // for ALL accounts in the owner UI (see mirrorShareOff note above).
+  if (Array.isArray(s.mirrorShareOff) && s.mirrorShareOff.length) {
+    logEvent('mirror', null,
+      `mirror share gate cleared: ${s.mirrorShareOff.length} account(s) were OFF — history now loads for all accounts`);
+  }
+  mirrorShareOff = new Set();
+  // v1.0.56 name backup in state: restore real names over generic ones
+  // (belt-and-braces beside the userData accounts file).
+  if (Array.isArray(s.accountNames)) {
+    const { accounts: renamed, merged } = accountsStore.mergeNonGenericNames(ACCOUNTS, s.accountNames);
+    if (merged) {
+      ACCOUNTS.length = 0;
+      for (const a of renamed) ACCOUNTS.push(a);
+      saveAccounts();
+    }
+  }
   if (typeof s.engineMode === 'boolean') engineMode = s.engineMode;
   if (typeof s.startInTray === 'boolean') startInTray = s.startInTray;
   if ([0, 5, 10, 30].includes(s.idleSleepMinutes)) idleSleepMinutes = s.idleSleepMinutes;
@@ -1437,7 +1445,8 @@ function saveState() {
       activity, alwaysAllow: [...alwaysAllow], autoFront, delays, history,
       language, layout, pinnedSets, priorityMode, priorityOrder,
       autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, instantUiUpdates, advancedMode, companionEnabled, companionLan, companionTestMode, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
-      mirrorShareOff: [...mirrorShareOff], mirrorSeen: historyStore.serializeSeen(),
+      mirrorShareOff: [], mirrorSeen: historyStore.serializeSeen(),
+      accountNames: ACCOUNTS.map(a => ({ id: a.id, name: a.name, autoName: a.autoName || null, nameSource: a.nameSource || null })),
       engineMode, startInTray, idleSleepMinutes, engineNoticeShown, trayDefaultV55,
       accountTiers, lowTierHours, tierLastSyncAt,
       nextAccountIdFloor,
@@ -1508,7 +1517,7 @@ function statePayload() {
     };
   }
   return {
-    accounts: ACCOUNTS.map(a => ({ autoName: a.autoName || null, baseName: `Muse ${a.id}`, color: a.color, group: a.group, id: a.id, name: accountDisplayName(a), nameSource: a.nameSource || null, partition: a.partition, mirrorShare: !mirrorShareOff.has(a.id), needsLogin: !!a.needsLogin, tier: tierOf(a.id) })),
+    accounts: ACCOUNTS.map(a => ({ autoName: a.autoName || null, baseName: `Muse ${a.id}`, color: a.color, group: a.group, id: a.id, name: accountDisplayName(a), nameSource: a.nameSource || null, partition: a.partition, mirrorShare: true, needsLogin: !!a.needsLogin, tier: tierOf(a.id) })),
     activity, allowDebug, alwaysAllow: [...alwaysAllow], autoAllowLog: autoAllowLog.slice(-20), autoFront,
     auth: authPayload(),
     delays, focusedId, history: history.slice(0, 30), language, layout,
@@ -2378,6 +2387,15 @@ function ensureView(acc) {
       }
     }, 800);
     setTimeout(() => scanAccountName(acc.id), 2500); // v1.0.23 Muse display name
+    // v1.0.56 second rescan after load (composer/profile may render
+    // late); bypasses the unnamed throttle once, still manual-safe.
+    setTimeout(() => {
+      const a2 = ACCOUNTS.find(x => x.id === acc.id);
+      if (a2 && !a2.autoName && a2.nameSource !== 'manual') {
+        accountNameScanAt[acc.id] = 0;
+        scanAccountName(acc.id);
+      }
+    }, 9000);
   });
   // SPA route changes after a successful load keep last-good current
   // (chat-to-chat navigation inside muse.ai). Only while Loaded, and
@@ -7924,7 +7942,7 @@ function companionInfoPayload() {
       ? companionServer.mirror.pairedDevices() : [],
     mirrorProfiles: ACCOUNTS.map(a => {
       const snap = historyStore.snapshot(mirrorProfileId(a.id));
-      return { id: a.id, name: accountDisplayName(a), share: !mirrorShareOff.has(a.id),
+      return { id: a.id, name: accountDisplayName(a), share: true,
         historyConnected: snap.historyConnected, historyReason: snap.historyReason,
         messageCount: snap.messageCount, strategy: snap.strategy };
     }),
@@ -7938,7 +7956,7 @@ function sendCompanionInfo() {
 // and manual Approve paths.
 async function ensureViewLoaded(id, reason) {
   if (!ACCOUNTS.some(a => a.id === id)) return false;
-  if (views.has(id) && viewLoadState(id).status === 'loaded') return true;
+  if (views.has(id) && viewLoadState(id).status === 'loaded') { try { scanAccountName(id); } catch {} return true; }
   logEvent('lite', id, `wake Muse ${id} for ${reason || 'action'} (was ${viewLoadState(id).status})`);
   startLoad(id, viewLoadState(id).status === 'failed');
   layoutViews({ push: false });
@@ -7947,7 +7965,11 @@ async function ensureViewLoaded(id, reason) {
       && !['loaded', 'failed'].includes(viewLoadState(id).status)) {
     await sleep(300);
   }
-  return views.has(id) && viewLoadState(id).status === 'loaded';
+  const ok = views.has(id) && viewLoadState(id).status === 'loaded';
+  // v1.0.56: every wake/load rescans the account name so a generic
+  // Muse N re-detects AiSolution/MD 02 etc. and persists to userData.
+  if (ok) { try { scanAccountName(id); } catch {} }
+  return ok;
 }
 // Mirror message: fill the composer AND press Send in the tile,
 // then verify the composer cleared. Returns true only when sent.
@@ -8029,7 +8051,6 @@ async function extractHistory(id, { wake = false, source = 'timer' } = {}) {
 async function extractHistoryInner(id, { wake = false, source = 'timer' } = {}) {
   mirrorHistoryFetchGate.stamp(id);
   const pid = mirrorProfileId(id);
-  if (mirrorShareOff.has(id)) return historyStore.markUnavailable(pid, 'not-shared');
   const wasHidden = !visibleIds().includes(id);
   if (!views.has(id) || viewLoadState(id).status !== 'loaded') {
     if (!wake) {
@@ -8045,9 +8066,32 @@ async function extractHistoryInner(id, { wake = false, source = 'timer' } = {}) 
   try {
     const view = views.get(id);
     if (!view) return historyStore.markUnavailable(pid, 'tile-asleep');
-    const raw = await view.webContents.executeJavaScript(mirrorHistory.extractorScript());
-    const norm = mirrorHistory.normalizeExtraction(raw);
-    const snap = historyStore.update(pid, norm);
+    // v1.0.56 open-with-live-sync retry: a just-woken/just-loaded tile
+    // often has no rendered history on the first read. On a thread open
+    // retry briefly (2 more reads, spaced) before declaring empty /
+    // not-loaded, so real messages return instead of a bare empty chat.
+    // A connected-empty read on a long-loaded tile is truly empty: no
+    // retry delay. Live-sync polls (source thread, already loaded with
+    // messages) return on the first read as before.
+    const retryDelays = (source === 'thread' || wake) ? [1200, 2500] : [];
+    let norm = null; let snap = null;
+    for (let attempt = 0; ; attempt++) {
+      const raw = await view.webContents.executeJavaScript(mirrorHistory.extractorScript());
+      norm = mirrorHistory.normalizeExtraction(raw);
+      snap = historyStore.update(pid, norm);
+      if (snap.messageCount > 0) break;
+      const loadedAt = viewLoadState(id).loadedAt || 0;
+      const justLoaded = loadedAt && Date.now() - loadedAt < 30000;
+      const retryable = !snap.historyConnected
+        || snap.historyReason === 'history-not-loaded'
+        || snap.historyReason === 'extraction-empty'
+        || justLoaded;
+      if (!retryable || attempt >= retryDelays.length) break;
+      await sleep(retryDelays[attempt]);
+      if (!views.has(id)) break;
+    }
+    // Name rescan on history load too (generic names re-detect + persist).
+    try { scanAccountName(id); } catch {}
     const sig = `${norm.strategy}|${JSON.stringify(norm.counts)}|${snap.messageCount}|${snap.historyConnected}|${snap.historyReason || ''}|${JSON.stringify(norm.parity || {})}`;
     // v1.0.43: every fetch (thread/state) logs [mirror-history] +
     // [mirror-parity] at fetch time, even when unchanged — Hermes saw
@@ -8089,7 +8133,6 @@ async function refreshMirrorHistory() {
     ? companionServer.mirror.pairedDevices().length : 0;
   if (!paired) return;
   for (const acc of ACCOUNTS) {
-    if (mirrorShareOff.has(acc.id)) continue;
     if (views.has(acc.id) && viewLoadState(acc.id).status === 'loaded') {
       await extractHistory(acc.id, { wake: false });
     } else if (!historyStore.snapshot(mirrorProfileId(acc.id)).historyConnected
@@ -8107,7 +8150,6 @@ async function refreshMirrorHistoryForStateFetch() {
   if (!loggedIn || companionTestMode) return;
   const jobs = [];
   for (const acc of ACCOUNTS) {
-    if (mirrorShareOff.has(acc.id)) continue;
     if (!views.has(acc.id) || viewLoadState(acc.id).status !== 'loaded') continue;
     if (!mirrorHistoryFetchGate.tryAcquire(acc.id)) continue;
     jobs.push(extractHistory(acc.id, { wake: false, source: 'state' }).catch(() => {}));
@@ -8129,7 +8171,7 @@ function mirrorStatePayload() {
         id: a.id, profileId: mirrorProfileId(a.id),
         threadId: mirrorProfileId(a.id) + ':main',
         name: accountDisplayName(a), color: a.color,
-        mirrorShare: !mirrorShareOff.has(a.id),
+        mirrorShare: true,
         tier: tierOf(a.id),
         preview: snap.preview, previewAt: snap.previewAt, unread: snap.unread,
         historyConnected: snap.historyConnected, historyReason: snap.historyReason,
@@ -8762,10 +8804,11 @@ onApp('toggle-companion-test', (_e, value) => {
 onApp('toggle-mirror-share', (_e, d) => {
   const id = Number(d && d.id);
   if (!ACCOUNTS.some(a => a.id === id)) return;
-  if (d && d.value) mirrorShareOff.delete(id);
-  else { mirrorShareOff.add(id); historyStore.clear(mirrorProfileId(id)); }
+  // v1.0.56: share gate retired — history loads for all accounts in the
+  // password-gated owner UI; an OFF request no longer blocks history.
+  mirrorShareOff.delete(id);
   saveState();
-  logEvent('mirror', id, `Muse ${id} mirror share ${mirrorShareOff.has(id) ? 'OFF (absent from mirror)' : 'ON'}`);
+  logEvent('mirror', id, `Muse ${id} mirror share ON (all accounts, owner UI)`);
   pushState(); sendCompanionInfo();
 });
 onApp('mirror-revoke-all', () => {

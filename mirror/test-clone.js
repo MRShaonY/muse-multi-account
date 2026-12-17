@@ -54,8 +54,9 @@ let pass=0,fail=0;async function t(n,f){try{await f();pass++;console.log('ok',n)
    const good=await fetch(base+'/api/mirror/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:'owner-pw'})});
    assert.strictEqual(good.status,200);const j=await good.json();
    assert.ok(j.sessionToken);assert.ok(j.expiresAt-Date.now()<=2*3600000+5000);});
-  await t('regression: 11 saved, 1 shared — grid shows ALL 11 cards',async()=>{
-   const acc11=Array.from({length:11},(_,k)=>({id:k+1,name:'Muse '+(k+1),mirrorShare:k===1,
+  await t('regression v1.0.56: 11 saved, 10 share-OFF in old state — ALL 11 names+history shared',async()=>{
+   const names11=['AiSolution','MD 02','LinkedIn Engagement'];
+   const acc11=Array.from({length:11},(_,k)=>({id:k+1,name:names11[k]||('Muse '+(k+1)),mirrorShare:k===1,
      historyConnected:true,preview:'secret preview '+(k+1),previewAt:1,unread:3}));
    const act11={userId:'owner',getState:()=>({accounts:acc11,alwaysAllow:[],needsAllow:[],
      priorityOrder:acc11.map(a=>a.id),engine:{live:0,sleeping:11,saved:11}}),
@@ -70,14 +71,15 @@ let pass=0,fail=0;async function t(n,f){try{await f();pass++;console.log('ok',n)
     const inv=await (await fetch(b11+'/api/mirror/inventory',{headers:{'x-mirror-session':tk}})).json();
     assert.strictEqual(inv.saved,11);assert.strictEqual(inv.accounts.length,11,'all 11 cards');
     assert.strictEqual(inv.sleeping,11);
-    const un=inv.accounts.filter(a=>a.mirrorShare===false);
-    assert.strictEqual(un.length,10);
-    assert.ok(un.every(a=>a.preview===null&&a.unread===null&&a.historyReason==='not-shared'),'history gated, card visible');
-    // unshared account still openable/usable by owner
+    assert.ok(inv.accounts.every(a=>a.mirrorShare===true),'all shared v1.0.56');
+    assert.ok(inv.accounts.every(a=>a.preview&&a.unread===3&&a.historyConnected&&a.historyReason===null),'history/preview for all');
+    assert.deepStrictEqual(inv.accounts.slice(0,3).map(a=>a.name),names11,'real names kept');
+    // previously share-OFF account openable + thread messages returned
     const op=await fetch(b11+'/api/mirror/open',{method:'POST',headers:{'x-mirror-session':tk,'content-type':'application/json'},body:JSON.stringify({profileId:'muse-1'})});
     assert.strictEqual(op.status,200);
     const th=await (await fetch(b11+'/api/mirror/thread?profileId=muse-1',{headers:{'x-mirror-session':tk}})).json();
-    assert.strictEqual(th.historyReason,'not-shared');assert.strictEqual(th.messages.length,0);
+    assert.strictEqual(th.historyReason,null);assert.strictEqual(th.messages.length,1);
+    assert.strictEqual(th.messages[0].text,'hi');
    }finally{s11.close();}});
  }finally{srv.close();}
  console.log(`clone ${pass}/${pass+fail}`);process.exit(fail?1:0);

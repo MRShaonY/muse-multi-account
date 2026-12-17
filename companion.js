@@ -324,7 +324,7 @@ function refresh(){api('/api/mirror/state','GET',null,stateHash?{'x-state-hash':
   if(s.stateHash)stateHash=s.stateHash;render(s);}).catch(showOffline);}
 function reasonText(a){var r=(a&&a.historyReason)||'history-not-loaded';
  return r==='tile-asleep'?t('reasonTileAsleep'):r==='logged-out'?t('reasonLoggedOut')
- :r==='extraction-empty'?t('reasonExtraction'):t('reasonNotLoaded');}
+ :r==='extraction-empty'||r==='tile-failed'?t('reasonExtraction'):t('reasonNotLoaded');}
 // History is fetched per-thread on open (not in every idle poll). Opening
 // a conversation is the explicit mark-seen action: badge clears only
 // after the laptop host ack, never optimistically.
@@ -413,9 +413,9 @@ function renderChat(s){var a=selectedAccount();var title=document.getElementById
  sub.textContent=(s.testMode?'TEST · ':'')+(a.viewStatus==='live'?t('live'):t('sleeping'))+(a.openClients>1?' ('+a.openClients+')':'')+' · '+syncTxt;
  var html='';var th=threadCache[selectedProfile];
  if(s.testMode)html+='<div class="sysNote">'+escHtml(t('testHistory'))+'</div>';
- else if(!a.historyConnected)html+='<div class="sysNote">'+escHtml(reasonText(a))+'</div>';
- else if(th&&th.historyConnected&&!(th.messages||[]).length)
-  html+='<div class="sysNote">'+escHtml(t('emptyChat'))+'</div>';
+ else if(th&&!(th.messages||[]).length)
+  html+='<div class="sysNote">'+escHtml(th.historyConnected?t('emptyChat'):reasonText(th))+'</div>';
+ else if(!th&&!a.historyConnected)html+='<div class="sysNote">'+escHtml(reasonText(a))+'</div>';
  if(th&&th.messages)th.messages.forEach(function(m){
   html+='<div class="msg'+(m.from==='me'?' me':'')+'">'+escHtml(m.text)
    +'<span class="st">'+escHtml(fmtTime(m.at))+'</span></div>';});
@@ -643,12 +643,13 @@ function createMirror(actions, version, opts = {}) {
     const aa = new Set(s.alwaysAllow || []);
     const need = new Set(s.needsAllow || []);
     const order = Array.isArray(s.priorityOrder) ? s.priorityOrder : [];
-    // v1.0.52 owner screenshot fix: Accounts grid shows ALL saved
-    // accounts (11 saved showed 1 card). The per-profile share toggle
-    // now gates only history/preview/unread — never card visibility,
-    // open/use, or auto-approve (password-gated owner client).
+    // v1.0.52: Accounts grid shows ALL saved accounts.
+    // v1.0.56 owner rule: history/preview/unread load for ALL accounts
+    // in this password-gated owner UI — the old per-profile share gate
+    // (10 of 11 OFF from an MD 02-only test) no longer blocks anyone,
+    // whatever mirrorShare value an older host state still carries.
     const accounts = (s.accounts || []).map(a => {
-      const shared = a.mirrorShare !== false;
+      const shared = true;
       const profileId = String(a.profileId || ('muse-' + a.id));
       return {
         id: a.id, profileId, threadId: String(a.threadId || (profileId + ':main')),
@@ -665,9 +666,9 @@ function createMirror(actions, version, opts = {}) {
         previewAt: shared && (a.historyConnected || a.previewStale) && a.previewAt != null ? Number(a.previewAt) : null,
         unread: shared && a.historyConnected && a.unread != null ? Number(a.unread) : null,
         historyConnected: shared && !!a.historyConnected,
-        historyReason: !shared ? 'not-shared'
-          : a.historyConnected ? null
-          : (typeof a.historyReason === 'string' ? a.historyReason.slice(0, 40) : 'history-not-loaded'),
+        historyReason: a.historyConnected ? null
+          : (typeof a.historyReason === 'string' && a.historyReason !== 'not-shared'
+            ? a.historyReason.slice(0, 40) : 'history-not-loaded'),
         previewStale: shared && !!a.previewStale,
         viewStatus: leases.has(profileId) ? 'live'
           : (['live','sleeping','offline','failed'].includes(a.viewStatus) ? a.viewStatus : 'sleeping'),
@@ -811,9 +812,7 @@ function createMirror(actions, version, opts = {}) {
     const pid = String(profileId || '');
     const s = testMode ? sample : (actions.getState() || {});
     const acc = (s.accounts || []).find(a => String(a.profileId || ('muse-' + a.id)) === pid);
-    if (acc && acc.mirrorShare === false && !testMode) return { status: 200, body: { profileId: pid,
-      threadId: String(acc.threadId || (pid + ':main')), historyConnected: false,
-      historyReason: 'not-shared', testMode: false, messages: [] } };
+    // v1.0.56: no share gate — thread history loads for every account.
     if (!acc) return { status: 404, body: { error: 'unknown profileId for this laptop' } };
     if (testMode) return { status: 200, body: { profileId: pid, threadId: pid + ':main',
       historyConnected: true, historyReason: null, testMode: true,
@@ -847,7 +846,8 @@ function createMirror(actions, version, opts = {}) {
         threadId: String(acc.threadId || (pid + ':main')),
         historyConnected: connected,
         historyReason: connected ? null
-          : (typeof th.historyReason === 'string' ? th.historyReason.slice(0, 40) : 'history-not-loaded'),
+          : (typeof th.historyReason === 'string' && th.historyReason !== 'not-shared'
+            ? th.historyReason.slice(0, 40) : 'history-not-loaded'),
         syncedAt: Number(th.syncedAt) || now(), serverTime: now(),
         testMode: false, messages: connected ? messages : [] } };
     }

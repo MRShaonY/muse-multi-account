@@ -40,7 +40,7 @@ const crypto = require('crypto');
 const MAX_MESSAGES = 50;      // latest N only
 const MAX_TEXT = 4000;        // per-message character cap
 const MAX_PREVIEW = 160;
-const REASONS = ['tile-asleep', 'logged-out', 'history-not-loaded', 'extraction-empty', 'not-shared', 'tile-failed'];
+const REASONS = ['tile-asleep', 'logged-out', 'history-not-loaded', 'extraction-empty', 'tile-failed']; // v1.0.56: no not-shared gate (owner UI, all accounts)
 const STRATEGIES = ['data-role', 'semantic-article', 'class-bubble', 'aria-message', 'prose', 'repeated-siblings'];
 // Parity allowlists: the ONLY keys that may appear in [mirror-parity].
 const PARITY_EXCLUDED = ['nav', 'composer', 'controls', 'tooShort', 'duplicate', 'noAnchor', 'actionLine', 'capped'];
@@ -922,7 +922,7 @@ class HistoryStore {
     return this.snapshot(profileId);
   }
 
-  // Mark unavailable without an extraction (asleep / failed / not shared).
+  // Mark unavailable without an extraction (asleep / failed).
   markUnavailable(profileId, reason) {
     const e = this._entry(profileId);
     e.connected = false;

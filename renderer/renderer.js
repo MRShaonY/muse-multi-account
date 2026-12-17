@@ -1146,15 +1146,13 @@ function renderMirrorShareList(d) {
   const esc = (x) => String(x == null ? '' : x).replace(/&/g, '&amp;').replace(/</g, '&lt;');
   const reason = { 'tile-asleep': 'tile asleep', 'logged-out': 'logged out on laptop',
     'history-not-loaded': 'history not loaded yet', 'extraction-empty': 'history not readable yet',
-    'tile-failed': 'tile failed to load', 'not-shared': 'not shared' };
-  box.innerHTML = (d.mirrorProfiles || []).map(p =>
-    `<label class="check"><input type="checkbox" data-mirror-share="${p.id}" ${p.share ? 'checked' : ''} /> `
-    + `Share ${esc(p.name)} chat history with paired devices`
-    + ` <span class="hint">(${p.share ? (p.historyConnected ? `history connected, ${p.messageCount} messages` : (reason[p.historyReason] || 'history not connected')) : 'off — hidden from mirror'})</span></label>`
+    'tile-failed': 'tile failed to load' };
+  // v1.0.56: history loads for ALL accounts in the password-gated owner
+  // web/mobile UI — no per-account share toggle any more.
+  box.innerHTML = '<div class="hint">Chat history loads for all accounts in your password-gated web/mobile.</div>'
+    + (d.mirrorProfiles || []).map(p =>
+    `<div class="check">${esc(p.name)} <span class="hint">(${p.historyConnected ? `history connected, ${p.messageCount} messages` : (reason[p.historyReason] || 'history not connected')})</span></div>`
   ).join('');
-  box.querySelectorAll('[data-mirror-share]').forEach(el => {
-    el.onchange = () => window.museMulti.toggleMirrorShare(Number(el.getAttribute('data-mirror-share')), el.checked);
-  });
 }
 let browserLinkUrl = '';
 if ($('copyBrowserLinkBtn')) $('copyBrowserLinkBtn').onclick = async () => {
