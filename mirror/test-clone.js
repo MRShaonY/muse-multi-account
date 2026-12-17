@@ -16,7 +16,7 @@ let pass=0,fail=0;async function t(n,f){try{await f();pass++;console.log('ok',n)
   await t('accounts grid is home, clone-style markers',async()=>{
    for(const p of ['addAccountMirror','add-account','needsLogin','tabAccounts','accountsPane','accGrid','renderAccounts','openSelected','toggleOpenSet','data-aa-card','autoApprove','maxFive','openStrip'])
     assert.ok(html.includes(p),'missing '+p);
-   assert.ok(html.includes("showTab('accounts')"));
+   assert.ok(html.includes("showTab('chats')")); // v1.0.62 WhatsApp-like list first
    assert.ok(landing.includes('musemulti.securefine.com'));
    assert.ok(landing.includes('/api/mirror/login'));
    assert.ok(landing.includes('sessionStorage'));

@@ -99,8 +99,8 @@ const close = srv => new Promise(r => srv.close(r));
   });
   await t('chat bubbles: user right distinct, assistant left light', async () => {
     const html = companion.mirrorHtml('1.0.59');
-    assert.ok(html.includes('.msg.me{align-self:flex-end;background:#eec39f'));
-    assert.ok(html.includes('.msg.them{align-self:flex-start;background:#fffdf8'));
+    assert.ok(html.includes('.msg.me{align-self:flex-end;background:#d9f2c4')); // v1.0.62 WhatsApp greenish
+    assert.ok(html.includes('.msg.them{align-self:flex-start;background:#ffffff'));
     assert.ok(html.includes("(m.from==='me'||m.role==='user')?'me':'them'"));
   });
   console.log(`session-persist ${pass}/${pass} PASS`);

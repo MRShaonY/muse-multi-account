@@ -145,7 +145,46 @@ const mainWrap = kids => el('main', {}, kids);
   ok('composer only -> history-not-loaded', !notLoaded.connected && notLoaded.reason === 'history-not-loaded');
   const login = normalizeExtraction(runExtractor([
     el('form', {}, [el('input', { type: 'password' }, [], '')], 'Sign in')], '/login'));
-  ok('login page -> logged-out', !login.connected && login.reason === 'logged-out');
+  ok('login page -> needs-login', !login.connected && login.reason === 'needs-login' && login.needsLogin);
+  // v1.0.62 owner screenshot shape: logged-out intro/landing with
+  // marketing headings + sign-in buttons, no composer. Intro text must
+  // NEVER extract as messages.
+  const intro = normalizeExtraction(runExtractor([mainWrap([
+    el('h1', {}, [], 'A guided tour of Muse'),
+    el('div', { 'data-message-author-role': 'assistant' }, [], 'Learn more about Muse and what it can do for you every day'),
+    el('div', { class: 'message-bubble assistant-message' }, [], 'Meet Muse, your personal assistant for work and life'),
+    el('button', {}, [], 'Sign in'),
+    el('a', { href: '/login' }, [], 'Log in'),
+  ])], '/'));
+  ok('intro/landing -> needs-login, zero messages', !intro.connected
+    && intro.reason === 'needs-login' && intro.needsLogin && intro.messages.length === 0
+    && intro.signInButtons >= 2 && intro.introHeading);
+  const introComposer = normalizeExtraction(runExtractor([mainWrap([
+    el('h2', {}, [], 'Learn more about Muse'),
+    el('button', {}, [], 'Sign in'),
+  ]), composer()], '/'));
+  ok('intro + sign-in even with composer -> needs-login', introComposer.reason === 'needs-login'
+    && introComposer.messages.length === 0);
+  const signInNoComposer = normalizeExtraction(runExtractor([mainWrap([
+    el('button', {}, [], 'Log in'),
+  ])], '/'));
+  ok('sign-in + no composer -> needs-login', signInNoComposer.reason === 'needs-login');
+  // Logged-in chat mentioning sign-in in prose: composer present, no
+  // sign-in button, no intro heading -> unaffected.
+  const loggedIn = normalizeExtraction(runExtractor([mainWrap([
+    el('div', { 'data-message-author-role': 'user' }, [], 'how do I sign in to the other app?'),
+    el('div', { 'data-message-author-role': 'assistant' }, [], 'Use the sign in button on that site, then log in with your email.'),
+  ]), composer()]));
+  ok('logged-in chat mentioning sign-in unaffected', loggedIn.connected
+    && !loggedIn.needsLogin && loggedIn.messages.length === 2);
+  // Store: needs-login clears previously stored intro/preview.
+  const store62 = new HistoryStore();
+  store62.update('muse-62', loggedIn);
+  const snap62 = store62.update('muse-62', intro);
+  ok('store needs-login clears messages/preview', snap62.needsLogin
+    && snap62.historyReason === 'needs-login' && snap62.messageCount === 0
+    && snap62.preview === null && store62.thread('muse-62').messages.length === 0
+    && store62.thread('muse-62').needsLogin);
 }
 // Caps: latest 50, per-message 4000
 {

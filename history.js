@@ -40,7 +40,7 @@ const crypto = require('crypto');
 const MAX_MESSAGES = 50;      // latest N only
 const MAX_TEXT = 4000;        // per-message character cap
 const MAX_PREVIEW = 160;
-const REASONS = ['tile-asleep', 'logged-out', 'history-not-loaded', 'extraction-empty', 'tile-failed']; // v1.0.56: no not-shared gate (owner UI, all accounts)
+const REASONS = ['tile-asleep', 'logged-out', 'needs-login', 'history-not-loaded', 'extraction-empty', 'tile-failed']; // v1.0.56: no not-shared gate (owner UI, all accounts)
 const STRATEGIES = ['data-role', 'semantic-article', 'class-bubble', 'aria-message', 'prose', 'repeated-siblings'];
 // Parity allowlists: the ONLY keys that may appear in [mirror-parity].
 const PARITY_EXCLUDED = ['nav', 'composer', 'controls', 'tooShort', 'duplicate', 'noAnchor', 'actionLine', 'timeOnly', 'capped'];
@@ -734,7 +734,24 @@ function extractorScript() {
   var hasMain = all(document, 'main, [role="main"]').length > 0 || hasChatContainer;
   var hasPassword = all(document, 'input[type="password"]').length > 0;
   var loginPage = hasPassword || /\\/(login|signin|sign-in|auth)(\\/|$)/i.test(path);
-  var messages = best ? best.messages.slice(-MAXM) : [];
+  // v1.0.62 not-logged-in detection (owner screenshot: Muse 6 intro
+  // 'A guided tour of Muse...' + 'Learn more about Muse' extracted as
+  // fake chat messages). Logged-out landing = sign-in/log-in buttons
+  // plus marketing intro headings, or sign-in with no composer/chat.
+  // Intro/marketing text is NEVER a message: needsLogin empties the
+  // extraction. Logged-in chats have a composer and no sign-in button,
+  // so they are unaffected; a chat merely mentioning 'sign in' in prose
+  // (no such button, composer present) does not trip this.
+  var signInButtons = all(document, 'button, [role="button"], a').filter(function (b) {
+    var bt = rawText(b).trim();
+    return bt.length <= 40 && /^(sign in|log in|login|sign up|get started|continue with .+)$/i.test(bt);
+  }).length;
+  var headingText = all(document, 'h1, h2, h3').map(function (h) { return rawText(h); }).join(' ');
+  var introHeading = /(guided tour|learn more about muse|welcome to muse|meet muse|get to know muse|discover muse)/i.test(headingText);
+  var needsLogin = loginPage
+    || (signInButtons > 0 && introHeading)
+    || (signInButtons > 0 && !hasComposer && !conversationPath);
+  var messages = needsLogin ? [] : (best ? best.messages.slice(-MAXM) : []);
   // Parity: counts only. extracted/roles describe the FINAL served
   // messages; excluded/depths/heights describe classified candidates.
   // visibleBlocks is recomputed host-side as extracted + sum(excluded).
@@ -767,12 +784,15 @@ function extractorScript() {
     // composer is a conversation surface even at the SPA root (no
     // /thread/ path). Bare root landing (composer+main, no chat
     // container, no blocks) stays history-not-loaded host-side.
-    conversationSurface: !loginPage && hasComposer
+    needsLogin: needsLogin,
+    signInButtons: Math.min(signInButtons, 99),
+    introHeading: introHeading,
+    conversationSurface: !loginPage && !needsLogin && hasComposer
       && (conversationPath || hasChatContainer) && hasMain,
     messageBlocks: candidateBlocks,
-    emptySurface: !best && !loginPage && hasComposer && hasMain
+    emptySurface: !best && !loginPage && !needsLogin && hasComposer && hasMain
       && (conversationPath || hasChatContainer) && !populatedLooking,
-    populatedLooking: populatedLooking,
+    populatedLooking: populatedLooking && !needsLogin,
     domShape: shape,
     parity: parity,
   };
@@ -880,6 +900,9 @@ function normalizeExtraction(raw) {
     counts, threadKey, path, conversationPath,
     hasComposer: !!r.hasComposer, hasMain: !!r.hasMain,
     hasChatContainer: !!r.hasChatContainer, loginPage: !!r.loginPage,
+    needsLogin: !!r.needsLogin || !!r.loginPage,
+    signInButtons: Math.max(0, Math.min(99, Number(r.signInButtons) || 0)),
+    introHeading: !!r.introHeading,
     conversationSurface: !!r.conversationSurface
       || (!!r.hasComposer && !!r.hasMain && !!r.hasChatContainer),
     messageBlocks: Math.max(0, Math.min(99999, Number(r.messageBlocks) || 0)),
@@ -889,7 +912,9 @@ function normalizeExtraction(raw) {
     parity: normalizeParity(r.parity, capped, droppedUnknown,
       messages.length - capped.length),
   };
-  if (base.loginPage && !capped.length) return { ...base, connected: false, reason: 'logged-out', messages: [] };
+  // v1.0.62: not logged in (landing/intro/login page) — plain reason,
+  // zero messages, whatever the extractor thought it saw.
+  if (base.needsLogin) return { ...base, connected: false, reason: 'needs-login', messages: [] };
   if (capped.length) return { ...base, connected: true, reason: null, messages: capped };
   // Populated-looking surface but extraction found nothing: that is a
   // selector failure, NEVER connected-empty (Hermes MD 02 populated gate).
@@ -1048,7 +1073,8 @@ class HistoryStore {
     if (!e) {
       e = { messages: [], connected: false, reason: 'history-not-loaded', strategy: 'none',
         counts: {}, threadKey: 'main', updatedAt: 0, preview: null, previewAt: null,
-        previewKey: null, everConnected: false, baselineDone: false, seenKeys: [] };
+        previewKey: null, everConnected: false, baselineDone: false, seenKeys: [],
+        needsLogin: false };
       this.byProfile.set(profileId, e);
     }
     return e;
@@ -1065,9 +1091,13 @@ class HistoryStore {
       // caller via connected=false), never invent messages.
       e.connected = false;
       e.reason = REASONS.includes(extraction.reason) ? extraction.reason : 'extraction-empty';
+      e.needsLogin = e.reason === 'needs-login' || e.reason === 'logged-out';
+      if (e.needsLogin) { // intro/marketing is not history: drop it all
+        e.messages = []; e.preview = null; e.previewAt = null; e.previewKey = null;
+      }
       return this.snapshot(profileId);
     }
-    e.connected = true; e.reason = null; e.everConnected = true;
+    e.connected = true; e.reason = null; e.everConnected = true; e.needsLogin = false;
     // v1.0.61: unknown message time stays unknown. The v1.0.55
     // first-seen fill stamped every old message with the sync time
     // (owner screenshot: all 5:00 PM). Only a real extracted
@@ -1095,6 +1125,10 @@ class HistoryStore {
     const e = this._entry(profileId);
     e.connected = false;
     e.reason = REASONS.includes(reason) ? reason : 'extraction-empty';
+    if (e.reason === 'needs-login' || e.reason === 'logged-out') {
+      e.needsLogin = true;
+      e.messages = []; e.preview = null; e.previewAt = null; e.previewKey = null;
+    }
     e.updatedAt = Date.now();
     return this.snapshot(profileId);
   }
@@ -1124,6 +1158,7 @@ class HistoryStore {
     return {
       historyConnected: e.connected,
       historyReason: e.connected ? null : e.reason,
+      needsLogin: !!e.needsLogin && !e.connected,
       preview: e.everConnected ? e.preview : null,
       previewAt: e.everConnected ? e.previewAt : null,
       previewStale: e.everConnected && !e.connected && e.preview != null,
@@ -1140,6 +1175,7 @@ class HistoryStore {
     return {
       historyConnected: snap.historyConnected,
       historyReason: snap.historyReason,
+      needsLogin: snap.needsLogin,
       threadKey: e.threadKey,
       syncedAt: e.updatedAt || null,
       messages: e.connected ? e.messages.map(m => ({

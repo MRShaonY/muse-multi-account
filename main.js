@@ -24,6 +24,7 @@ const uiUpdate = require('./ui-update'); // v1.0.22 restart-free UI bundle
 const mirrorHistory = require('./history'); // v1.0.35 tile chat-history extraction + store
 const authEntry = require('./auth-entry'); // v1.0.45 install-over Cancel + QA enter decisions
 const accountsStore = require('./accounts-store'); // v1.0.56 accounts in userData (names survive updates)
+const companionMod = require('./companion'); // v1.0.62 staggerPlan + mirror server (no Electron deps)
 
 // Test hook (VM fake-Muse server); unset in normal use.
 const MUSE_URL = process.env.MUSE_MULTI_URL || 'https://muse.ai';
@@ -144,6 +145,8 @@ let companionStatus = { listening: false, host: '127.0.0.1', port: 4780, error: 
 // persist locally (never synced, no text).
 let mirrorShareOff = new Set();
 const mirrorLeasedIds = new Set(); // v1.0.50 accounts with a client lease: never sleep under a client
+const remoteLoginIds = new Set(); // v1.0.62 accounts in a web remote-login session: never sleep, park offscreen full-size for capturePage
+const staggerTimers = new Map(); // v1.0.62 id -> timer (light startup tile stagger)
 // v1.0.36 engine-first (user direction 2026-12-15): phone/browser is the
 // MAIN interface; this desktop app is the light engine/manage scope —
 // profiles + logins live here, auto approve always runs here, RAM stays
@@ -1088,7 +1091,7 @@ function startLoad(id, force) {
   if (!acc || !loggedIn) return;
   const st = viewLoadState(id);
   if (!force && ['loaded', 'loading', 'failed'].includes(st.status)) return;
-  logEvent('view-load-start', id, 'load started (shown immediately, all tiles together)');
+  logEvent('view-load-start', id, 'load started (v1.0.62 staggered on multi-tile startup)');
   // Retry/reload returns to the verified last-good chat, else home —
   // never an internal/error page.
   beginTileLoad(id, lastGoodOrHome(id), { kind: 'load' });
@@ -1107,12 +1110,31 @@ function syncTileLoading() {
   }
   const shown = visibleIds();
   const windowVisible = !!(win && win.isVisible() && !win.isMinimized());
+  // v1.0.62 light startup: shown tiles load STAGGERED (first at once,
+  // rest 1.8s apart) — loading all shown tiles simultaneously on
+  // start/update-restart caused black/white/Not Responding. A single
+  // tile still loads instantly; auto-approve rotation is unchanged.
+  const toLoad = [];
   for (const id of shown) {
-    // v1.0.36: an idle-slept shown tile stays asleep while the window
-    // is hidden (RAM); showing the window wakes shown tiles together.
     if (idleSleptShown.has(id) && !windowVisible) continue;
     if (idleSleptShown.has(id) && windowVisible) idleSleptShown.delete(id);
-    if (viewLoadState(id).status === 'sleeping') startLoad(id);
+    if (viewLoadState(id).status === 'sleeping' && !staggerTimers.has(id)) toLoad.push(id);
+  }
+  for (const step of companionMod.staggerPlan(toLoad, 1800)) {
+    if (!step.delayMs) { startLoad(step.id); continue; }
+    const timer = setTimeout(() => {
+      staggerTimers.delete(step.id);
+      if (!loggedIn || inTray || trayHideInProgress || shownTilesDeferred) return;
+      if (!visibleIds().includes(step.id)) return;
+      if (viewLoadState(step.id).status === 'sleeping') startLoad(step.id);
+      layoutViews({ push: false });
+    }, step.delayMs);
+    if (timer.unref) timer.unref();
+    staggerTimers.set(step.id, timer);
+  }
+  if (toLoad.length > 1) {
+    logEvent('lite', null,
+      `light startup: ${toLoad.length} shown tiles loading staggered 1.8s apart (first at once), companion already listening`);
   }
   // v1.0.27 Lite: a view that is no longer shown sleeps (destroyed)
   // unless it is the hidden Always-Allow rotation wake currently
@@ -1121,7 +1143,7 @@ function syncTileLoading() {
   // the partition; showing the account again reloads it.
   for (const acc of ACCOUNTS) {
     if (shown.includes(acc.id) || !views.has(acc.id)) continue;
-    if (liteAwakeHidden.has(acc.id)) continue;
+    if (liteAwakeHidden.has(acc.id) || remoteLoginIds.has(acc.id)) continue;
     sleepAccountView(acc.id, 'not shown (Lite)');
   }
   ensureHiddenAlwaysAllowViews('sync');
@@ -1650,7 +1672,7 @@ function liteStats() {
   };
 }
 function accountBusy(id) {
-  return pendingCountdowns.has(id) || allowClickInProgress.has(id)
+  return remoteLoginIds.has(id) || pendingCountdowns.has(id) || allowClickInProgress.has(id)
     || huntInProgress.has(id) || sweepInProgress.has(id)
     || returnInProgress.has(id) || sendInProgress.has(id);
 }
@@ -1663,6 +1685,7 @@ function sleepAccountView(id, reason) {
   // Shown tiles stay live — except v1.0.36 idle-slept shown tiles
   // (window hidden; they join the hidden rotation instead).
   if (visibleIds().includes(id) && !idleSleptShown.has(id)) return false;
+  if (remoteLoginIds.has(id)) return false; // v1.0.62 remote login in progress
   if (accountBusy(id)) return false;
   const acc = ACCOUNTS.find(a => a.id === id);
   if (acc && acc.needsAllow && !alwaysAllow.has(id)) return false;
@@ -1989,6 +2012,16 @@ function layoutViews(opts) {
     // v1.0.23 hidden Always-Allow account: live offscreen view (full
     // size, parked off-window) so detection/sweep approve in background.
     // Never covers the Settings modal (x is off-window), never focused.
+    // v1.0.62 remote-login tile: park offscreen full-size (like hidden
+    // auto-approve) so capturePage has a real 1000x750 surface even in
+    // tray / not shown; a shown tile keeps its normal bounds.
+    if ((idx === -1 || idleSleptShown.has(acc.id)) && loggedIn
+        && remoteLoginIds.has(acc.id)
+        && st !== 'failed' && st !== 'sleeping') {
+      assertTileView(acc.id, v, HIDDEN_OFFSCREEN_BOUNDS, true);
+      expectedTileViews.set(acc.id, { bounds: HIDDEN_OFFSCREEN_BOUNDS, visible: true, hidden: true });
+      continue;
+    }
     if ((idx === -1 || idleSleptShown.has(acc.id)) && loggedIn && alwaysAllow.has(acc.id)
         && liteAwakeHidden.has(acc.id)
         && st !== 'failed' && st !== 'sleeping') {
@@ -3134,7 +3167,15 @@ function enterApp(enterReason) {
   try { if (eventCounts.recordLayout(eventStore, app.getVersion(), layout, eventCounts.localDateKey(), null, false)) scheduleEventSave(); } catch {}
   logEvent('app-entered', null, startTrayActive
     ? `entered app v${app.getVersion()} in tray — ${visibleIds().length} shown tiles deferred until first window show; rotation batch only (live<=${MAX_TRAY_LIVE})`
-    : `entered app v${app.getVersion()} — ${visibleIds().length} tiles shown and loading together; ${ACCOUNTS.length - visibleIds().length} accounts load when shown`);
+    : `entered app v${app.getVersion()} — ${visibleIds().length} tiles shown, loading staggered 1.8s apart (light startup); ${ACCOUNTS.length - visibleIds().length} accounts load when shown`);
+  // v1.0.62: companion/mirror server starts BEFORE tile loads so the
+  // fixed link answers at once while tiles stagger in.
+  startCompanion();
+  if (!companionWatchdog) {
+    companionWatchdog = setInterval(() => {
+      if (loggedIn && companionEnabled && !companionStatus.listening) startCompanion();
+    }, 15000);
+  }
   syncTileLoading();
   startTileScanTimer();
   startAccountNameTimer(); // v1.0.24 name re-scan
@@ -3165,14 +3206,6 @@ function enterApp(enterReason) {
     setTimeout(() => { collectRamMetrics('app-entered'); pushState(); }, 5000);
   }, 0);
   startScheduler();
-  startCompanion();
-  // v1.0.58: companion watchdog — if 4780 is not listening while logged
-  // in (stuck gate recovery), retry every 15s instead of staying 502.
-  if (!companionWatchdog) {
-    companionWatchdog = setInterval(() => {
-      if (loggedIn && companionEnabled && !companionStatus.listening) startCompanion();
-    }, 15000);
-  }
   scheduleAutoRotation('enter-app');
   createTray(); // v1.0.36 engine tray (Open / Pause auto approve / Quit)
   startIdleSleepTimer();
@@ -8282,14 +8315,27 @@ async function extractHistoryInner(id, { wake = false, source = 'timer' } = {}) 
       if (snap.messageCount > 0) break;
       const loadedAt = viewLoadState(id).loadedAt || 0;
       const justLoaded = loadedAt && Date.now() - loadedAt < 30000;
-      const retryable = !snap.historyConnected
+      const retryable = snap.historyReason !== 'needs-login' && (!snap.historyConnected
         || snap.historyReason === 'history-not-loaded'
         || snap.historyReason === 'extraction-empty'
-        || justLoaded;
+        || justLoaded);
       if (!retryable || attempt >= retryDelays.length) break;
       await sleep(retryDelays[attempt]);
       if (!views.has(id)) break;
     }
+    // v1.0.62: persist detected not-logged-in state (intro/landing) so
+    // every surface shows Login here; a connected extraction clears it.
+    try {
+      const acc = ACCOUNTS.find(a => a.id === id);
+      if (acc) {
+        const want = norm.needsLogin || snap.historyReason === 'needs-login' ? true
+          : snap.historyConnected ? false : !!acc.needsLogin;
+        if (!!acc.needsLogin !== want) {
+          acc.needsLogin = want; saveAccounts(); pushState();
+          logEvent('mirror', id, `Muse ${id} ${want ? 'not logged in (needs-login detected)' : 'logged in — needs-login cleared'}`);
+        }
+      }
+    } catch {}
     // Name rescan on history load too (generic names re-detect + persist).
     try { scanAccountName(id); } catch {}
     const sig = `${norm.strategy}|${JSON.stringify(norm.counts)}|${snap.messageCount}|${snap.historyConnected}|${snap.historyReason || ''}|${JSON.stringify(norm.parity || {})}`;
@@ -8371,6 +8417,7 @@ function mirrorStatePayload() {
         id: a.id, profileId: mirrorProfileId(a.id),
         threadId: mirrorProfileId(a.id) + ':main',
         name: accountDisplayName(a), color: a.color,
+        needsLogin: !!a.needsLogin || !!snap.needsLogin || snap.historyReason === 'needs-login',
         mirrorShare: true,
         tier: tierOf(a.id),
         preview: snap.preview, previewAt: snap.previewAt, unread: snap.unread,
@@ -8403,6 +8450,99 @@ function stopCompanion(reason) {
   mirrorPairing = { code: null, expiresAt: null };
   writePairingFile();
   sendCompanionInfo();
+}
+// ------------------------------------------------- v1.0.62 remote login
+// The owner signs in from the web mirror; credentials typed there go
+// ONLY into this account's host tile partition (sendInputEvent /
+// insertText). Nothing typed is logged, stored or echoed — logs carry
+// the input TYPE only. Screenshot: capturePage resized JPEG q60,
+// served only to the authenticated owner session (companion enforces
+// single session, rate limits, 10-min timeout).
+const remoteLoginDetectAt = {}; // id -> last login-state detection ms
+async function remoteLoginStart(id) {
+  mirrorLeasedIds.add(id);
+  remoteLoginIds.add(id);
+  const ok = await ensureViewLoaded(id, 'remote login');
+  if (!ok) { remoteLoginIds.delete(id); mirrorLeasedIds.delete(id); return { ok: false }; }
+  layoutViews({ push: false }); // park offscreen full-size if not shown
+  try { const v = views.get(id); if (v) v.webContents.focus(); } catch {}
+  logEvent('mirror', id, `remote login opened for Muse ${id} from web (login stays on this computer)`);
+  return { ok: true };
+}
+async function remoteLoginFrame(id) {
+  const view = views.get(id);
+  if (!view || view.webContents.isDestroyed()) return null;
+  let bounds = { width: 1000, height: 750 };
+  try { const b = view.getBounds(); if (b.width >= 200 && b.height >= 200) bounds = b; } catch {}
+  let loggedIn = false, needsLogin = true;
+  const t = Date.now();
+  if (t - (remoteLoginDetectAt[id] || 0) >= 2000) {
+    remoteLoginDetectAt[id] = t;
+    try {
+      const raw = await view.webContents.executeJavaScript(mirrorHistory.extractorScript());
+      const norm = mirrorHistory.normalizeExtraction(raw);
+      needsLogin = !!norm.needsLogin;
+      loggedIn = !needsLogin && !!norm.hasComposer && !norm.loginPage;
+      const acc = ACCOUNTS.find(a => a.id === id);
+      if (acc && loggedIn && acc.needsLogin) {
+        acc.needsLogin = false; saveAccounts(); pushState();
+        logEvent('mirror', id, `remote login success Muse ${id} — composer detected, needs-login cleared`);
+        try { scanAccountName(id); } catch {}
+        extractHistory(id, { wake: false, source: 'thread' }).catch(() => {});
+      } else if (acc && needsLogin && !acc.needsLogin) {
+        acc.needsLogin = true; saveAccounts(); pushState();
+      }
+      remoteLoginDetectAt[id + ':state'] = { loggedIn, needsLogin };
+    } catch {}
+  } else {
+    const st = remoteLoginDetectAt[id + ':state'] || {};
+    loggedIn = !!st.loggedIn; needsLogin = st.needsLogin !== false;
+  }
+  const img = await view.webContents.capturePage();
+  const size = img.getSize();
+  const targetW = Math.min(900, size.width || bounds.width);
+  const resized = size.width > targetW ? img.resize({ width: targetW }) : img;
+  const jpeg = resized.toJPEG(60);
+  return { image: 'data:image/jpeg;base64,' + jpeg.toString('base64'),
+    width: bounds.width, height: bounds.height, needsLogin, loggedIn };
+}
+async function remoteLoginInput(id, input) {
+  const view = views.get(id);
+  if (!view || view.webContents.isDestroyed() || !input) return { ok: false };
+  let bounds = { width: 1000, height: 750 };
+  try { const b = view.getBounds(); if (b.width >= 200 && b.height >= 200) bounds = b; } catch {}
+  try {
+    if (input.type === 'click') {
+      const x = Math.round(Math.max(0, Math.min(1, input.xRatio)) * (bounds.width - 1));
+      const y = Math.round(Math.max(0, Math.min(1, input.yRatio)) * (bounds.height - 1));
+      view.webContents.focus();
+      view.webContents.sendInputEvent({ type: 'mouseMove', x, y });
+      view.webContents.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
+      view.webContents.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
+    } else if (input.type === 'text') {
+      // insertText into the focused field (paste-safe); text itself is
+      // never logged/stored/echoed anywhere in this process.
+      await view.webContents.insertText(String(input.text).slice(0, 500));
+    } else if (input.type === 'key') {
+      const keyCode = input.key === 'Space' ? ' ' : input.key;
+      view.webContents.sendInputEvent({ type: 'keyDown', keyCode });
+      view.webContents.sendInputEvent({ type: 'keyUp', keyCode });
+    } else return { ok: false };
+  } catch { return { ok: false }; }
+  return { ok: true };
+}
+function remoteLoginStop(id, opts = {}) {
+  remoteLoginIds.delete(id);
+  delete remoteLoginDetectAt[id]; delete remoteLoginDetectAt[id + ':state'];
+  layoutViews({ push: false });
+  logEvent('mirror', id, `remote login closed for Muse ${id} (${opts.why || 'closed'})`);
+  if (opts.releaseLease) {
+    mirrorLeasedIds.delete(id);
+    if (!visibleIds().includes(id) && !alwaysAllow.has(id)) {
+      sleepAccountView(id, 'remote login done');
+    }
+  }
+  return { ok: true };
 }
 function startCompanion(portTry) {
   if (!loggedIn || !companionEnabled) {
@@ -8477,6 +8617,10 @@ function startCompanion(portTry) {
       // v1.0.35: opening a conversation on a paired device wakes the
       // tile if needed and returns whitelisted history (or a plain
       // unavailable reason). Mark-seen is the explicit host ack.
+      remoteLoginStart: async (id) => remoteLoginStart(id),
+      remoteLoginFrame: async (id) => remoteLoginFrame(id),
+      remoteLoginInput: async (id, input) => remoteLoginInput(id, input),
+      remoteLoginStop: async (id, opts) => remoteLoginStop(id, opts),
       thread: async (id) => {
         // Every thread fetch re-extracts (wakes tile if needed) and logs
         // [mirror-history]+[mirror-parity]; cached empty never served.
