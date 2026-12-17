@@ -145,8 +145,8 @@ const listEl = $('accountList'), gridEl = $('grid'), statusEl = $('status'),
 function nameFor(id) { const a = state.accounts.find(x => x.id === id); return a ? a.name : `Muse ${id}`; }
 function baseNameFor(id) { const a = state.accounts.find(x => x.id === id); return (a && a.baseName) || `Muse ${id}`; }
 function colorForId(id) { const a = state.accounts.find(x => x.id === id); return a ? a.color : colorFor(id); }
-function visibleIds() { const n = Math.min(4, Math.max(1, state.layout || 4)); return n === 1 ? [state.focusedId] : state.priorityOrder.slice(0, n); } // v1.0.27 Lite max 4 shown
-function colsFor(n) { return n === 1 ? 'cols-1' : n <= 4 ? 'cols-2' : 'cols-3'; }
+function visibleIds() { const n = Math.min(5, Math.max(1, state.layout || 4)); return n === 1 ? [state.focusedId] : state.priorityOrder.slice(0, n); } // v1.0.50 owner chooses 1-5 shown
+function colsFor(n) { return n === 1 ? 'cols-1' : n === 2 ? 'cols-2x1' : n === 3 ? 'cols-3x1' : n === 4 ? 'cols-2' : 'cols-3'; }
 function aaCount() { return state.alwaysAllow.length; }
 function aaState() { return aaCount() === 0 ? 'off' : aaCount() === state.accounts.length ? 'on' : 'partial'; }
 function loadStateFor(id) { return (state.viewLoad && state.viewLoad[id]) || { error: null, status: 'loading' }; }
@@ -319,7 +319,7 @@ function renderGrid() {
       // Fullscreen must work even when the tile is already visible:
       // focusAccount alone only switches to layout 1 for a hidden
       // account, so set the layout explicitly first.
-      if (state.layout === 1) { window.museMulti.setLayout(4); }
+      if (state.layout === 1) { window.museMulti.setLayout(gridLayout); }
       else { state.focusedId = id; window.museMulti.setLayout(1); window.museMulti.focusAccount(id); }
     };
     const cancelBtn = tEl.querySelector('[data-act="cancel"]');
@@ -432,6 +432,7 @@ function renderTop() {
   const st = aaState();
   btn.className = 'aa-all ' + st;
   btn.textContent = `Always Allow All · ${st === 'on' ? 'ON' : st === 'partial' ? 'PARTIAL' : 'OFF'} · ${aaCount()}/${state.accounts.length}`;
+  if (state.layout > 1) gridLayout = state.layout;
   document.querySelectorAll('#layouts button').forEach(b => b.classList.toggle('active', Number(b.dataset.layout) === state.layout));
   const vis = visibleIds();
   const lite = state.lite || {};
@@ -825,7 +826,8 @@ function closeSettings() {
 }
 
 // ------------------------------------------------------------------ events
-document.querySelectorAll('#layouts button').forEach(b => b.onclick = () => window.museMulti.setLayout(Number(b.dataset.layout)));
+let gridLayout = 4; // owner's chosen simultaneous count; Back/Esc returns to it
+document.querySelectorAll('#layouts button').forEach(b => b.onclick = () => { const n = Number(b.dataset.layout); if (n > 1) gridLayout = n; window.museMulti.setLayout(n); });
 $('aaAllBtn').onclick = () => window.museMulti.toggleAlwaysAllowAll(aaState() !== 'on');
 $('searchBox').oninput = (e) => { searchTerm = e.target.value; sidebarLimit = 40; renderSidebar(); };
 $('settingsBtn').onclick = () => openSettings();
@@ -1034,7 +1036,7 @@ $('updateBtn').onclick = () => {
 };
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && settingsOpen) { closeSettings(); return; }
-  if (e.key === 'Escape' && state.layout === 1) window.museMulti.setLayout(4);
+  if (e.key === 'Escape' && state.layout === 1) window.museMulti.setLayout(gridLayout);
   if (e.ctrlKey && e.key >= '1' && e.key <= '9') {
     const id = Number(e.key);
     if (state.accounts.some(a => a.id === id)) { state.focusedId = id; window.museMulti.focusAccount(id); }
