@@ -197,8 +197,8 @@ body.accounts-open #listPane,body.accounts-open #rightPane{display:none}
  </section>
 </div>
 <script>
-var L={en:{pairHint:'Pair this device once with the code shown in Muse Multi on your laptop. After that, reopening this link reconnects — no password here, no Muse login copied. The laptop can revoke this device any time in Settings.',userId:'Muse Multi ID',code:'Pairing code (from laptop)',pair:'Pair',chats:'Chats',controls:'Controls',controlsHint:'Auto approve toggle is on each account card and here. Comment, close this device — auto approve and everything keep running from the main engine on your computer. Priority accounts rotate at intervals; low priority wakes briefly every 10/24h (set in desktop EXE) then sleeps.',comment:'Fill comment',sendToName:'Send to ',selectAccount:'Select an account',results:'Results',unpair:'Unpair this device',allow:'Allow',allowNeeded:'Allow needed!',aaOn:'Always Allow ON',aaOff:'Always Allow OFF',turnOn:'Turn ON',turnOff:'Turn OFF',connected:'Connected to laptop',offline:'Offline — will retry',priority:'Priority',search:'Search accounts',noHistory:'Chat history not connected yet. Sending from here still runs on the laptop tile; past Muse messages are not shown until that integration exists.',testHistory:'TEST sample conversation (inert fixture — not real Muse history).',pickChat:'Pick a chat on the left.',waitingHost:'Waiting for laptop…',pending:'… pending (not confirmed by laptop yet)',hostOk:'✓ host confirmed',done:'✓✓ done on laptop',failed:'! failed',filled:'✓ filled in laptop composer (not sent)',refresh:'Refresh',liveSync:'Live sync',updated:'updated',syncing:'syncing…',emptyChat:'No messages yet in this chat.',stalePreview:'last known preview',reasonTileAsleep:'Tile is asleep on the laptop — open the chat to wake it and load history.',reasonLoggedOut:'This Muse is logged out on the laptop — sign in there to load history.',reasonNotLoaded:'Chat history not loaded yet on the laptop tile.',reasonExtraction:'Chat history could not be read from the laptop tile yet.',updateApp:'Update app',updateChecking:'Checking for app update…',updateInAppOnly:'Open this page inside the Muse Multi Mirror app to update the app.',live:'live',sleeping:'sleeping',saved:'saved',budgetFull:'Live limit full — close another account first.',accounts:'Accounts',accountsHint:'All your Muse accounts in one place, like Clone Master. Tap Open to use one; tick 2–5 and Open selected to keep them live together. Auto approve is on each card. Logins stay on your computer.',open:'Open',openSelected:'Open selected',autoApprove:'Auto approve',maxFive:'Choose at most 5 accounts.',addAccount:'+ Add account',addTen:'+ Add 10',needsLogin:'Needs login on computer',addGuide:'Step 1 done: account created on your computer. Step 2: complete its Muse login in the main EXE tile now open there. Then it appears here automatically — no Muse login on this device.'},
-bn:{pairHint:'ল্যাপটপের Muse Multi-তে দেখানো কোড দিয়ে এই ডিভাইসটি একবার পেয়ার করুন। তারপর এই লিংক খুললেই আবার সংযুক্ত হবে — এখানে পাসওয়ার্ড লাগে না, Muse লগইন কপি হয় না। ল্যাপটপ থেকে Settings-এ যেকোনো সময় এই ডিভাইস বাতিল করা যাবে।',userId:'Muse Multi ID',code:'পেয়ারিং কোড (ল্যাপটপ থেকে)',pair:'পেয়ার করুন',chats:'চ্যাট',controls:'কন্ট্রোল',controlsHint:'Auto Allow শুধু এখানেই — চ্যাটের ভেতরে কখনো নয়। ল্যাপটপ নিশ্চিত করলেই পরিবর্তন কার্যকর হবে।',comment:'কমেন্ট বসান',sendToName:'পাঠান: ',selectAccount:'একটি অ্যাকাউন্ট বাছুন',results:'ফলাফল',unpair:'এই ডিভাইস আনপেয়ার করুন',allow:'Allow',allowNeeded:'Allow দরকার!',aaOn:'Always Allow চালু',aaOff:'Always Allow বন্ধ',turnOn:'চালু করুন',turnOff:'বন্ধ করুন',connected:'ল্যাপটপে সংযুক্ত',offline:'অফলাইন — আবার চেষ্টা হবে',priority:'Priority',search:'অ্যাকাউন্ট খুঁজুন',noHistory:'চ্যাটের পুরোনো মেসেজ এখনো সংযুক্ত হয়নি। এখান থেকে পাঠালে ল্যাপটপের টাইলেই চলবে; আগের Muse মেসেজ দেখানো হবে না যতক্ষণ না সেই সংযোগ তৈরি হয়।',testHistory:'TEST নমুনা কথোপকথন (নিষ্ক্রিয় ফিক্সচার — আসল Muse ইতিহাস নয়)।',pickChat:'বাম থেকে একটি চ্যাট বাছুন।',waitingHost:'ল্যাপটপের অপেক্ষায়…',pending:'… অপেক্ষমাণ (ল্যাপটপ এখনো নিশ্চিত করেনি)',hostOk:'✓ ল্যাপটপ নিশ্চিত করেছে',done:'✓✓ ল্যাপটপে সম্পন্ন',failed:'! ব্যর্থ',filled:'✓ ল্যাপটপের কম্পোজারে বসানো হয়েছে (পাঠানো হয়নি)',refresh:'রিফ্রেশ',liveSync:'লাইভ সিঙ্ক',updated:'আপডেট',syncing:'সিঙ্ক হচ্ছে…',emptyChat:'এই চ্যাটে এখনো কোনো মেসেজ নেই।',stalePreview:'সর্বশেষ জানা প্রিভিউ',reasonTileAsleep:'ল্যাপটপে টাইলটি ঘুমন্ত — চ্যাট খুললে জাগবে ও ইতিহাস আসবে।',reasonLoggedOut:'ল্যাপটপে এই Muse লগআউট — সেখানে সাইন ইন করলে ইতিহাস আসবে।',reasonNotLoaded:'ল্যাপটপের টাইলে চ্যাটের ইতিহাস এখনো লোড হয়নি।',reasonExtraction:'ল্যাপটপের টাইল থেকে চ্যাটের ইতিহাস এখনো পড়া যায়নি।',updateApp:'অ্যাপ আপডেট',updateChecking:'অ্যাপ আপডেট যাচাই হচ্ছে…',updateInAppOnly:'অ্যাপ আপডেট করতে এই পেজটি Muse Multi Mirror অ্যাপের ভেতরে খুলুন।',live:'চালু',sleeping:'ঘুমন্ত',saved:'সংরক্ষিত',budgetFull:'চালু সীমা পূর্ণ — আগে অন্য অ্যাকাউন্ট বন্ধ করুন।',accounts:'অ্যাকাউন্ট',accountsHint:'সব Muse অ্যাকাউন্ট এক জায়গায়, Clone Master-এর মতো। একটা ব্যবহার করতে Open চাপুন; ২–৫টা টিক দিয়ে Open selected চাপলে একসাথে চালু থাকবে। প্রতিটি কার্ডে Auto approve আছে। লগইন আপনার কম্পিউটারেই থাকে।',open:'খুলুন',openSelected:'নির্বাচিত খুলুন',autoApprove:'Auto approve',maxFive:'সর্বোচ্চ ৫টা অ্যাকাউন্ট বাছুন।',addAccount:'+ অ্যাকাউন্ট যোগ করুন',addTen:'+ ১০টা যোগ করুন',needsLogin:'কম্পিউটারে লগইন দরকার',addGuide:'ধাপ ১ শেষ: অ্যাকাউন্ট আপনার কম্পিউটারে তৈরি হয়েছে। ধাপ ২: সেখানে খোলা main EXE টাইলে Muse লগইন শেষ করুন। তারপর এখানে নিজে থেকেই আসবে — এই ডিভাইসে Muse লগইন লাগবে না।'}};
+var L={en:{pairHint:'Pair this device once with the code shown in Muse Multi on your laptop. After that, reopening this link reconnects — no password here, no Muse login copied. The laptop can revoke this device any time in Settings.',userId:'Muse Multi ID',code:'Pairing code (from laptop)',pair:'Pair',chats:'Chats',controls:'Controls',controlsHint:'Auto approve toggle is on each account card and here. Comment, close this device — auto approve and everything keep running from the main engine on your computer. Priority accounts rotate at intervals; low priority wakes briefly every 10/24h (set in desktop EXE) then sleeps.',comment:'Fill comment',sendToName:'Send to ',selectAccount:'Select an account',results:'Results',unpair:'Unpair this device',allow:'Allow',allowNeeded:'Allow needed!',aaOn:'Always Allow ON',aaOff:'Always Allow OFF',turnOn:'Turn ON',turnOff:'Turn OFF',connected:'Connected to laptop',offline:'Offline — will retry',priority:'Priority',search:'Search accounts',noHistory:'Chat history not connected yet. Sending from here still runs on the laptop tile; past Muse messages are not shown until that integration exists.',testHistory:'TEST sample conversation (inert fixture — not real Muse history).',pickChat:'Pick a chat on the left.',waitingHost:'Waiting for laptop…',pending:'… pending (not confirmed by laptop yet)',hostOk:'✓ host confirmed',done:'✓✓ done on laptop',failed:'! failed',retry:'Retry',sendReasonNoComposer:'message box not found on the laptop tile yet',sendReasonLoggedOut:'this Muse is logged out on the laptop',sendReasonTile:'laptop tile did not load in time',sendReasonNotConfirmed:'send was pressed but not confirmed on the laptop',sendReasonNoButton:'no Send button found on the laptop tile',sendReasonFill:'text did not register in the laptop message box',filled:'✓ filled in laptop composer (not sent)',refresh:'Refresh',liveSync:'Live sync',updated:'updated',syncing:'syncing…',emptyChat:'No messages yet in this chat.',stalePreview:'last known preview',reasonTileAsleep:'Tile is asleep on the laptop — open the chat to wake it and load history.',reasonLoggedOut:'This Muse is logged out on the laptop — sign in there to load history.',reasonNotLoaded:'Chat history not loaded yet on the laptop tile.',reasonExtraction:'Chat history could not be read from the laptop tile yet.',updateApp:'Update app',updateChecking:'Checking for app update…',updateInAppOnly:'Open this page inside the Muse Multi Mirror app to update the app.',live:'live',sleeping:'sleeping',saved:'saved',budgetFull:'Live limit full — close another account first.',accounts:'Accounts',accountsHint:'All your Muse accounts in one place, like Clone Master. Tap Open to use one; tick 2–5 and Open selected to keep them live together. Auto approve is on each card. Logins stay on your computer.',open:'Open',openSelected:'Open selected',autoApprove:'Auto approve',maxFive:'Choose at most 5 accounts.',addAccount:'+ Add account',addTen:'+ Add 10',needsLogin:'Needs login on computer',addGuide:'Step 1 done: account created on your computer. Step 2: complete its Muse login in the main EXE tile now open there. Then it appears here automatically — no Muse login on this device.'},
+bn:{pairHint:'ল্যাপটপের Muse Multi-তে দেখানো কোড দিয়ে এই ডিভাইসটি একবার পেয়ার করুন। তারপর এই লিংক খুললেই আবার সংযুক্ত হবে — এখানে পাসওয়ার্ড লাগে না, Muse লগইন কপি হয় না। ল্যাপটপ থেকে Settings-এ যেকোনো সময় এই ডিভাইস বাতিল করা যাবে।',userId:'Muse Multi ID',code:'পেয়ারিং কোড (ল্যাপটপ থেকে)',pair:'পেয়ার করুন',chats:'চ্যাট',controls:'কন্ট্রোল',controlsHint:'Auto Allow শুধু এখানেই — চ্যাটের ভেতরে কখনো নয়। ল্যাপটপ নিশ্চিত করলেই পরিবর্তন কার্যকর হবে।',comment:'কমেন্ট বসান',sendToName:'পাঠান: ',selectAccount:'একটি অ্যাকাউন্ট বাছুন',results:'ফলাফল',unpair:'এই ডিভাইস আনপেয়ার করুন',allow:'Allow',allowNeeded:'Allow দরকার!',aaOn:'Always Allow চালু',aaOff:'Always Allow বন্ধ',turnOn:'চালু করুন',turnOff:'বন্ধ করুন',connected:'ল্যাপটপে সংযুক্ত',offline:'অফলাইন — আবার চেষ্টা হবে',priority:'Priority',search:'অ্যাকাউন্ট খুঁজুন',noHistory:'চ্যাটের পুরোনো মেসেজ এখনো সংযুক্ত হয়নি। এখান থেকে পাঠালে ল্যাপটপের টাইলেই চলবে; আগের Muse মেসেজ দেখানো হবে না যতক্ষণ না সেই সংযোগ তৈরি হয়।',testHistory:'TEST নমুনা কথোপকথন (নিষ্ক্রিয় ফিক্সচার — আসল Muse ইতিহাস নয়)।',pickChat:'বাম থেকে একটি চ্যাট বাছুন।',waitingHost:'ল্যাপটপের অপেক্ষায়…',pending:'… অপেক্ষমাণ (ল্যাপটপ এখনো নিশ্চিত করেনি)',hostOk:'✓ ল্যাপটপ নিশ্চিত করেছে',done:'✓✓ ল্যাপটপে সম্পন্ন',failed:'! ব্যর্থ',retry:'আবার চেষ্টা',sendReasonNoComposer:'ল্যাপটপের টাইলে মেসেজ বক্স এখনো পাওয়া যায়নি',sendReasonLoggedOut:'ল্যাপটপে এই Muse লগআউট',sendReasonTile:'ল্যাপটপের টাইল সময়মতো লোড হয়নি',sendReasonNotConfirmed:'Send চাপা হয়েছে কিন্তু ল্যাপটপে নিশ্চিত হয়নি',sendReasonNoButton:'ল্যাপটপের টাইলে Send বাটন পাওয়া যায়নি',sendReasonFill:'ল্যাপটপের মেসেজ বক্সে লেখা বসেনি',filled:'✓ ল্যাপটপের কম্পোজারে বসানো হয়েছে (পাঠানো হয়নি)',refresh:'রিফ্রেশ',liveSync:'লাইভ সিঙ্ক',updated:'আপডেট',syncing:'সিঙ্ক হচ্ছে…',emptyChat:'এই চ্যাটে এখনো কোনো মেসেজ নেই।',stalePreview:'সর্বশেষ জানা প্রিভিউ',reasonTileAsleep:'ল্যাপটপে টাইলটি ঘুমন্ত — চ্যাট খুললে জাগবে ও ইতিহাস আসবে।',reasonLoggedOut:'ল্যাপটপে এই Muse লগআউট — সেখানে সাইন ইন করলে ইতিহাস আসবে।',reasonNotLoaded:'ল্যাপটপের টাইলে চ্যাটের ইতিহাস এখনো লোড হয়নি।',reasonExtraction:'ল্যাপটপের টাইল থেকে চ্যাটের ইতিহাস এখনো পড়া যায়নি।',updateApp:'অ্যাপ আপডেট',updateChecking:'অ্যাপ আপডেট যাচাই হচ্ছে…',updateInAppOnly:'অ্যাপ আপডেট করতে এই পেজটি Muse Multi Mirror অ্যাপের ভেতরে খুলুন।',live:'চালু',sleeping:'ঘুমন্ত',saved:'সংরক্ষিত',budgetFull:'চালু সীমা পূর্ণ — আগে অন্য অ্যাকাউন্ট বন্ধ করুন।',accounts:'অ্যাকাউন্ট',accountsHint:'সব Muse অ্যাকাউন্ট এক জায়গায়, Clone Master-এর মতো। একটা ব্যবহার করতে Open চাপুন; ২–৫টা টিক দিয়ে Open selected চাপলে একসাথে চালু থাকবে। প্রতিটি কার্ডে Auto approve আছে। লগইন আপনার কম্পিউটারেই থাকে।',open:'খুলুন',openSelected:'নির্বাচিত খুলুন',autoApprove:'Auto approve',maxFive:'সর্বোচ্চ ৫টা অ্যাকাউন্ট বাছুন।',addAccount:'+ অ্যাকাউন্ট যোগ করুন',addTen:'+ ১০টা যোগ করুন',needsLogin:'কম্পিউটারে লগইন দরকার',addGuide:'ধাপ ১ শেষ: অ্যাকাউন্ট আপনার কম্পিউটারে তৈরি হয়েছে। ধাপ ২: সেখানে খোলা main EXE টাইলে Muse লগইন শেষ করুন। তারপর এখানে নিজে থেকেই আসবে — এই ডিভাইসে Muse লগইন লাগবে না।'}};
 var lang=localStorage.getItem('mm-lang')||'en';
 function t(k){return (L[lang]&&L[lang][k])||L.en[k]||k;}
 function escHtml(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
@@ -399,8 +399,13 @@ function renderList(s){var g=document.getElementById('chatList');var html='';
    +(a.unread?'<span class="badge">'+escHtml(a.unread)+'</span>':'')+'</span></button>';});
  g.innerHTML=html;
  g.querySelectorAll('.chatRow').forEach(function(el){el.onclick=function(){selectProfile(el.getAttribute('data-pid'),true);};});}
+function sendReasonText(o){var r=o&&o.reason;
+ return r==='no-composer'?t('sendReasonNoComposer'):r==='logged-out'?t('sendReasonLoggedOut')
+ :r==='tile-asleep'||r==='tile-not-loaded'||r==='tile-failed'?t('sendReasonTile')
+ :r==='no-send-button'?t('sendReasonNoButton'):r==='fill-not-registered'?t('sendReasonFill')
+ :t('sendReasonNotConfirmed');}
 function deliveryLabel(o){return o.status==='pending'?t('pending'):o.status==='host-confirmed'?t('hostOk')
- :o.status==='done'?(o.filled&&!o.sent?t('filled'):t('done')):t('failed');}
+ :o.status==='done'?(o.filled&&!o.sent?t('filled'):t('done')):t('failed')+' — '+sendReasonText(o);}
 function renderChat(s){var a=selectedAccount();var title=document.getElementById('chatTitle');
  var sub=document.getElementById('chatSub');var box=document.getElementById('messages');
  var msgEl=document.getElementById('msg');
@@ -424,9 +429,12 @@ function renderChat(s){var a=selectedAccount();var title=document.getElementById
   .filter(function(o){return !(o.status==='done'&&threadTexts[o.text]);})
   .forEach(function(o){
   html+='<div class="msg me">'+escHtml(o.text)+'<span class="st">'
-   +escHtml(fmtTime(o.doneAt||o.at))+' · '+escHtml(deliveryLabel(o))+'</span></div>';});
+   +escHtml(fmtTime(o.doneAt||o.at))+' · '+escHtml(deliveryLabel(o))+'</span>'
+   +(o.status==='error'?'<button class="small" data-retry-outbox="'+escHtml(o.id)+'">'+escHtml(t('retry'))+'</button>':'')
+   +'</div>';});
  var nearBottom=box.scrollHeight-box.scrollTop-box.clientHeight<120;
  var prevTop=box.scrollTop;box.innerHTML=html;
+ box.querySelectorAll('[data-retry-outbox]').forEach(function(el){el.onclick=function(){retryOutbox(el.getAttribute('data-retry-outbox'));};});
  box.scrollTop=nearBottom?box.scrollHeight:prevTop;
  /* Draft + recipient survive layout/reorder/restart; never overwrite a
     draft the user is typing in another thread. */
@@ -492,7 +500,7 @@ function deliverOutbox(o){var a=(lastState&&lastState.accounts||[]).find(functio
   if(j.error){o.status='error';}
   else{o.status='host-confirmed';o.receiptId=j.receiptId;
    o.status=j.status==='done'?'done':'error';
-   o.sent=!!(j.result&&j.result.sent);o.filled=!!(j.result&&j.result.filled);o.doneAt=Date.now();}
+   o.sent=!!(j.result&&j.result.sent);o.filled=!!(j.result&&j.result.filled);o.reason=(j.result&&j.result.reason)||null;o.doneAt=Date.now();}
   saveOutbox();hideOffline();stateHash='';
   if(o.profileId===selectedProfile){loadThread(o.profileId);
    setTimeout(function(){loadThread(o.profileId,false,true);},2500);
@@ -500,6 +508,9 @@ function deliverOutbox(o){var a=(lastState&&lastState.accounts||[]).find(functio
   refresh();return j;})
  .catch(function(){o.status='pending';saveOutbox();showOffline();
   if(lastState)renderChat(lastState);});}
+function retryOutbox(id){var o=outbox.find(function(x){return x.id===id;});if(!o)return;
+ o.id=uuid();o.status='pending';o.reason=null;saveOutbox();
+ if(lastState)renderChat(lastState);deliverOutbox(o);}
 function resendPending(){outbox.filter(function(o){return o.status==='pending';})
  .forEach(function(o){deliverOutbox(o);});
  try{var legacy=JSON.parse(localStorage.getItem('mm-pending')||'null');
@@ -703,6 +714,19 @@ function createMirror(actions, version, opts = {}) {
     return body;
   }
 
+  const SEND_REASONS = new Set(['tile-asleep', 'tile-not-loaded', 'tile-failed',
+    'no-composer', 'logged-out', 'fill-not-registered', 'no-send-button',
+    'send-not-confirmed']);
+  function normalizeSendResult(r, isSend) {
+    if (r && typeof r === 'object') {
+      const ok = !!r.ok;
+      return { ok, sent: ok && isSend ? r.sent !== false : !!r.sent,
+        filled: !!r.filled || ok,
+        reason: ok ? null : (SEND_REASONS.has(r.reason) ? r.reason : 'send-not-confirmed') };
+    }
+    const ok = !!r; // legacy boolean host
+    return { ok, sent: ok && isSend, filled: ok, reason: ok ? null : 'send-not-confirmed' };
+  }
   async function execute(cmd) {
     const id = cmd.accountId, p = cmd.payload || {};
     if (testMode) { // inert fixtures only
@@ -732,12 +756,17 @@ function createMirror(actions, version, opts = {}) {
       case 'priority':
         if (typeof actions.priority !== 'function') return { ok: false, error: 'priority hook not wired in desktop yet' };
         return { ok: !!(await actions.priority(id, p)) };
-      case 'message':
-        if (typeof actions.message === 'function') return { ok: !!(await actions.message(id, String(p.text || ''))), sent: true };
-        // Desktop today exposes only comment = fillComposer (fills, does not
-        // press Send). Report that honestly instead of claiming "sent".
-        return { ok: !!(await actions.comment(id, String(p.text || ''))), sent: false, filled: true, note: 'filled in composer on laptop; Send hook not wired yet' };
-      case 'comment': return { ok: !!(await actions.comment(id, String(p.text || ''))), filled: true };
+      case 'message': {
+        // v1.0.56: host returns { ok, sent, filled, reason }; plain
+        // reason code passes through (whitelisted) so the UI can show
+        // WHY a send failed instead of a bare '! failed', with Retry.
+        const r = typeof actions.message === 'function'
+          ? await actions.message(id, String(p.text || ''))
+          : await actions.comment(id, String(p.text || ''));
+        return normalizeSendResult(r, typeof actions.message === 'function');
+      }
+      case 'comment': return normalizeSendResult(
+        await actions.comment(id, String(p.text || '')), false);
       default: return { ok: false, error: 'unknown command type' };
     }
   }

@@ -136,6 +136,49 @@ async function t(name, fn) { try { await fn(); pass++; console.log('ok', name); 
     assert.ok(comp.includes('const shared = true'), 'companion all shared');
     assert.ok(!comp.includes("historyReason: 'not-shared'"), 'companion no not-shared');
   });
+  await t('v1.0.56 send success/failure plain reasons (no bare failed)', async () => {
+    let mode = 'ok';
+    const actions = { getState: () => ({ accounts: [{ id: 1, name: 'AiSolution', historyConnected: true }],
+      alwaysAllow: [], needsAllow: [], priorityOrder: [1], engine: { live: 1, sleeping: 0, saved: 1 } }),
+      identity: () => ({ userId: 'owner' }),
+      openAccount: async () => true, closeAccount: async () => true,
+      message: async () => mode === 'ok'
+        ? { ok: true, sent: true, filled: true, reason: null }
+        : mode === 'nocomposer'
+          ? { ok: false, sent: false, filled: false, reason: 'no-composer' }
+          : { ok: false, sent: false, filled: true, reason: 'bogus-code' } };
+    const srv = start(0, 'tok', actions, '1.0.56', {});
+    await new Promise(r => srv.once('listening', r));
+    const base = 'http://127.0.0.1:' + srv.address().port;
+    const pair = await (await fetch(base + '/api/mirror/pair', { method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ userId: 'owner', code: srv.mirror.pairingCode() }) })).json();
+    const send = async (cid) => (await (await fetch(base + '/api/mirror/command', { method: 'POST',
+      headers: { 'x-mirror-session': pair.sessionToken, 'content-type': 'application/json' },
+      body: JSON.stringify({ id: cid, type: 'message', accountId: 1, payload: { text: 'hi' } }) })).json());
+    let j = await send('cmd-send-ok-1');
+    assert.strictEqual(j.status, 'done');
+    assert.deepStrictEqual([j.result.ok, j.result.sent, j.result.reason], [true, true, null]);
+    mode = 'nocomposer';
+    j = await send('cmd-send-fail-1');
+    assert.strictEqual(j.status, 'error');
+    assert.strictEqual(j.result.reason, 'no-composer');
+    mode = 'bogus';
+    j = await send('cmd-send-fail-2');
+    assert.strictEqual(j.result.reason, 'send-not-confirmed', 'unknown code whitelisted');
+    const page = await (await fetch(base + '/mirror')).text();
+    for (const m of ['retryOutbox', 'data-retry-outbox', 'sendReasonText',
+      'sendReasonNoComposer', "o.reason=(j.result&&j.result.reason)"])
+      assert.ok(page.includes(m), 'page missing ' + m);
+    srv.close();
+  });
+  await t('v1.0.56 main send markers: composer wait, insertText, verify+re-press', () => {
+    const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+    for (const m of ['fillComposerDetailed', "execCommand('insertText'",
+      'pressSendInTile', 'composerCleared', "'send-not-confirmed'",
+      "'no-composer'", "'no-send-button'", 'waitMs = 15000'])
+      assert.ok(main.includes(m), 'missing ' + m);
+  });
   console.log(`sync ${pass}/${pass + fail}`);
   process.exit(fail ? 1 : 0);
 })();

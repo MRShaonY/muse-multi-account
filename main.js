@@ -7088,21 +7088,91 @@ function clearAllow(id) {
 // Bulk comment: queue the text per account. The composer is filled inside the
 // account's own Muse view (executeJavaScript) and focused — the user presses
 // Enter/Send in that view, so nothing is ever sent without the user seeing it.
-async function fillComposer(id, text) {
+// v1.0.56 send-path fix (owner live test: 'hi' -> bare '! failed').
+// Root causes: a just-woken tile reports loaded at did-finish-load
+// before the muse.ai SPA composer renders, so a single immediate fill
+// found no composer; setting textContent on a rich-text (contenteditable)
+// composer does not register in the editor state, so Send stayed
+// disabled; Send detection was exact-label only; verification was one
+// 700ms check; and every failure collapsed to a bare boolean.
+// Now: wait for the composer, fill via insertText/native setter and
+// verify the text is in, wait for an enabled Send (broad detection,
+// Enter fallback), verify the composer cleared with a re-press retry,
+// and return a plain reason code the mirror UI shows with a Retry.
+const COMPOSER_PICK_JS = `
+  const pickComposer = () => {
+    const els = [...document.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]')]
+      .filter(e => e.getClientRects && e.getClientRects().length > 0);
+    let best = null, bestScore = -1;
+    for (const e of els) {
+      const hint = String(e.getAttribute('placeholder') || e.getAttribute('aria-label')
+        || e.getAttribute('data-placeholder') || '').toLowerCase();
+      if (/search/.test(hint)) continue;
+      const r = e.getBoundingClientRect();
+      let score = 0;
+      if (/message|chat|ask|reply|comment/.test(hint)) score += 5;
+      if (e.tagName === 'TEXTAREA') score += 2;
+      if (r.width > 200) score += 2;
+      score += Math.min(3, r.bottom / 400);
+      if (score > bestScore) { bestScore = score; best = e; }
+    }
+    return best;
+  };
+  const composerText = (el) => String(el.tagName === 'TEXTAREA' || el.tagName === 'INPUT'
+    ? (el.value || '') : (el.innerText || el.textContent || '')).trim();
+`;
+async function fillComposerDetailed(id, text, { waitMs = 15000 } = {}) {
   const view = views.get(id);
-  if (!view) return false;
-  try {
-    return await view.webContents.executeJavaScript(`(() => {
-      const els = [...document.querySelectorAll('textarea, [contenteditable="true"]')];
-      const el = els.find(e => e.getClientRects && e.getClientRects().length > 0);
-      if (!el) return false;
-      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
-      if (setter && el.tagName === 'TEXTAREA') { setter.call(el, ${JSON.stringify(text)}); el.dispatchEvent(new Event('input', { bubbles: true })); }
-      else { el.textContent = ${JSON.stringify(text)}; el.dispatchEvent(new Event('input', { bubbles: true })); }
-      el.focus();
-      return true;
-    })()`);
-  } catch { return false; }
+  if (!view) return { ok: false, filled: false, reason: 'tile-asleep' };
+  const deadline = Date.now() + waitMs;
+  let lastReason = 'no-composer';
+  for (;;) {
+    try {
+      const r = await view.webContents.executeJavaScript(`(() => {
+        ${COMPOSER_PICK_JS}
+        const el = pickComposer();
+        if (!el) {
+          const body = String((document.body && document.body.innerText) || '');
+          return { ok: false, reason: /sign in|log in|continue with/i.test(body) ? 'logged-out' : 'no-composer' };
+        }
+        const text = ${JSON.stringify(String(text))};
+        el.focus();
+        if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+          const proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+          const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+          if (setter) setter.call(el, text); else el.value = text;
+          el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+        } else {
+          // Rich-text editor: insertText registers in editor state;
+          // plain textContent does not (Send stays disabled).
+          try {
+            const sel = window.getSelection();
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            sel.removeAllRanges(); sel.addRange(range);
+          } catch {}
+          let inserted = false;
+          try { inserted = document.execCommand('insertText', false, text); } catch {}
+          if (!inserted || !composerText(el).includes(text.trim().slice(0, 40))) {
+            el.textContent = text;
+            el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+          }
+        }
+        el.focus();
+        return { ok: composerText(el).includes(text.trim().slice(0, 40)), reason: 'fill-not-registered' };
+      })()`);
+      if (r && r.ok) return { ok: true, filled: true, reason: null };
+      lastReason = (r && r.reason) || 'no-composer';
+      if (lastReason === 'logged-out') break;
+    } catch { lastReason = 'tile-failed'; }
+    if (Date.now() >= deadline) break;
+    await sleep(600);
+    if (!views.has(id)) { lastReason = 'tile-asleep'; break; }
+  }
+  return { ok: false, filled: false, reason: lastReason };
+}
+async function fillComposer(id, text) {
+  return (await fillComposerDetailed(id, text, { waitMs: 4000 })).ok;
 }
 function flushOfflineQueue(id) {
   const view = views.get(id);
@@ -7971,8 +8041,65 @@ async function ensureViewLoaded(id, reason) {
   if (ok) { try { scanAccountName(id); } catch {} }
   return ok;
 }
-// Mirror message: fill the composer AND press Send in the tile,
-// then verify the composer cleared. Returns true only when sent.
+// Mirror message: fill the composer AND press Send in the tile, then
+// verify the composer cleared. Returns { ok, sent, filled, reason } —
+// reason is a plain code the mirror UI turns into words + Retry.
+// Never claims sent without the cleared-composer verification.
+async function pressSendInTile(id) {
+  const view = views.get(id);
+  if (!view) return { clicked: false, via: null };
+  // Wait briefly for Send to enable after the fill registers.
+  for (let i = 0; i < 8; i++) {
+    try {
+      const r = await view.webContents.executeJavaScript(`(() => {
+        const els = [...document.querySelectorAll('button, [role="button"], input[type="submit"]')];
+        const label = (el) => String(el.innerText || el.getAttribute('aria-label')
+          || el.title || el.value || el.getAttribute('data-testid') || '').trim();
+        const cands = els.filter(el => {
+          const l = label(el);
+          return l.length <= 32 && /\bsend\b/i.test(l) && !/feedback/i.test(l)
+            && el.getClientRects && el.getClientRects().length > 0;
+        });
+        const send = cands.find(el => !el.disabled && el.getAttribute('aria-disabled') !== 'true');
+        if (send) {
+          send.focus();
+          for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+            try { send.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window })); } catch {}
+          }
+          send.click();
+          return 'clicked';
+        }
+        return cands.length ? 'disabled' : 'none';
+      })()`);
+      if (r === 'clicked') return { clicked: true, via: 'button' };
+      if (r === 'none') break;
+    } catch { break; }
+    await sleep(400);
+  }
+  // No (enabled) Send button: Enter in the focused composer.
+  try {
+    const view2 = views.get(id);
+    if (!view2) return { clicked: false, via: null };
+    await view2.webContents.executeJavaScript(`(() => {
+      ${COMPOSER_PICK_JS}
+      const el = pickComposer(); if (el) el.focus(); return !!el;
+    })()`);
+    view2.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
+    view2.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
+    return { clicked: true, via: 'enter' };
+  } catch { return { clicked: false, via: null }; }
+}
+async function composerCleared(id) {
+  const view = views.get(id);
+  if (!view) return false;
+  try {
+    return await view.webContents.executeJavaScript(`(() => {
+      ${COMPOSER_PICK_JS}
+      const el = pickComposer();
+      return el ? composerText(el) === '' : false;
+    })()`);
+  } catch { return false; }
+}
 async function sendMessageInTile(id, text) {
   sendInProgress.add(id); // v1.0.37 tray unload defers while sending
   try { return await sendMessageInTileInner(id, text); }
@@ -7980,51 +8107,33 @@ async function sendMessageInTile(id, text) {
 }
 async function sendMessageInTileInner(id, text) {
   const wasHidden = !visibleIds().includes(id);
-  if (!await ensureViewLoaded(id, 'mirror message')) return false;
+  if (!await ensureViewLoaded(id, 'mirror message')) {
+    return { ok: false, sent: false, filled: false, reason: 'tile-not-loaded' };
+  }
   try {
-    const filled = await fillComposer(id, text);
-    if (!filled) return false;
-    await sleep(300);
-    const view = views.get(id);
-    if (!view) return false;
-    let clicked = false;
-    try {
-      clicked = await view.webContents.executeJavaScript(`(() => {
-        const els = [...document.querySelectorAll('button, [role="button"], input[type="submit"]')];
-        const label = (el) => String(el.innerText || el.getAttribute('aria-label') || el.title || el.value || '').trim();
-        const send = els.find(el => /^(send|send message)$/i.test(label(el))
-          && el.getClientRects && el.getClientRects().length > 0 && !el.disabled);
-        if (!send) return false;
-        send.focus();
-        for (const t of ['pointerdown','mousedown','pointerup','mouseup']) {
-          try { send.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window })); } catch {}
-        }
-        send.click();
-        return true;
-      })()`);
-    } catch {}
-    if (!clicked) {
-      // No visible Send button: Enter in the focused composer.
-      try {
-        view.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
-        view.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
-        clicked = true;
-      } catch {}
+    const fill = await fillComposerDetailed(id, text);
+    if (!fill.ok) {
+      logEvent('mirror', id, `message to Muse ${id}: not sent — ${fill.reason}`);
+      return { ok: false, sent: false, filled: false, reason: fill.reason || 'no-composer' };
     }
-    await sleep(700);
+    await sleep(300);
+    let press = await pressSendInTile(id);
     let cleared = false;
-    try {
-      cleared = await view.webContents.executeJavaScript(`(() => {
-        const els = [...document.querySelectorAll('textarea, [contenteditable="true"]')];
-        const el = els.find(e => e.getClientRects && e.getClientRects().length > 0);
-        if (!el) return false;
-        const v = el.tagName === 'TEXTAREA' ? el.value : el.textContent;
-        return !String(v || '').trim();
-      })()`);
-    } catch {}
+    for (let round = 0; round < 2 && !cleared; round++) {
+      for (let i = 0; i < 6 && !cleared; i++) {
+        await sleep(700);
+        cleared = await composerCleared(id);
+      }
+      // Re-press only (never refill): if the first press did send, the
+      // composer is empty and this round never runs; if text remains,
+      // pressing again cannot duplicate.
+      if (!cleared && round === 0) press = await pressSendInTile(id);
+    }
     logEvent('mirror', id,
-      `message to Muse ${id}: filled yes, send ${clicked ? 'pressed' : 'not found'}, composer cleared ${cleared ? 'yes' : 'no'}`);
-    return !!(clicked && cleared);
+      `message to Muse ${id}: filled yes, send ${press.clicked ? 'pressed via ' + press.via : 'not found'}, composer cleared ${cleared ? 'yes' : 'no'}`);
+    if (press.clicked && cleared) return { ok: true, sent: true, filled: true, reason: null };
+    return { ok: false, sent: false, filled: true,
+      reason: press.clicked ? 'send-not-confirmed' : 'no-send-button' };
   } finally {
     // A hidden account woken only for this message sleeps again
     // (unless it is Always-Allow-ON in rotation or became shown).
@@ -8304,10 +8413,12 @@ function startCompanion(portTry) {
       },
       comment: async (id, text) => {
         const wasHidden = !visibleIds().includes(id);
-        if (!await ensureViewLoaded(id, 'mirror comment')) return false;
-        const ok = await fillComposer(id, text);
+        if (!await ensureViewLoaded(id, 'mirror comment')) {
+          return { ok: false, filled: false, reason: 'tile-not-loaded' };
+        }
+        const fill = await fillComposerDetailed(id, text);
         if (wasHidden && !alwaysAllow.has(id) && !mirrorLeasedIds.has(id)) sleepAccountView(id, 'mirror comment done');
-        return ok;
+        return { ok: fill.ok, filled: fill.ok, sent: false, reason: fill.reason };
       },
       onPairingCode: (code, expiresAt) => {
         mirrorPairing = { code, expiresAt };
