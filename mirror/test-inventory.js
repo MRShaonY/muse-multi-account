@@ -1,5 +1,5 @@
 'use strict';
-// v1.0.48 inventory/open lease tests: 50/100 inert profiles, two
+// v1.0.49 inventory/open lease tests (incl. truly-simultaneous race): 50/100 inert profiles, two
 // Android clients + Chrome (simulated), zero-wake listing, shared view,
 // budget, draft-safe sleep hook, offline/sleep status. No real accounts.
 const assert = require('assert');
@@ -11,9 +11,9 @@ async function run(sampleCount) {
   let wakes = 0, sleeps = 0, refreshes = 0;
   const accounts = Array.from({length: sampleCount}, (_, k) => ({ id: k+1, name: 'Inert '+(k+1), mirrorShare: true }));
   const actions = { userId: 'owner', getState: () => ({ accounts, alwaysAllow: [], needsAllow: [], priorityOrder: accounts.map(a=>a.id), engine:{live:0,sleeping:sampleCount,saved:sampleCount} }),
-    refreshState: async () => { refreshes++; }, openAccount: async () => { wakes++; return true; },
+    refreshState: async () => { refreshes++; }, openAccount: async () => { wakes++; await new Promise(r=>setTimeout(r,60)); return true; },
     closeAccount: async () => { sleeps++; return true; } };
-  const srv = start(0, 'tok', actions, '1.0.48', { activeViewBudget: 2 });
+  const srv = start(0, 'tok', actions, '1.0.49', { activeViewBudget: 2 });
   await new Promise(r => srv.on('listening', r));
   const base = 'http://127.0.0.1:' + srv.address().port;
   const pair = async (dev) => {
@@ -39,11 +39,24 @@ async function run(sampleCount) {
       assert.strictEqual(wakes, 0); assert.strictEqual(refreshes, 0);
       assert.ok(!JSON.stringify(invs[0]).match(/cookie|password|token/i));
     });
-    await t(sampleCount+' open wakes one shared view', async () => {
-      const r1 = await api(A,'/api/mirror/open','POST',{profileId:'muse-1'});
-      const r2 = await api(B,'/api/mirror/open','POST',{profileId:'muse-1'});
-      assert.strictEqual(r1.body.viewStatus,'live'); assert.strictEqual(r2.body.shared,true);
-      assert.strictEqual(r2.body.openClients,2); assert.strictEqual(wakes,1);
+    await t(sampleCount+' truly simultaneous opens: one wake, openClients 2', async () => {
+      const [r1,r2] = await Promise.all([
+        api(A,'/api/mirror/open','POST',{profileId:'muse-1'}),
+        api(B,'/api/mirror/open','POST',{profileId:'muse-1'})]);
+      assert.strictEqual(r1.status,200); assert.strictEqual(r2.status,200);
+      assert.strictEqual(r1.body.viewStatus,'live'); assert.strictEqual(r2.body.viewStatus,'live');
+      assert.strictEqual(wakes,1); // v1.0.48 race: two wakes, openClients 1/1
+      assert.strictEqual(Math.max(r1.body.openClients,r2.body.openClients),2);
+      assert.ok(r1.body.shared||r2.body.shared);
+      const inv = await api(C,'/api/mirror/inventory');
+      const a1 = inv.body.accounts.find(a=>a.profileId==='muse-1');
+      assert.strictEqual(a1.openClients,2); assert.strictEqual(a1.viewStatus,'live');
+      assert.strictEqual(inv.body.live,1); assert.strictEqual(inv.body.saved,sampleCount);
+    });
+    await t(sampleCount+' mirror client wired to inventory/open/close', async () => {
+      const html = await (await fetch(base+'/mirror')).text();
+      for (const p of ['/api/mirror/inventory','/api/mirror/open','/api/mirror/close','invInfo','openLease','closeLease'])
+        assert.ok(html.includes(p), 'client missing '+p);
     });
     await t(sampleCount+' budget enforced, close sleeps last client', async () => {
       assert.strictEqual((await api(C,'/api/mirror/open','POST',{profileId:'muse-2'})).status,200);

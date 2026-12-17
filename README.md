@@ -707,3 +707,6 @@ quit, important Allow/update events). Upload cadence is unchanged.
 
 ## v1.0.48 PRIVATE (inventory/open leases)
 Zero-wake inventory, shared-view open/close leases, active-view budget. See CHANGELOG. DO NOT PUBLISH.
+
+## v1.0.49 (published, automatic update)
+Simultaneous-open race fix (atomic lease reservation, one wake, openClients 2) + mirror client wired to inventory/open/close with saved/live/sleeping status. Owner workflow 2026-12-17: direct publication, no Hermes QA hold. See CHANGELOG.

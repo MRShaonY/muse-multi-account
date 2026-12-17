@@ -1,5 +1,9 @@
 # Muse Multi — Changelog
 
+## v1.0.49 (2026-12-17, published — owner workflow: direct publication, automatic update)
+
+Simultaneous-open race fix + real client wiring. v1.0.48: two truly simultaneous opens of one account returned 200/200 with two wake calls and openClients 1/1 (lease recorded only after the async wake). Now the lease is reserved/refcounted synchronously before any await: one shared wake, openClients 2, budget counts reservations, close/revoke during wake handled. Mirror page (Android WebView + Chrome, same client) now uses inventory (zero-wake listing, saved/live/sleeping counts + per-account live/sleeping), open lease on chat open, close on back/switch/unpair/unload; 429 budget-full shown plainly. User data/partitions/auth/integrity/OS permission checks preserved. Tests: inventory concurrent regression (delayed wake), suites, APK 1049 same signer.
+
 ## v1.0.48 (2026-12-17, PRIVATE TEST BUILD ONLY — DO NOT PUBLISH, no tag/release/updater)
 
 Owner acceptance slice 1: inventory/open leases. Listing (`GET /api/mirror/inventory`) wakes zero views and shows saved vs live vs sleeping separately; opening (`POST /api/mirror/open`) wakes ONE shared host view per account refcounted across clients (Android A/B + Chrome); bounded active-view budget (default 4, 429 plain when full); last close draft-safe-sleeps via host; per-account viewStatus live/sleeping/failed + openClients. Interactive use remains host-executed message/comment/approve/controls; no cookies/passwords/tokens to clients. Remote access beyond LAN still missing (pairing is LAN/localhost; no public exposure added). v1.0.47 updater fixes remain a separate QA gate.
