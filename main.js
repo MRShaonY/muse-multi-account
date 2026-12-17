@@ -8005,6 +8005,7 @@ function startCompanion(portTry) {
       getState: () => mirrorStatePayload(),
       refreshState: () => refreshMirrorHistoryForStateFetch(),
       identity: () => ({ userId: companionTestMode ? 'test' : mirrorUserId() }),
+      verifyLoginPassword: (pw) => !!loginRecord && verifyPassword(pw, loginRecord),
       testMode: companionTestMode,
       allow: async (id) => manualApprove(id),
       alwaysAllow: (id, value) => {

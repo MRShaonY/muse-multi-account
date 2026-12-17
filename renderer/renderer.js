@@ -1165,10 +1165,10 @@ window.museMulti.onCompanionInfo((d) => {
   const exp = d.pairingExpiresAt ? new Date(d.pairingExpiresAt).toLocaleTimeString() : '';
   const devices = (d.pairedDevices || []).map(x => esc(x.deviceName || 'device')).join(', ');
   renderMirrorShareList(d);
-  browserLinkUrl = (d.lan && (d.lanUrls || []).length) ? d.lanUrls[0] : (d.mirrorUrl || '');
+  browserLinkUrl = 'https://musemulti.securefine.com';
   if ($('browserLink')) $('browserLink').textContent = d.listening ? browserLinkUrl : 'Engine link not listening yet — see Settings';
   if ($('browserPair')) $('browserPair').textContent = d.listening
-    ? ('Pair once: ID ' + (d.userId || '—') + ' · code ' + (d.pairingCode || '—') + (d.lan ? ' · same Wi-Fi' : ' · this PC only (turn LAN on in Settings for phone)'))
+    ? ('Password asked every visit. This PC: ' + (d.mirrorUrl || '') + ((d.lanUrls || []).length ? ' · LAN: ' + d.lanUrls[0] : ' · LAN off') + ' · Pair code ' + (d.pairingCode || '—'))
     : '';
   if (!d.enabled) {
     $('companionBox').innerHTML = '<b>Mirror: OFF</b> — turn on "Enable mirror/companion" above. Nothing is listening.';

@@ -55,6 +55,34 @@ function render(s){const g=document.getElementById('grid');g.innerHTML='';s.acco
 </script></body></html>`;
 }
 
+// v1.0.51 landing + password gate: fixed link musemulti.securefine.com
+// (Cloudflare Tunnel -> 127.0.0.1:4780, see TUNNEL.md). Password asked
+// EVERY new visit; verified on host against Muse Multi login; session
+// short (2h) and kept in sessionStorage only — closing tab/app re-asks.
+function landingHtml(version) {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Muse Multi</title><style>body{font-family:system-ui,Segoe UI,sans-serif;background:#0f1115;color:#e5e7eb;margin:0;display:flex;min-height:100vh;align-items:center;justify-content:center}
+.card{background:#171a21;border:1px solid #262b36;border-radius:16px;padding:28px;max-width:380px;width:92%}
+h1{margin:0 0 6px}h1 span{color:#7c5cff}.hint{color:#9ca3af;font-size:14px}
+input{width:100%;box-sizing:border-box;background:#0f1115;color:#e5e7eb;border:1px solid #333;border-radius:8px;padding:12px;margin:10px 0}
+button{width:100%;background:#7c5cff;color:#fff;border:0;padding:12px;border-radius:8px;font-weight:700;cursor:pointer}
+.err{color:#f87171;min-height:20px}</style></head><body><div class="card">
+<h1>Muse <span>Multi</span></h1>
+<p class="hint">musemulti.securefine.com<br>All your Muse accounts in one place. Logins stay on your computer; this page is only the mirror.</p>
+<p class="hint">Enter your Muse Multi password to continue. / আপনার Muse Multi পাসওয়ার্ড দিন।</p>
+<input id="pw" type="password" autocomplete="current-password" placeholder="Muse Multi password">
+<button onclick="go()">Enter / ঢুকুন</button><p class="err" id="err"></p>
+<p class="hint">Password is asked every visit. Engine and auto approve keep running on your computer after you close this page.</p>
+</div><script>
+function go(){var pw=document.getElementById('pw').value;
+ fetch('/api/mirror/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:pw})})
+ .then(function(r){return r.json().then(function(j){return{st:r.status,j:j};});})
+ .then(function(x){if(x.st!==200){document.getElementById('err').textContent=x.j.error||'Wrong password';return;}
+  sessionStorage.setItem('mm-session',x.j.sessionToken);location.href='/mirror';})
+ .catch(function(){document.getElementById('err').textContent='Computer unreachable — check Muse Multi is open and logged in.';});}
+document.getElementById('pw').addEventListener('keydown',function(e){if(e.key==='Enter')go();});
+</`+`script></body></html>`;
+}
 // ---------------------------------------------------------------- mirror page
 // v1.0.34 messaging client: Chats list + conversation + separate Controls
 // tab, two responsive layouts (phone / wide browser), lightweight HTML only
@@ -125,6 +153,10 @@ body.accounts-open #listPane,body.accounts-open #rightPane{display:none}
 <div id="offlineBox" style="display:none"><b>Server unreachable / সার্ভার পাওয়া যাচ্ছে না</b><p class="hint">Check Muse Multi is open and logged in on the laptop and Listening in Settings. Real phone: same Wi-Fi + LAN on. Emulator: http://10.0.2.2:4780/mirror reaches laptop loopback, LAN can stay OFF.</p><button onclick="retryNow()">Retry</button> <span id="pendingNote" class="hint"></span></div>
 <div class="hint" id="conn" style="padding:6px 14px 0"></div>
 <div id="pairBox" class="card">
+ <p class="hint"><b>Muse Multi password</b> — asked every visit. / প্রতিবার পাসওয়ার্ড লাগবে।</p>
+ <input id="loginPw" type="password" autocomplete="current-password" placeholder="Muse Multi password" style="margin:4px 0 10px">
+ <button onclick="loginPwGo()">Enter / ঢুকুন</button> <span id="loginErr" class="err"></span>
+ <hr style="border-color:#262b36;margin:16px 0">
  <p class="hint" data-t="pairHint"></p>
  <label data-t="userId"></label><input id="uid" autocomplete="username" placeholder="your Muse Multi ID / email" style="margin:4px 0 10px">
  <label data-t="code"></label><input id="code" autocomplete="one-time-code" placeholder="XXXX-XXXX" style="text-transform:uppercase;margin:4px 0 10px">
@@ -174,7 +206,7 @@ function setLang(x){lang=x;localStorage.setItem('mm-lang',x);
  document.querySelectorAll('[data-t]').forEach(function(e){e.textContent=t(e.getAttribute('data-t'));});
  var sb=document.getElementById('searchBox');if(sb)sb.placeholder=t('search');
  if(lastState)render(lastState);}
-var S=localStorage.getItem('mm-session')||'',lastState=null,pollTimer=null,stateHash='';
+var S=sessionStorage.getItem('mm-session')||'',lastState=null,pollTimer=null,stateHash='';
 var activeTab='accounts',searchQuery='',threadCache={},pendingControls={};
 var openLeaseProfile='',inventoryInfo=null;var openSet=[];try{openSet=JSON.parse(localStorage.getItem('mm-open-set')||'[]').slice(0,5);}catch(e){openSet=[];} // v1.0.49 real client lease (Android WebView + Chrome share this page)
 // Recipient/thread = STABLE profileId, persisted across reorder, layout
@@ -253,13 +285,19 @@ function api(p,m,b,extraHeaders){var h={'x-mirror-session':S,'content-type':'app
  if(extraHeaders)for(var k in extraHeaders)h[k]=extraHeaders[k];
  return fetch(p,{method:m||'GET',headers:h,body:b?JSON.stringify(b):undefined})
  .then(function(r){return r.json().then(function(j){j._status=r.status;return j;});});}
+function loginPwGo(){var pw=document.getElementById('loginPw').value;
+ fetch('/api/mirror/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:pw})})
+ .then(function(r){return r.json().then(function(j){return{st:r.status,j:j};});})
+ .then(function(x){if(x.st!==200){document.getElementById('loginErr').textContent=x.j.error||'Wrong password';return;}
+  S=x.j.sessionToken;sessionStorage.setItem('mm-session',S);start();})
+ .catch(showOffline);}
 function pair(){dismissKeyboard();document.getElementById('pairBox').scrollIntoView({block:'start'});
  var uid=document.getElementById('uid').value.trim(),code=document.getElementById('code').value.trim();
  fetch('/api/mirror/pair',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({userId:uid,code:code,deviceName:navigator.userAgent.slice(0,60)})})
  .then(function(r){return r.json();}).then(function(j){if(j.error){document.getElementById('pairErr').textContent=j.error;return;}
-  S=j.sessionToken;localStorage.setItem('mm-session',S);document.getElementById('pairErr').textContent='';start();})
+  S=j.sessionToken;sessionStorage.setItem('mm-session',S);document.getElementById('pairErr').textContent='';start();})
  .catch(function(){document.getElementById('pairErr').textContent=t('offline');showOffline();});}
-function unpair(){closeLease();api('/api/mirror/revoke','POST',{}).finally(function(){S='';localStorage.removeItem('mm-session');location.reload();});}
+function unpair(){closeLease();api('/api/mirror/revoke','POST',{}).finally(function(){S='';sessionStorage.removeItem('mm-session');location.href='/';});}
 function start(){document.getElementById('pairBox').style.display='none';
  document.getElementById('tabs').style.display='';document.getElementById('app').style.display='';
  showTab('accounts');resendPending();loadInventory();refresh();if(pollTimer)clearInterval(pollTimer);pollTimer=setInterval(refresh,3000);}
@@ -522,6 +560,27 @@ function createMirror(actions, version, opts = {}) {
     } catch { return null; }
   }
 
+  const loginAttempts = new Map();
+  async function login(body, ip) {
+    const t = now();
+    const list = (loginAttempts.get(ip) || []).filter(x => t - x < pairWindowMs);
+    if (list.length >= maxPairAttempts) return { status: 429, body: { error: 'too many attempts — wait and try again' } };
+    list.push(t); loginAttempts.set(ip, list);
+    const pw = String((body && body.password) || '');
+    if (!pw) return { status: 400, body: { error: 'password required' } };
+    let ok = false;
+    if (testMode) ok = pw === 'test-password';
+    else if (typeof actions.verifyLoginPassword === 'function') {
+      try { ok = !!(await actions.verifyLoginPassword(pw)); } catch { ok = false; }
+    }
+    if (!ok) return { status: 401, body: { error: 'wrong Muse Multi password' } };
+    loginAttempts.delete(ip);
+    const token = crypto.randomBytes(32).toString('hex');
+    const ttl = opts.loginSessionTtlMs ?? 2 * 60 * 60 * 1000; // short: re-ask next visit
+    const sess = { userId: expectedUserId() || 'owner', laptopId, deviceName: 'web-login', createdAt: t, expiresAt: t + ttl };
+    sessions.set(sha256(token), sess);
+    return { status: 200, body: { sessionToken: token, laptopId, userId: sess.userId, expiresAt: sess.expiresAt, testMode } };
+  }
   function pair(body, ip) {
     const t = now();
     const list = (pairAttempts.get(ip) || []).filter(x => t - x < pairWindowMs);
@@ -863,7 +922,7 @@ function createMirror(actions, version, opts = {}) {
   }
 
   return {
-    laptopId, pair, auth, sanitizedState, sanitizedStateFresh, command, thread, markSeen, inventory, openAccount, closeAccount, addAccount, activeViewBudget,
+    laptopId, pair, login, auth, sanitizedState, sanitizedStateFresh, command, thread, markSeen, inventory, openAccount, closeAccount, addAccount, activeViewBudget,
     pairingCode: () => currentCode,
     newPairingCode: () => { currentCode = newPairingCode(); return currentCode; },
     // v1.0.50: revoking a device releases its leases AND sleeps any
@@ -899,7 +958,11 @@ function start(port, token, actions, version, opts = {}) {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Headers', 'x-token, x-mirror-session, authorization, content-type');
     if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
-    if (url.pathname === '/' || url.pathname === '/companion') {
+    if (url.pathname === '/') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      return res.end(landingHtml(version));
+    }
+    if (url.pathname === '/companion') {
       res.writeHead(200, { 'content-type': 'text/html' });
       return res.end(pageHtml(port, token, version));
     }
@@ -919,6 +982,11 @@ function start(port, token, actions, version, opts = {}) {
     // ---- mirror API (pairing + scoped session; legacy token not involved)
     if (url.pathname.startsWith('/api/mirror/')) {
       try {
+        if (url.pathname === '/api/mirror/login' && req.method === 'POST') {
+          const r = await mirror.login(await readBody(), req.socket.remoteAddress || '');
+          if (r.status === 200) emitEvent('connect', null);
+          return json(res, r.status, r.body);
+        }
         if (url.pathname === '/api/mirror/pair' && req.method === 'POST') {
           const r = mirror.pair(await readBody(), req.socket.remoteAddress || '');
           if (r.status === 200) emitEvent('connect', null);
@@ -1020,4 +1088,4 @@ function start(port, token, actions, version, opts = {}) {
   return server;
 }
 
-module.exports = { start, createMirror, mirrorHtml };
+module.exports = { start, createMirror, mirrorHtml, landingHtml };

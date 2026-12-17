@@ -1,5 +1,5 @@
 ## v1.0.51 (2026-12-17, published directly)
-Clone-Master Accounts grid home in browser/Android (Open, tick 2-5 multi-open, Auto approve on card); desktop sidebar browser/phone link + pairing + Copy. Link LAN/localhost only; outside-home route = owner decision (Tailscale/tunnel). Tests clone 4/4 + suites. APK 1051.
+Fixed link musemulti.securefine.com: landing + Muse Multi password every visit (short session, TUNNEL.md Cloudflare steps). Clone-Master Accounts grid home in browser/Android (Open, tick 2-5 multi-open, Auto approve on card); desktop sidebar browser/phone link + pairing + Copy. Link LAN/localhost only; outside-home route = owner decision (Tailscale/tunnel). Tests clone 4/4 + suites. APK 1051.
 
 # Muse Multi — v1.0.47 PRIVATE TEST (Windows)
 

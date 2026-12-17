@@ -158,7 +158,7 @@ const listen = srv => new Promise(r => srv.listening ? r() : srv.once('listening
       const document = { activeElement: mk(), body: mk(),
         getElementById: id => els[id] || (els[id] = mk()),
         createElement: () => mk(), querySelectorAll: () => [] };
-      const sandbox = { document, localStorage: {
+      const sandbox = { document, sessionStorage: { getItem: k => store[k] ?? null, setItem: (k,v)=>{store[k]=String(v);}, removeItem: k=>{delete store[k];} }, localStorage: {
           getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = String(v); },
           removeItem: k => { delete store[k]; } },
         fetch: () => Promise.reject(new Error('offline')), crypto, location: { reload() {} },
