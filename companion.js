@@ -23,6 +23,7 @@ const http = require('http');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { dedupeMessages, validTimeLabel } = require('./history');
 
 function esc(s) { return String(s ?? '').replace(/[&<>\"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', "'": '&#39;' }[c])); }
 const sha256 = s => crypto.createHash('sha256').update(String(s)).digest('hex');
@@ -473,8 +474,9 @@ function renderChat(s){var a=selectedAccount();var title=document.getElementById
   html+='<div class="sysNote">'+escHtml(th.historyConnected?t('emptyChat'):reasonText(th))+'</div>';
  else if(!th&&!a.historyConnected)html+='<div class="sysNote">'+escHtml(reasonText(a))+'</div>';
  if(th&&th.messages)th.messages.forEach(function(m){
+  var mt=m.atLabel||fmtTime(m.at);
   html+='<div class="msg '+((m.from==='me'||m.role==='user')?'me':'them')+'">'+escHtml(m.text)
-   +'<span class="st">'+escHtml(fmtTime(m.at))+'</span></div>';});
+   +(mt?'<span class="st">'+escHtml(mt)+'</span>':'')+'</div>';});
  var threadTexts={};if(th&&th.messages)th.messages.forEach(function(m){if(m.from==='me')threadTexts[m.text]=1;});
  outbox.filter(function(o){return o.profileId===selectedProfile;})
   .filter(function(o){return !(o.status==='done'&&threadTexts[o.text]);})
@@ -964,14 +966,15 @@ function createMirror(actions, version, opts = {}) {
       let th;
       try { th = (await actions.thread(acc.id)) || {}; }
       finally { if (transient) { try { await closeAccount(sess, pid, sessHash); } catch {} } }
-      const messages = (Array.isArray(th.messages) ? th.messages : []).slice(-50)
+      const messages = dedupeMessages((Array.isArray(th.messages) ? th.messages : []).slice(-50)
         .filter(m => m && (m.role === 'user' || m.role === 'assistant' || m.from === 'me' || m.from === 'them'))
         .map(m => {
           const role = m.role === 'user' || m.from === 'me' ? 'user' : 'assistant';
+          const at = Number.isFinite(Number(m.at)) && Number(m.at) > 0 ? Number(m.at) : null;
           return { from: role === 'user' ? 'me' : 'them', role,
             text: String(m.text || '').slice(0, 4000),
-            at: Number.isFinite(Number(m.at)) && Number(m.at) > 0 ? Number(m.at) : now() };
-        }).filter(m => m.text);
+            at, atLabel: at ? null : validTimeLabel(m.atLabel) };
+        }).filter(m => m.text && !validTimeLabel(m.text)));
       const connected = !!th.historyConnected;
       return { status: 200, body: { profileId: pid,
         threadId: String(acc.threadId || (pid + ':main')),

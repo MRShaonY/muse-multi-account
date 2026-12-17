@@ -9,25 +9,26 @@ async function t(name, fn) { try { await fn(); pass++; console.log('ok', name); 
   catch (e) { fail++; console.log('FAIL', name, e.message); } }
 (async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
-  await t('version 1.0.60', () => assert.strictEqual(pkg.version, '1.0.60'));
-  await t('first-seen time fills missing timestamp, stable later', () => {
+  await t('version 1.0.61', () => assert.strictEqual(pkg.version, '1.0.61'));
+  await t('unknown message time stays unknown, real time/label kept (v1.0.61)', () => {
     const s = new HistoryStore();
     const ex = msgs => ({ connected: true, strategy: 'x', counts: {}, threadKey: 'main', messages: msgs });
     s.update('muse-1', ex([{ role: 'assistant', text: 'hello', at: null }]), 1000000);
     let th = s.thread('muse-1');
-    assert.strictEqual(th.messages[0].at, 1000000);
+    assert.strictEqual(th.messages[0].at, null, 'no fabricated first-seen');
+    assert.strictEqual(th.messages[0].atLabel, null);
     assert.strictEqual(th.syncedAt, 1000000);
-    s.update('muse-1', ex([{ role: 'assistant', text: 'hello', at: null },
+    assert.strictEqual(s.snapshot('muse-1').previewAt, null, 'previewAt not fabricated');
+    s.update('muse-1', ex([{ role: 'assistant', text: 'hello', at: null, atLabel: '1:00 PM' },
       { role: 'user', text: 'reply', at: 2000000 }]), 3000000);
     th = s.thread('muse-1');
-    assert.strictEqual(th.messages[0].at, 1000000, 'first-seen stable');
+    assert.strictEqual(th.messages[0].at, null);
+    assert.strictEqual(th.messages[0].atLabel, '1:00 PM', 'visible label kept');
     assert.strictEqual(th.messages[1].at, 2000000, 'extracted wins');
-    assert.strictEqual(th.syncedAt, 3000000);
+    assert.strictEqual(s.snapshot('muse-1').previewAt, 2000000);
     const ser = s.serializeSeen();
-    const s2 = new HistoryStore(); s2.restoreSeen(ser);
-    s2.update('muse-1', ex([{ role: 'assistant', text: 'hello', at: null }]), 9000000);
-    assert.strictEqual(s2.thread('muse-1').messages[0].at, 1000000, 'persisted first-seen');
     assert.ok(!JSON.stringify(ser).includes('hello'), 'no text persisted');
+    assert.ok(!JSON.stringify(ser).includes('firstSeen'), 'no firstSeen persisted');
   });
   await t('client live-sync poll + sync status + outbox time markers', () => {
     const src = fs.readFileSync(path.join(__dirname, '..', 'companion.js'), 'utf8')
@@ -36,13 +37,16 @@ async function t(name, fn) { try { await fn(); pass++; console.log('ok', name); 
       'fmtClock(threadSyncedAt', 'o.doneAt', 'visibilitychange', 'nearBottom', 'trayDefaultV55', '#faf6ef'])
       assert.ok(src.includes(m), 'missing ' + m);
   });
-  await t('thread endpoint syncedAt + every message timed', async () => {
+  await t('thread endpoint syncedAt + unknown time null, label kept', async () => {
     const actions = { getState: () => ({ accounts: [{ id: 1, name: 'A', historyConnected: true }],
       alwaysAllow: [], needsAllow: [], priorityOrder: [1], engine: { live: 1, sleeping: 0, saved: 1 } }),
       identity: () => ({ userId: 'owner' }),
       thread: async () => ({ historyConnected: true, syncedAt: 1234567, messages: [
         { role: 'user', text: 'sent one', at: null },
-        { role: 'assistant', text: 'got reply', at: 1111111 }] }) };
+        { role: 'assistant', text: 'got reply', at: null, atLabel: '1:00 PM' },
+        { role: 'assistant', text: 'got reply', at: null, atLabel: '1:00 PM' },
+        { role: 'user', text: '1:00 PM', at: null },
+        { role: 'assistant', text: 'timed reply', at: 1111111 }] }) };
     const srv = start(0, 'tok', actions, '1.0.55', {});
     await new Promise(r => srv.once('listening', r));
     const base = 'http://127.0.0.1:' + srv.address().port;
@@ -52,8 +56,11 @@ async function t(name, fn) { try { await fn(); pass++; console.log('ok', name); 
     const th = await (await fetch(base + '/api/mirror/thread?profileId=muse-1',
       { headers: { 'x-mirror-session': pair.sessionToken } })).json();
     assert.strictEqual(th.syncedAt, 1234567);
-    assert.ok(th.messages.every(m => m.at > 0), 'all timed');
-    assert.strictEqual(th.messages[1].at, 1111111);
+    assert.strictEqual(th.messages.length, 3, 'exact dup + time-only dropped');
+    assert.strictEqual(th.messages[0].at, null, 'unknown stays unknown, not now()');
+    assert.strictEqual(th.messages[1].at, null);
+    assert.strictEqual(th.messages[1].atLabel, '1:00 PM');
+    assert.strictEqual(th.messages[2].at, 1111111);
     srv.close();
   });
   await t('tray/hidden auto-approve rotation continues (ON checked)', () => {

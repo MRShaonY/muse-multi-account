@@ -300,7 +300,7 @@ const mainWrap = kids => el('main', {}, kids);
     && p.scrollContainers >= 1 && Object.keys(p.candidateDepths).length >= 1
     && Object.values(p.heightBuckets).reduce((a, b) => a + b, 0) === p.visibleBlocks,
     line);
-  ok('parity line format allowlisted', /^\[mirror-parity\] Muse 2 visibleBlocks=\d+ extracted=\d+ excluded=\{nav:\d+,composer:\d+,controls:\d+,tooShort:\d+,duplicate:\d+,noAnchor:\d+,actionLine:\d+,capped:\d+\} roles=\{user:\d+,assistant:\d+,unknown:\d+\} candidateDepths=\{[\d:,]*\} scrollContainers=\d+ heightBuckets=\{h0:\d+,h1:\d+,h2:\d+,h3:\d+,h4:\d+,h5:\d+\}$/.test(line), line);
+  ok('parity line format allowlisted', /^\[mirror-parity\] Muse 2 visibleBlocks=\d+ extracted=\d+ excluded=\{nav:\d+,composer:\d+,controls:\d+,tooShort:\d+,duplicate:\d+,noAnchor:\d+,actionLine:\d+,timeOnly:\d+,capped:\d+\} roles=\{user:\d+,assistant:\d+,unknown:\d+\} candidateDepths=\{[\d:,]*\} scrollContainers=\d+ heightBuckets=\{h0:\d+,h1:\d+,h2:\d+,h3:\d+,h4:\d+,h5:\d+\}$/.test(line), line);
 }
 // Shape K: nested wrappers + virtualized items + long message (v1.0.42).
 // Parent+child must not double-count; duplicate virtual render counted
@@ -581,6 +581,91 @@ const mainWrap = kids => el('main', {}, kids);
     extQ([{ role: 'assistant', text: 'after empty seen', at: 1234 }]));
   ok('v1.0.44 mark-seen empty baseline persists, arrival unread 1',
     arrived.unread === 1);
+}
+
+
+// Shape R (v1.0.61 owner screenshot): assistant prose + nested rounded
+// link card + right-aligned option buttons + duplicate link lines +
+// standalone '1:00 PM' sibling. Was: assistant rendered as user (tan,
+// right), option texts merged at end, time fragment bubble, dup lines,
+// all times fabricated first-seen. Expect roles/order exact, no
+// fragment, no options, no dupes, visible time attached as label,
+// unknown time stays unknown.
+{
+  const userRow = (text, top) => el('div', { class: 'row w-full', 'data-rect': '0,1000,' + top + ',' + (top + 60) }, [
+    el('div', { class: 'flex justify-end' }, [
+      el('div', { class: 'rounded-2xl bg-neutral-200 px-4 py-2', 'data-rect': '620,950,' + top + ',' + (top + 54) }, [], text)])]);
+  const n = normalizeExtraction(runExtractor([el('main', { 'data-rect': '0,1000,0,900' }, [
+    el('div', { class: 'chat-container' }, [
+      el('div', { class: 'scroll-area', 'data-rect': '0,1000,0,800', 'data-scroll-h': '3000', 'data-client-h': '800' }, [
+        userRow('Please check this link and tell me the options fixture R', 0),
+        el('div', { class: 'row w-full', 'data-rect': '0,1000,70,420' }, [
+          el('div', { class: 'prose markdown container', 'data-rect': '50,900,70,360' }, [
+            el('p', {}, [], 'Here is the summary fixture R with enough detail to be a real assistant answer.\nExample Link Title'),
+            el('div', { class: 'rounded-xl bg-neutral-100 justify-end', 'data-rect': '700,950,300,360' }, [], '\nExample Link Title\n'),
+          ]),
+          el('div', { class: 'flex justify-end', 'data-rect': '600,950,370,420' }, [
+            el('button', { class: 'rounded-full bg-neutral-100' }, [], 'Option Alpha fixture'),
+            el('button', { class: 'rounded-full bg-neutral-100' }, [], 'Option Beta fixture'),
+          ]),
+        ]),
+        el('div', { class: 'row w-full text-right', 'data-rect': '850,950,430,455' }, [], '1:00 PM'),
+        userRow('Thanks fixture R, and what about the second part?', 470),
+        el('div', { class: 'row w-full', 'data-rect': '0,1000,540,640' }, [
+          el('div', { class: 'prose markdown container' }, [
+            el('p', {}, [], 'Final answer fixture R with enough text to be a message.')]),
+        ]),
+      ]),
+      composer()])])], '/'));
+  ok('shape R roles/order: assistant prose+nested card stays assistant',
+    n.connected && n.messages.length === 4
+    && n.messages.map(m => m.role).join(',') === 'user,assistant,user,assistant',
+    n.strategy + ' ' + JSON.stringify(n.messages.map(m => [m.role, m.text.slice(0, 40)])));
+  const a1 = n.messages[1] || {};
+  ok('shape R no option-button texts merged into assistant text',
+    !/Option (Alpha|Beta)/.test(a1.text || ''), a1.text);
+  ok('shape R duplicate link lines deduped to one',
+    (a1.text || '').split('Example Link Title').length - 1 === 1, a1.text);
+  ok('shape R time-only sibling not a message, label attached to assistant',
+    !n.messages.some(m => m.text.trim() === '1:00 PM')
+    && a1.at === null && a1.atLabel === '1:00 PM'
+    && n.parity.excluded.timeOnly === 1,
+    JSON.stringify(n.messages.map(m => [m.at, m.atLabel])) + ' ' + formatParity(n.parity, 'Muse 2'));
+  ok('shape R unknown time stays unknown (no fabricated first-seen)',
+    n.messages[3].at === null && n.messages[3].atLabel === null
+    && n.messages[0].at === null);
+  const storeR = new HistoryStore();
+  const snapR = storeR.update('muse-1', n, 1799999999000);
+  const thR = storeR.thread('muse-1');
+  ok('shape R store: at null + atLabel kept, previewAt not fabricated',
+    thR.messages[1].at === null && thR.messages[1].atLabel === '1:00 PM'
+    && thR.messages[3].at === null && snapR.previewAt === null,
+    JSON.stringify(thR.messages.map(m => [m.at, m.atLabel])));
+}
+// Normalize/store dedupe + time-only defence in depth (v1.0.61).
+{
+  const n = normalizeExtraction({ strategy: 'repeated-siblings', counts: {},
+    threadKey: 'main', hasComposer: true, hasMain: true, messages: [
+      { role: 'user', text: 'question fixture dedupe here', at: null },
+      { role: 'assistant', text: 'Long assistant answer fixture with Example Link Title inside it.\nExample Link Title\nExample Link Title', at: null },
+      { role: 'assistant', text: 'Example Link Title', at: null },
+      { role: 'assistant', text: 'Long assistant answer fixture with Example Link Title inside it.\nExample Link Title', at: null },
+      { role: 'assistant', text: '1:00 PM', at: null },
+      { role: 'user', text: 'followup fixture dedupe here\n2:30 PM', at: null },
+    ] });
+  ok('normalize dedupe: contained fragment + exact dup + time-only dropped, order kept',
+    n.messages.length === 3
+    && n.messages.map(m => m.role).join(',') === 'user,assistant,user'
+    && n.messages[1].text.split('Example Link Title').length - 1 === 2
+    && n.messages[2].text === 'followup fixture dedupe here'
+    && n.messages[2].atLabel === '2:30 PM' && n.messages[2].at === null,
+    JSON.stringify(n.messages));
+  const legacy = new HistoryStore();
+  legacy.restoreSeen({ 'muse-1': { baseline: true, keys: [], firstSeen: { abcdef0123456789: 1799999999000 } } });
+  legacy.update('muse-1', n, 1799999999000);
+  ok('legacy fabricated firstSeen ignored on restore',
+    legacy.thread('muse-1').messages.every(m => m.at === null)
+    && !JSON.stringify(legacy.serializeSeen()).includes('firstSeen'));
 }
 
 // ------------------------------------------------- companion integration

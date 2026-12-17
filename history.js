@@ -43,7 +43,7 @@ const MAX_PREVIEW = 160;
 const REASONS = ['tile-asleep', 'logged-out', 'history-not-loaded', 'extraction-empty', 'tile-failed']; // v1.0.56: no not-shared gate (owner UI, all accounts)
 const STRATEGIES = ['data-role', 'semantic-article', 'class-bubble', 'aria-message', 'prose', 'repeated-siblings'];
 // Parity allowlists: the ONLY keys that may appear in [mirror-parity].
-const PARITY_EXCLUDED = ['nav', 'composer', 'controls', 'tooShort', 'duplicate', 'noAnchor', 'actionLine', 'capped'];
+const PARITY_EXCLUDED = ['nav', 'composer', 'controls', 'tooShort', 'duplicate', 'noAnchor', 'actionLine', 'timeOnly', 'capped'];
 const PARITY_HEIGHTS = ['h0', 'h1', 'h2', 'h3', 'h4', 'h5'];
 // Diagnostic allowlists: the ONLY tokens that may appear in [mirror-dom].
 const DOM_TAGS = ['html','body','main','div','span','p','a','button','textarea','input','form','section','article','aside','nav','header','footer','ul','ol','li','img','svg','path','pre','code','blockquote','table','thead','tbody','tr','td','th','h1','h2','h3','h4','h5','h6','label','select','option','video','audio','iframe','time','br','hr','strong','em'];
@@ -100,17 +100,78 @@ function extractorScript() {
   var ACTION_WORDS = 'copy|retry|edit|share|delete|regenerate|like|dislike|download|upload|attach|send|stop|continue|more|options|allow|decline|approve|deny|review|always allow';
   var ACTION_LINE = new RegExp('^(' + ACTION_WORDS + ')(\\\\s*[·|•/\\\\-]\\\\s*(' + ACTION_WORDS + '))*$', 'i');
   function isActionLine(line) { return ACTION_LINE.test(String(line || '').trim()); }
+  // v1.0.61: time/date-only text is a timestamp label, never a message.
+  // It must not become a standalone bubble or shift role alternation.
+  var MONTHS = 'jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?';
+  var TIME_ONLY = new RegExp('^(?:'
+    + '\\\\d{1,2}:\\\\d{2}(?:\\\\s*[ap]m)?'
+    + '|(?:today|yesterday|tomorrow)(?:\\\\s+(?:at\\\\s+)?\\\\d{1,2}:\\\\d{2}(?:\\\\s*[ap]m)?)?'
+    + '|(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)'
+    + '|(?:' + MONTHS + ')\\\\s+\\\\d{1,2}(?:,?\\\\s+\\\\d{4})?(?:\\\\s*(?:,|at|·)\\\\s*\\\\d{1,2}:\\\\d{2}(?:\\\\s*[ap]m)?)?'
+    + '|\\\\d{1,2}\\\\s+(?:' + MONTHS + ')(?:\\\\s+\\\\d{4})?(?:\\\\s*(?:,|at|·)\\\\s*\\\\d{1,2}:\\\\d{2}(?:\\\\s*[ap]m)?)?'
+    + '|\\\\d{4}-\\\\d{2}-\\\\d{2}(?:[T ]\\\\d{1,2}:\\\\d{2}(?::\\\\d{2})?)?'
+    + '|\\\\d{1,2}/\\\\d{1,2}/\\\\d{2,4}(?:\\\\s+\\\\d{1,2}:\\\\d{2}(?:\\\\s*[ap]m)?)?'
+    + ')$', 'i');
+  function isTimeOnlyText(s) { return TIME_ONLY.test(String(s || '').trim()); }
+  function timeLabelOf(el) {
+    var times = all(el, 'time');
+    for (var i = 0; i < times.length; i++) {
+      var tt = rawText(times[i]);
+      if (isTimeOnlyText(tt)) return tt.trim();
+    }
+    var lines = rawText(el).split('\\n').map(function (l) { return l.trim(); }).filter(Boolean);
+    for (var j = 0; j < lines.length; j++) {
+      if (isTimeOnlyText(lines[j]) && (j === 0 || j === lines.length - 1)) return lines[j];
+    }
+    return null;
+  }
+  function dedupeLines(lines) {
+    var out = [], lastNonBlank = null;
+    lines.forEach(function (l) {
+      var t = l.trim();
+      if (t && t === lastNonBlank) return; // consecutive duplicate line
+      out.push(l);
+      if (t) lastNonBlank = t;
+    });
+    return out;
+  }
   function cleanText(el) {
-    var text = rawText(el).split('\\n')
-      .filter(function (l) { return !isActionLine(l); }).join('\\n').trim();
-    // Button labels may arrive inline (no newline): strip a trailing
-    // run that exactly matches this block's own action-button labels.
-    var btns = buttonTexts(el).filter(isActionLine);
-    if (btns.length) {
-      var suffix = btns.join(' ');
-      if (text.length > suffix.length && text.slice(-suffix.length) === suffix) {
-        text = text.slice(0, -suffix.length).trim();
+    var btns = buttonTexts(el).map(function (b) { return b.trim(); }).filter(Boolean);
+    var btnSet = {};
+    btns.forEach(function (b) { btnSet[b.toLowerCase()] = true; });
+    var lines = rawText(el).split('\\n')
+      .filter(function (l) { return !isActionLine(l); });
+    lines = dedupeLines(lines);
+    // Strip trailing option/button-label lines and a trailing
+    // time-only line (the label is kept separately via timeLabelOf).
+    while (lines.length) {
+      var last = lines[lines.length - 1].trim();
+      if (!last) { lines.pop(); continue; }
+      if (btnSet[last.toLowerCase()] || isTimeOnlyText(last)) { lines.pop(); continue; }
+      break;
+    }
+    var text = dedupeLines(lines).join('\\n').trim();
+    // Button labels may arrive inline (no newline, fake/compact DOM):
+    // strip a trailing run matching this block's own button labels,
+    // longest first, repeatedly (option buttons merged at the end).
+    var hasTimeNode = all(el, 'time').length > 0
+      || all(el, '*').some(function (n) { return isTimeOnlyText(rawText(n)); });
+    var sorted = btns.slice().sort(function (a, b) { return b.length - a.length; });
+    var changed = true;
+    while (changed && text) {
+      changed = false;
+      for (var i = 0; i < sorted.length; i++) {
+        var b = sorted[i];
+        if (text.length > b.length && text.slice(-b.length) === b
+            && /[\\s\\n]/.test(text[text.length - b.length - 1])) {
+          text = text.slice(0, -b.length).trim(); changed = true; break;
+        }
       }
+      // Inline trailing time label after prose (space-joined DOM),
+      // only when a real time node exists in the block — prose that
+      // merely ends in a clock time keeps it.
+      var tm = hasTimeNode ? text.match(/^(.*\\S)\\s+(\\d{1,2}:\\d{2}\\s*[ap]m)$/i) : null;
+      if (tm && tm[1].length >= 2) { text = tm[1].trim(); changed = true; }
     }
     return text;
   }
@@ -145,6 +206,12 @@ function extractorScript() {
     var text = rawText(el), btnChars = btns.join(' ').length;
     var approval = btns.some(function (b) { return /^(allow|decline|approve|deny|always allow|review)$/i.test(b.trim()); });
     if (approval && text.length <= 240) return true;
+    // v1.0.61: assistant prose carrying option buttons / a link card
+    // is a message, not a control, however long the option labels are.
+    var proseNodes = all(el, '[class*="prose"], [class*="markdown"]');
+    for (var pi = 0; pi < proseNodes.length; pi++) {
+      if (cleanText(proseNodes[pi]).length >= 40) return false;
+    }
     if (btns.length >= 2 && btnChars >= text.length * 0.5) return true;
     if (btns.length >= 1 && btnChars >= text.length * 0.8 && text.length <= 80) return true;
     return false;
@@ -157,9 +224,12 @@ function extractorScript() {
     var att = hasAttachment(el);
     if (!text && att) text = '[attachment]';
     else if (text && att && text.indexOf('[attachment]') < 0) text = text + '\\n[attachment]';
-    if (!text) return null;
+    if (!text || isTimeOnlyText(text)) return null; // time label, not a message
     if (text.length > MAXT) text = text.slice(0, MAXT) + '…';
-    return { role: role, text: text, at: timestampOf(el) };
+    var at = timestampOf(el);
+    // Visible time label only when no real timestamp: shown as-is,
+    // never converted to a fabricated date/first-seen time.
+    return { role: role, text: text, at: at, atLabel: at ? null : timeLabelOf(el) };
   }
   function collect(els, roleOf) {
     var out = [], seen = [];
@@ -313,34 +383,56 @@ function extractorScript() {
     }
     return null;
   }
-  // v1.0.44 bubble-style role: user = right-aligned / rounded bg bubble
-  // (self or descendant) with no prose; assistant = prose descendant
-  // with no user bubble. Neither/both = null (unknown, never default
-  // assistant). Full-width rows hide alignment, so descendants count.
+  function hasProse(el) {
+    if (/(^|[\\s_-])(prose|markdown|md-content|rendered-markdown)([\\s_-]|$)/i.test(cls(el))) return true;
+    return all(el, '[class*="prose"], [class*="markdown"]').length > 0;
+  }
+  // Bubble-style role (v1.0.44, coverage fix v1.0.61): a right-aligned
+  // or rounded-bg descendant counts as a user bubble ONLY when it
+  // covers most of the block text. Assistant prose containing a nested
+  // rounded link card / option buttons / right-aligned action row was
+  // flipping to user (owner screenshot) because ANY such descendant
+  // counted. Prose/markdown = assistant in chat context unless a
+  // dominant user bubble wraps it (user markdown in a bubble).
+  // Prose with no chat context stays unknown (never guessed).
   function bubbleRole(el, chatContext) {
     var nodes = [el].concat(all(el, '*'));
-    var userBubble = false, prose = false, rightAligned = false;
+    var blockLen = Math.max(1, cleanText(el).length);
+    var prose = false, dominantUser = false;
     var er = rectOf(el);
     for (var i = 0; i < nodes.length; i++) {
       var n = nodes[i], c = cls(n).toLowerCase(), st = styleOf(n);
       if (/(^|[\\s_-])(prose|markdown|md-content|rendered-markdown)([\\s_-]|$)/.test(c)) prose = true;
-      if (/(justify-end|items-end|self-end|ml-auto|text-right)/.test(c)) rightAligned = true;
-      if (st && (st.marginLeft === 'auto' || st.alignSelf === 'flex-end'
-        || st.justifyContent === 'flex-end')) rightAligned = true;
+      var rightAligned = /(justify-end|items-end|self-end|ml-auto|text-right)/.test(c)
+        || (st && (st.marginLeft === 'auto' || st.alignSelf === 'flex-end'
+          || st.justifyContent === 'flex-end'));
       var rounded = /(^|[\\s_-])rounded/.test(c)
         || (st && parseFloat(st.borderRadius) >= 8);
       var bg = /(^|[\\s_-])bg-/.test(c) && !/bg-transparent/.test(c);
       if (!bg && st && st.backgroundColor
         && !/transparent|rgba\\(0,\\s*0,\\s*0,\\s*0\\)/.test(st.backgroundColor)) bg = true;
-      if (rounded && bg && cleanText(n).length >= 2) userBubble = true;
       var nr = rectOf(n);
       if (er && nr && er.width > 0 && nr.width > 0 && nr.width < er.width * 0.85
         && nr.right >= er.right - er.width * 0.04
         && nr.left > er.left + er.width * 0.25) rightAligned = true;
+      if (rightAligned || (rounded && bg)) {
+        var cover = cleanText(n).length / blockLen;
+        if (cover >= 0.55) dominantUser = true;
+      }
     }
-    if ((userBubble || rightAligned) && !prose) return 'user';
-    if (prose && chatContext && !userBubble && !rightAligned) return 'assistant';
+    if (dominantUser) return 'user';
+    if (prose) return chatContext ? 'assistant' : null;
     return null;
+  }
+  // Preliminary role for a candidate: explicit signal, dominant user
+  // bubble, or alignment — but alignment never overrides prose (a
+  // prose block defers to the chat-context pass, where it is
+  // assistant; without context it stays unknown, not user).
+  function prelimRole(el, par) {
+    var r = signalRole(el) || bubbleRole(el);
+    if (r) return r;
+    if (hasProse(el)) return null;
+    return alignmentRole(el, par) || alignmentRole(el, parentOf(el));
   }
   // v1.0.44 real rendered height: max of rect/offset/scroll/client of
   // block AND descendants (collapsed wrapper rect reported h1 for a
@@ -363,7 +455,15 @@ function extractorScript() {
     if (hasComposerInside(k)) return { el: k, cat: 'composer' };
     if (isControlEl(k)) return { el: k, cat: 'controls' };
     if (isActionOnly(k)) return { el: k, cat: 'actionLine' };
+    // Time/date-only block: never a message (it shifted alternation
+    // and rendered as a standalone '1:00 PM' bubble). Label is kept
+    // so the pipeline can attach it to the adjacent message.
+    var rawLines = rawText(k).split('\\n').map(function (l) { return l.trim(); }).filter(Boolean);
+    if (rawLines.length && rawLines.every(isTimeOnlyText)) {
+      return { el: k, cat: 'timeOnly', timeLabel: rawLines.join(' ') };
+    }
     var text = cleanText(k);
+    if (isTimeOnlyText(text)) return { el: k, cat: 'timeOnly', timeLabel: text.trim() };
     if (text.length < 2 && !hasAttachment(k) && !(text.length === 1 && signalRole(k))) {
       return { el: k, cat: 'tooShort' };
     }
@@ -384,7 +484,7 @@ function extractorScript() {
   function candidatePipeline() {
     candidateBlocks = 0; candidateTextChars = 0; parityPartial = null;
     var excludedCounts = { nav: 0, composer: 0, controls: 0, tooShort: 0,
-      duplicate: 0, noAnchor: 0, actionLine: 0, capped: 0 };
+      duplicate: 0, noAnchor: 0, actionLine: 0, timeOnly: 0, capped: 0 };
     var depths = {}, heights = { h0: 0, h1: 0, h2: 0, h3: 0, h4: 0, h5: 0 };
     var scrollContainers = 0;
     allEls.forEach(function (el) {
@@ -406,9 +506,7 @@ function extractorScript() {
       var plausible = classified.filter(function (x) { return x.cat === 'plausible'; });
       if (plausible.length < 2) return;
       var total = plausible.reduce(function (a, x) { return a + x.text.length; }, 0);
-      var known = plausible.filter(function (x) {
-        return signalRole(x.el) || bubbleRole(x.el) || alignmentRole(x.el, par);
-      }).length;
+      var known = plausible.filter(function (x) { return prelimRole(x.el, par); }).length;
       if (total < 40 && !(known >= 2 && total >= 4)) return;
       var virtual = plausible.filter(function (x) {
         return attr(x.el, 'data-index') != null || attr(x.el, 'aria-posinset') != null
@@ -460,9 +558,7 @@ function extractorScript() {
           kept.push(x);
         });
         if (kept.length < 4) return;
-        var known = kept.filter(function (x) {
-          return signalRole(x.el) || bubbleRole(x.el) || alignmentRole(x.el, parentOf(x.el));
-        }).length;
+        var known = kept.filter(function (x) { return prelimRole(x.el, parentOf(x.el)); }).length;
         var total = kept.reduce(function (a, x) { return a + x.text.length; }, 0);
         if (known < 2 || total < 80) return;
         sigGroups.push({ par: parentOf(kept[0].el), classified: kept,
@@ -486,6 +582,22 @@ function extractorScript() {
     accepted.forEach(function (g) {
       // Duplicate virtualized renders: same identity, or same
       // role+text+timestamp, counted once.
+      // Attach time/date-only siblings to the adjacent message in DOM
+      // order: a clock label after a message belongs to it; a date
+      // separator (or a label before any message) belongs to the next.
+      var pendingLabel = null;
+      g.classified.forEach(function (x) {
+        if (x.cat === 'timeOnly' && x.timeLabel) {
+          var prev = null;
+          for (var pi = g.plausible.length - 1; pi >= 0; pi--) {
+            if (allEls.indexOf(g.plausible[pi].el) < allEls.indexOf(x.el)) { prev = g.plausible[pi]; break; }
+          }
+          if (prev && !prev.timeLabel && /\\d{1,2}:\\d{2}/.test(x.timeLabel)) prev.timeLabel = x.timeLabel;
+          else pendingLabel = x.timeLabel;
+        } else if (x.cat === 'plausible' && pendingLabel && !x.timeLabel) {
+          x.timeLabel = pendingLabel; pendingLabel = null;
+        }
+      });
       var seq = [];
       g.plausible.forEach(function (x) {
         var idv = attr(x.el, 'data-message-id') || attr(x.el, 'data-id')
@@ -497,14 +609,10 @@ function extractorScript() {
         if (key) seenIdentity.push(key);
         seq.push(x);
       });
-      var prelim = seq.map(function (x) {
-        return signalRole(x.el) || bubbleRole(x.el)
-          || alignmentRole(x.el, g.par)
-          || alignmentRole(x.el, parentOf(x.el));
-      });
-      // Prose = assistant only once chat context is established by a
-      // user bubble/signal in the same group; prose alone stays unknown.
-      var chatCtx = prelim.indexOf('user') >= 0;
+      var prelim = seq.map(function (x) { return prelimRole(x.el, g.par); });
+      // Prose = assistant once chat context is established by any
+      // known anchor in the same group; prose alone stays unknown.
+      var chatCtx = prelim.some(function (r) { return !!r; });
       var roles = seq.map(function (x, i) {
         return prelim[i] || bubbleRole(x.el, chatCtx);
       });
@@ -518,6 +626,7 @@ function extractorScript() {
         var role = roles[idx] || (((idx - anchor) % 2 === 0) ? roles[anchor]
           : (roles[anchor] === 'user' ? 'assistant' : 'user'));
         var m = toMessage(x.el, role);
+        if (m && !m.at && !m.atLabel && x.timeLabel) m.atLabel = x.timeLabel;
         if (m) { x.cat = 'extracted'; messages.push({ el: x.el, m: m }); }
         else { x.cat = 'tooShort'; }
       });
@@ -672,6 +781,65 @@ function extractorScript() {
 
 // ------------------------------------------------------------- normalising
 // Defence in depth on the host: re-validate everything the tile returned.
+// v1.0.61: visible time/date label allowlist (same shape as the tile
+// extractor). A label is displayed as-is; it is never converted to a
+// fabricated epoch, and unknown time stays unknown (at: null).
+const TIME_LABEL_RE = /^(?:\d{1,2}:\d{2}(?:\s*[ap]m)?|(?:today|yesterday|tomorrow)(?:\s+(?:at\s+)?\d{1,2}:\d{2}(?:\s*[ap]m)?)?|(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:,?\s+\d{4})?(?:\s*(?:,|at|·)\s*\d{1,2}:\d{2}(?:\s*[ap]m)?)?|\d{1,2}\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:\s+\d{4})?(?:\s*(?:,|at|·)\s*\d{1,2}:\d{2}(?:\s*[ap]m)?)?|\d{4}-\d{2}-\d{2}(?:[T ]\d{1,2}:\d{2}(?::\d{2})?)?|\d{1,2}\/\d{1,2}\/\d{2,4}(?:\s+\d{1,2}:\d{2}(?:\s*[ap]m)?)?)$/i;
+function validTimeLabel(v) {
+  const s = String(v == null ? '' : v).trim().replace(/\s+/g, ' ');
+  return s.length <= 40 && TIME_LABEL_RE.test(s) ? s : null;
+}
+function cleanMessageText(text) {
+  // Dedupe consecutive duplicate lines; lift a trailing time-only
+  // line out as the label instead of leaving it in the bubble.
+  const lines = String(text || '').split('\n');
+  const out = [];
+  let lastNonBlank = null;
+  for (const l of lines) {
+    const t = l.trim();
+    if (t && t === lastNonBlank) continue;
+    out.push(l);
+    if (t) lastNonBlank = t;
+  }
+  let atLabel = null;
+  while (out.length) {
+    const last = out[out.length - 1].trim();
+    if (!last) { out.pop(); continue; }
+    const label = validTimeLabel(last);
+    if (label && out.length > 1) { atLabel = label; out.pop(); continue; }
+    break;
+  }
+  return { text: out.join('\n').trim(), atLabel };
+}
+// Adjacent exact duplicates and contained fragments (a duplicated
+// link line / partial re-render beside the full message) are dropped,
+// DOM/chronological order preserved. Same-role only, so a short user
+// reply quoted inside an assistant answer is never eaten.
+function dedupeMessages(messages) {
+  const out = [];
+  for (const m of (Array.isArray(messages) ? messages : [])) {
+    if (!m || !m.text) continue;
+    const prev = out[out.length - 1];
+    if (prev && prev.role === m.role && m.text !== '[attachment]'
+        && prev.text !== '[attachment]') {
+      if (prev.text === m.text) {
+        if (!prev.at && m.at) prev.at = m.at;
+        if (!prev.atLabel && m.atLabel) prev.atLabel = m.atLabel;
+        continue;
+      }
+      const frag = m.text.length < prev.text.length ? m : prev;
+      const full = frag === m ? prev : m;
+      if (frag.text.length >= 8 && full.text.includes(frag.text)) {
+        if (frag === prev) out[out.length - 1] = { ...m, at: m.at || prev.at || null,
+          atLabel: m.atLabel || prev.atLabel || null };
+        else if (!prev.atLabel && m.atLabel) prev.atLabel = m.atLabel;
+        continue;
+      }
+    }
+    out.push(m);
+  }
+  return out;
+}
 function normalizeExtraction(raw) {
   const r = (raw && typeof raw === 'object') ? raw : {};
   const counts = {};
@@ -686,16 +854,18 @@ function normalizeExtraction(raw) {
     if (!m || typeof m !== 'object') continue;
     const role = m.role === 'user' ? 'user' : m.role === 'assistant' ? 'assistant' : null;
     if (!role) { droppedUnknown++; continue; } // unknown role: counted, never served/guessed
-    let text = String(m.text == null ? '' : m.text)
-      .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
-      .trim();
-    if (!text) continue;
+    const cleaned = cleanMessageText(String(m.text == null ? '' : m.text)
+      .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ''));
+    let text = cleaned.text;
+    if (!text || validTimeLabel(text)) continue; // time-only: never a message
     if (text.length > MAX_TEXT) text = text.slice(0, MAX_TEXT) + '…';
     let at = Number(m.at);
     if (!Number.isFinite(at) || at <= 0 || at > Date.now() + 86400000) at = null;
-    messages.push({ role, text, at });
+    messages.push({ role, text, at,
+      atLabel: at ? null : (validTimeLabel(m.atLabel) || cleaned.atLabel) });
   }
-  const capped = messages.slice(-MAX_MESSAGES);
+  const deduped = dedupeMessages(messages);
+  const capped = deduped.slice(-MAX_MESSAGES);
   const threadKey = /^[A-Za-z0-9_-]{1,80}$/.test(String(r.threadKey || '')) ? String(r.threadKey) : 'main';
   const rawPath = String(r.path || '');
   // Coarse path class only: raw path segments never survive normalising.
@@ -878,7 +1048,7 @@ class HistoryStore {
     if (!e) {
       e = { messages: [], connected: false, reason: 'history-not-loaded', strategy: 'none',
         counts: {}, threadKey: 'main', updatedAt: 0, preview: null, previewAt: null,
-        previewKey: null, everConnected: false, baselineDone: false, seenKeys: [], firstSeen: {} };
+        previewKey: null, everConnected: false, baselineDone: false, seenKeys: [] };
       this.byProfile.set(profileId, e);
     }
     return e;
@@ -898,22 +1068,20 @@ class HistoryStore {
       return this.snapshot(profileId);
     }
     e.connected = true; e.reason = null; e.everConnected = true;
-    // v1.0.55: every message carries a time. Extracted timestamp wins;
-    // otherwise host first-seen time (when this message first appeared
-    // in an extraction), persisted as hash->time only (no text).
-    e.messages = extraction.messages.map(m => {
-      const key = messageKey(m);
-      if (!e.firstSeen[key]) e.firstSeen[key] = m.at || at;
-      return { ...m, at: m.at || e.firstSeen[key] };
-    });
-    const keep = new Set(e.messages.map(messageKey));
-    for (const k of Object.keys(e.firstSeen)) if (!keep.has(k) && Object.keys(e.firstSeen).length > 400) delete e.firstSeen[k];
+    // v1.0.61: unknown message time stays unknown. The v1.0.55
+    // first-seen fill stamped every old message with the sync time
+    // (owner screenshot: all 5:00 PM). Only a real extracted
+    // timestamp (at) or visible label (atLabel) is ever shown.
+    e.messages = dedupeMessages((extraction.messages || []).map(m => ({
+      role: m.role, text: m.text,
+      at: Number.isFinite(Number(m.at)) && Number(m.at) > 0 ? Number(m.at) : null,
+      atLabel: Number(m.at) > 0 ? null : validTimeLabel(m.atLabel),
+    })));
     const latest = e.messages[e.messages.length - 1] || null;
     if (latest) {
-      const key = messageKey(latest);
       e.preview = latest.text.replace(/\s+/g, ' ').slice(0, MAX_PREVIEW);
-      e.previewAt = latest.at || (key !== e.previewKey ? at : (e.previewAt || at));
-      e.previewKey = key;
+      e.previewAt = latest.at || null;
+      e.previewKey = messageKey(latest);
     } else { e.preview = null; e.previewAt = null; e.previewKey = null; }
     if (!e.baselineDone) { // first sync = baseline, not a flood of unread
       e.seenKeys = e.messages.filter(m => m.role === 'assistant').map(messageKey);
@@ -976,7 +1144,7 @@ class HistoryStore {
       syncedAt: e.updatedAt || null,
       messages: e.connected ? e.messages.map(m => ({
         from: m.role === 'user' ? 'me' : 'them', role: m.role, text: m.text,
-        at: m.at || e.firstSeen[messageKey(m)] || e.updatedAt || null,
+        at: m.at || null, atLabel: m.at ? null : (m.atLabel || null),
       })) : [],
     };
   }
@@ -990,8 +1158,7 @@ class HistoryStore {
     // first fetch report every assistant message unread (Hermes: 24).
     const out = {};
     for (const [pid, e] of this.byProfile) {
-      if (e.baselineDone) out[pid] = { baseline: true, keys: e.seenKeys.slice(-200),
-        firstSeen: Object.fromEntries(Object.entries(e.firstSeen || {}).slice(-400)) };
+      if (e.baselineDone) out[pid] = { baseline: true, keys: e.seenKeys.slice(-200) };
     }
     return out;
   }
@@ -1008,11 +1175,8 @@ class HistoryStore {
       // unread 0. New format carries baseline:true even when empty
       // (mark-seen on an empty chat), so later arrivals still count.
       e.baselineDone = Array.isArray(v) ? e.seenKeys.length > 0 : !!v.baseline;
-      if (v && v.firstSeen && typeof v.firstSeen === 'object') {
-        for (const [k, t] of Object.entries(v.firstSeen).slice(0, 400)) {
-          if (/^[0-9a-f]{16}$/.test(k) && Number.isFinite(Number(t)) && Number(t) > 0) e.firstSeen[k] = Number(t);
-        }
-      }
+      // v1.0.61: legacy firstSeen times are ignored on restore —
+      // they were fabricated sync times, not message times.
     }
   }
 }
@@ -1033,4 +1197,4 @@ class FetchThrottle {
   stamp(id, now = Date.now()) { this.lastAt.set(id, now); }
 }
 
-module.exports = { FetchThrottle, extractorScript, normalizeExtraction, normalizeDomShape, formatDomShape, normalizeParity, formatParity, HistoryStore, messageKey, MAX_MESSAGES, MAX_TEXT, REASONS, STRATEGIES, DOM_TAGS, DOM_ROLES, DOM_ARIA_WORDS, DOM_CLASS_WORDS, PARITY_EXCLUDED, PARITY_HEIGHTS };
+module.exports = { FetchThrottle, extractorScript, normalizeExtraction, dedupeMessages, validTimeLabel, normalizeDomShape, formatDomShape, normalizeParity, formatParity, HistoryStore, messageKey, MAX_MESSAGES, MAX_TEXT, REASONS, STRATEGIES, DOM_TAGS, DOM_ROLES, DOM_ARIA_WORDS, DOM_CLASS_WORDS, PARITY_EXCLUDED, PARITY_HEIGHTS };
