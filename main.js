@@ -8456,6 +8456,10 @@ function startCompanion(portTry) {
     }, app.getVersion(), {
       laptopId: loadOrCreateLaptopId(),
       host,
+      // v1.0.59: hashed mirror sessions in userData (survive restart;
+      // test mode gets its own file so samples never touch real logins)
+      sessionFile: path.join(app.getPath('userData'),
+        companionTestMode ? 'muse-multi-mirror-sessions-test.json' : 'muse-multi-mirror-sessions.json'),
       testMode: companionTestMode,
       onListening: (addr) => {
         companionStatus = { listening: true, host: addr.address, port: addr.port, error: '' };
