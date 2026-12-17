@@ -61,15 +61,18 @@
   <div class="side-foot">
     <button id="addAccBtn">+ Add account</button>
     <button id="removeAccBtn">− Remove current account</button>
-    <p class="hint" id="liteHint">Lite: up to 100 saved accounts, 1–4 shown. Others sleep — login stays saved.</p>
+    <p class="hint" id="liteHint">Up to 100 saved accounts. Show 1–5 at a time; the rest sleep — each login stays saved in its own profile.</p>
   </div>
 </aside>
 
 <main id="main">
   <header id="topbar">
     <div class="layouts" id="layouts">
-      <button data-layout="1">1</button>
-      <button data-layout="4" class="active">4</button>
+      <button data-layout="1" title="1 account">1</button>
+      <button data-layout="2" title="2 accounts side by side">2</button>
+      <button data-layout="3" title="3 accounts side by side">3</button>
+      <button data-layout="4" class="active" title="4 accounts">4</button>
+      <button data-layout="5" title="5 accounts">5</button>
     </div>
     <button id="aaAllBtn" class="aa-all off" title="One click: Always Allow for ALL accounts">Always Allow All · OFF · 0/10</button>
     <div id="status">—</div>
