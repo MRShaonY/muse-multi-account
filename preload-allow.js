@@ -107,10 +107,10 @@ function isDisabledControl(el) {
 }
 function hasApprovalContext(el) {
   let node = el;
-  for (let depth = 0; depth < 7 && node; depth++, node = node.parentElement) {
+  for (let depth = 0; depth < 10 && node; depth++, node = node.parentElement) {
     const t = ((node.innerText || node.textContent || '') + '').replace(/\s+/g, ' ').trim().toLowerCase();
-    if (t.length > 700) break;
-    if (/decline|deny|permission|needs review|approval|requesting|wants to/.test(t)) return true;
+    if (/decline|deny|permission|needs review|needs approval|approval|requesting|wants to/.test(t.slice(0, 2000))) return true;
+    if (t.length > 2000) break;
   }
   return false;
 }

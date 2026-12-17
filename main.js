@@ -4402,10 +4402,10 @@ async function clickControl(id, kind) {
       }
       function hasApprovalContext(el) {
         let node = el;
-        for (let depth = 0; depth < 7 && node; depth++, node = node.parentElement) {
+        for (let depth = 0; depth < 10 && node; depth++, node = node.parentElement) {
           const t = ((node.innerText || node.textContent || '') + '').replace(/\s+/g, ' ').trim().toLowerCase();
-          if (t.length > 700) break;
-          if (/decline|deny|permission|needs review|approval|requesting|wants to/.test(t)) return true;
+          if (/decline|deny|permission|needs review|needs approval|approval|requesting|wants to/.test(t.slice(0, 2000))) return true;
+          if (t.length > 2000) break;
         }
         return false;
       }
@@ -4455,9 +4455,9 @@ async function clickControl(id, kind) {
         }
       }
       if (!hits.length) return null;
-      // Ambiguous: distinct approval contexts — never guess which.
-      const keys = new Set(hits.map(h => h.key));
-      if (keys.size > 1) return null;
+      // v1.0.63: duplicate/responsive copies or several cards: Always
+      // Allow ON means approve them one by one; click the first, the
+      // next detection approves the next. Refusing stalled MD 02.
       const hit = hits[0];
       const b = hit.el;
       try { b.focus(); } catch {}
@@ -4525,10 +4525,10 @@ async function clickApproval(id) {
       }
       function hasApprovalContext(el) {
         let node = el;
-        for (let depth = 0; depth < 7 && node; depth++, node = node.parentElement) {
+        for (let depth = 0; depth < 10 && node; depth++, node = node.parentElement) {
           const t = ((node.innerText || node.textContent || '') + '').replace(/\s+/g, ' ').trim().toLowerCase();
-          if (t.length > 700) break;
-          if (/decline|deny|permission|needs review|approval|requesting|wants to/.test(t)) return true;
+          if (/decline|deny|permission|needs review|needs approval|approval|requesting|wants to/.test(t.slice(0, 2000))) return true;
+          if (t.length > 2000) break;
         }
         return false;
       }
@@ -4629,11 +4629,8 @@ async function clickApproval(id) {
       const found = scan();
       // v1.0.36 ambiguous = distinct approval contexts on one page.
       // Never guess which card to approve — refuse, flag stays.
-      const distinctKeys = new Set([...(found.plainAll || []), ...(found.alwaysAll || [])].map(h => h.key));
-      if (distinctKeys.size > 1) {
-        return { clicked: false, ambiguous: true, path: 'ambiguous-refused',
-          label: (found.plain && found.plain.label) || (found.alwaysButton && found.alwaysButton.label) || '' };
-      }
+      // v1.0.63: several cards/copies -> approve first, next detection
+      // approves the next (Always Allow ON). No ambiguous stall.
       // Separate Always allow button: that IS the approval action.
       if (found.alwaysButton) {
         clickEl(found.alwaysButton.el);
@@ -4749,10 +4746,10 @@ async function probeApprovalCard(id, scroll) {
       }
       function hasApprovalContext(el) {
         let node = el;
-        for (let depth = 0; depth < 7 && node; depth++, node = node.parentElement) {
+        for (let depth = 0; depth < 10 && node; depth++, node = node.parentElement) {
           const t = ((node.innerText || node.textContent || '') + '').replace(/\s+/g, ' ').trim().toLowerCase();
-          if (t.length > 700) break;
-          if (/decline|deny|permission|needs review|approval|requesting|wants to/.test(t)) return true;
+          if (/decline|deny|permission|needs review|needs approval|approval|requesting|wants to/.test(t.slice(0, 2000))) return true;
+          if (t.length > 2000) break;
         }
         return false;
       }
@@ -5760,7 +5757,7 @@ function resetSweepSchedule(from = Date.now()) {
   const on = ACCOUNTS.filter(a => alwaysAllow.has(a.id) && shown.includes(a.id));
   on.forEach((acc, i) => {
     // Stagger across the interval so tiles never sweep all at once.
-    sweepNextAt[acc.id] = from + Math.round(interval * (i + 1) / (on.length + 1));
+    sweepNextAt[acc.id] = from + Math.min(20000 + i * 10000, Math.round(interval * (i + 1) / (on.length + 1))); // v1.0.63 first sweep soon
   });
   // v1.0.27 Lite: hidden ON accounts wake in rotation (see
   // wakeHiddenAccount); make the next wake due soon after a reset.

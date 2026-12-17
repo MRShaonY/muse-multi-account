@@ -371,7 +371,7 @@ function pair(){dismissKeyboard();document.getElementById('pairBox').scrollIntoV
 function unpair(){closeLease();api('/api/mirror/revoke','POST',{}).finally(function(){S='';sessionStorage.removeItem('mm-session');location.href='/';});}
 function start(){document.getElementById('pairBox').style.display='none';
  document.getElementById('tabs').style.display='';document.getElementById('app').style.display='';
- showTab('chats');resendPending(); // v1.0.62 WhatsApp-like: chat list firstloadInventory();refresh();if(pollTimer)clearInterval(pollTimer);pollTimer=setInterval(refresh,3000);
+ showTab('chats');resendPending();loadInventory();refresh(); // v1.0.63: refresh/poll must run (v1.0.62 comment swallowed them, grid empty)if(pollTimer)clearInterval(pollTimer);pollTimer=setInterval(refresh,3000);
  // v1.0.55 live sync: while a chat is open, re-fetch its thread every
  // 6s (host re-extracts, throttled/coalesced) so replies appear with
  // no manual Refresh. Hidden tab skips; visible again syncs at once.
