@@ -97,5 +97,11 @@ const close = srv => new Promise(r => srv.close(r));
     assert.strictEqual(accs.find(a => a.alwaysAllow).id, accs[1].id);
     await close(srv);
   });
+  await t('chat bubbles: user right distinct, assistant left light', async () => {
+    const html = companion.mirrorHtml('1.0.59');
+    assert.ok(html.includes('.msg.me{align-self:flex-end;background:#eec39f'));
+    assert.ok(html.includes('.msg.them{align-self:flex-start;background:#fffdf8'));
+    assert.ok(html.includes("(m.from==='me'||m.role==='user')?'me':'them'"));
+  });
   console.log(`session-persist ${pass}/${pass} PASS`);
 })().catch(e => { console.error(e); process.exit(1); });

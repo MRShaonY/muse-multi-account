@@ -121,8 +121,9 @@ label{font-size:13px;color:#7a7264}.hint{font-size:13px;color:#7a7264}.err{color
 #chatTitle{font-weight:700;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #backBtn{display:none}
 #messages{flex:1;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:8px}
-.msg{max-width:78%;padding:10px 13px;border-radius:16px;background:#fffdf8;border:1px solid #efe5d3;box-shadow:0 1px 3px rgba(120,90,50,.06);white-space:pre-wrap;word-break:break-word}
-.msg.me{align-self:flex-end;background:#f3ddcb}.msg .st{display:block;font-size:11px;color:#9a6a4f;margin-top:4px}
+.msg{max-width:78%;padding:10px 13px;border-radius:16px;box-shadow:0 1px 3px rgba(120,90,50,.06);white-space:pre-wrap;word-break:break-word}
+.msg.them{align-self:flex-start;background:#fffdf8;border:1px solid #e8ddcb;color:#2d2a26}
+.msg.me{align-self:flex-end;background:#eec39f;border:1px solid #d99a6c;color:#3a2415}.msg .st{display:block;font-size:11px;color:#9a6a4f;margin-top:4px}
 .sysNote{align-self:center;text-align:center;font-size:13px;color:#7a7264;border:1px dashed #ddd0ba;border-radius:10px;padding:10px;max-width:92%}
 #composer{display:flex;gap:8px;padding:10px;border-top:1px solid #e8ddcb;align-items:flex-end}
 #composer textarea{flex:1;resize:none}
@@ -472,7 +473,7 @@ function renderChat(s){var a=selectedAccount();var title=document.getElementById
   html+='<div class="sysNote">'+escHtml(th.historyConnected?t('emptyChat'):reasonText(th))+'</div>';
  else if(!th&&!a.historyConnected)html+='<div class="sysNote">'+escHtml(reasonText(a))+'</div>';
  if(th&&th.messages)th.messages.forEach(function(m){
-  html+='<div class="msg'+(m.from==='me'?' me':'')+'">'+escHtml(m.text)
+  html+='<div class="msg '+((m.from==='me'||m.role==='user')?'me':'them')+'">'+escHtml(m.text)
    +'<span class="st">'+escHtml(fmtTime(m.at))+'</span></div>';});
  var threadTexts={};if(th&&th.messages)th.messages.forEach(function(m){if(m.from==='me')threadTexts[m.text]=1;});
  outbox.filter(function(o){return o.profileId===selectedProfile;})
