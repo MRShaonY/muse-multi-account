@@ -146,6 +146,7 @@ let companionStatus = { listening: false, host: '127.0.0.1', port: 4780, error: 
 // stay in the tile partitions; only whitelisted message text/role/time
 // is extracted. lastSeen hashes persist locally (never synced, no text).
 let mirrorShareOff = new Set();
+const mirrorLeasedIds = new Set(); // v1.0.50 accounts with a client lease: never sleep under a client
 // v1.0.36 engine-first (user direction 2026-12-15): phone/browser is the
 // MAIN interface; this desktop app is the light engine/manage scope —
 // profiles + logins live here, auto approve always runs here, RAM stays
@@ -7839,7 +7840,7 @@ async function sendMessageInTileInner(id, text) {
   } finally {
     // A hidden account woken only for this message sleeps again
     // (unless it is Always-Allow-ON in rotation or became shown).
-    if (wasHidden && !alwaysAllow.has(id)) sleepAccountView(id, 'mirror message done');
+    if (wasHidden && !alwaysAllow.has(id) && !mirrorLeasedIds.has(id)) sleepAccountView(id, 'mirror message done');
   }
 }
 
@@ -7909,7 +7910,7 @@ async function extractHistoryInner(id, { wake = false, source = 'timer' } = {}) 
     logEvent('mirror-history', id, `Muse ${id} history extraction failed (${(e && e.message) || e})`);
     return historyStore.markUnavailable(pid, 'extraction-empty');
   } finally {
-    if (wake && wasHidden && !alwaysAllow.has(id)) sleepAccountView(id, 'mirror history done');
+    if (wake && wasHidden && !alwaysAllow.has(id) && !mirrorLeasedIds.has(id)) sleepAccountView(id, 'mirror history done');
   }
 }
 // Preview/unread refresh: only tiles already live+loaded are read (never
@@ -8051,8 +8052,9 @@ function startCompanion(portTry) {
       message: async (id, text) => sendMessageInTile(id, text),
       // v1.0.48 open/use lease: wake on demand, one shared host view;
       // close draft-safe-sleeps (sleepAccountView defers when busy).
-      openAccount: async (id) => ensureViewLoaded(id, 'mirror open'),
+      openAccount: async (id) => { mirrorLeasedIds.add(id); const ok = await ensureViewLoaded(id, 'mirror open'); if (!ok) mirrorLeasedIds.delete(id); return ok; },
       closeAccount: async (id) => {
+        mirrorLeasedIds.delete(id);
         if (visibleIds().includes(id) || alwaysAllow.has(id)) return true;
         return sleepAccountView(id, 'mirror close (last client)');
       },
@@ -8074,7 +8076,7 @@ function startCompanion(portTry) {
         const wasHidden = !visibleIds().includes(id);
         if (!await ensureViewLoaded(id, 'mirror comment')) return false;
         const ok = await fillComposer(id, text);
-        if (wasHidden && !alwaysAllow.has(id)) sleepAccountView(id, 'mirror comment done');
+        if (wasHidden && !alwaysAllow.has(id) && !mirrorLeasedIds.has(id)) sleepAccountView(id, 'mirror comment done');
         return ok;
       },
       onPairingCode: (code, expiresAt) => {
