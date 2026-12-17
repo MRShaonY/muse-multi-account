@@ -1,12 +1,14 @@
-// Muse Multi — update apply step (v1.0.6; Windows path replaced in
-// v1.0.13). Plain Node, no Electron APIs. On WINDOWS this script is no
-// longer used: running it AS the install exe held Muse Multi.exe /
-// icudtl.dat / v8_context_snapshot.bin open, copies over them failed,
-// rollback failed too, and the update looped (user log 2026-12-14).
-// Windows now uses a generated PowerShell script (updater.js
-// buildPowerShellApplyScript) run by powershell.exe from temp. This JS
-// path remains for non-Windows and the VM tests; main.js copies it to
-// temp (preferring the staged update's copy) and spawns it detached.
+// Muse Multi — update apply step (v1.0.6; Windows helper since
+// v1.0.60). Plain Node, no Electron APIs. main.js extracts this script
+// from the STAGED update's app.asar (fallback: installed copy) to temp
+// and spawns it detached via the app's own Electron exe with
+// ELECTRON_RUN_AS_NODE=1 — no PowerShell (the v1.0.13 PowerShell
+// helper never responded on the owner's v1.0.58 laptop: heartbeat
+// timeout, retry and click the same). Because the helper runs AS the
+// install exe, its own image/DLLs are locked: every destination file
+// is renamed aside (.update-old — Windows allows renaming a running
+// exe) BEFORE the new file copies in, with retries, so the v1.0.11
+// copy-over-locked-file loop cannot recur.
 //
 // Steps: wait for the app process to exit → back up every file that will
 // be replaced into <install>/.update-backup-<version>/ → copy the staged
@@ -72,11 +74,43 @@ function copyFileEnsured(src, dest) {
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   fs.copyFileSync(src, dest);
 }
+// v1.0.60: rename the destination aside BEFORE copying over it. The
+// helper runs as the install exe, so Muse Multi.exe / DLLs /
+// icudtl.dat / v8_context_snapshot.bin are locked by this very
+// process; a direct copy over them fails (v1.0.11 loop), but Windows
+// allows renaming a running exe. Retries cover slow handle release
+// and antivirus scans. Returns true when the copy landed.
+function copyWithRenameAside(src, dest, rel) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 10; attempt++) {
+    try {
+      if (fs.existsSync(dest)) {
+        const aside = dest + '.update-old';
+        try { fs.rmSync(aside, { force: true, recursive: true, maxRetries: 10, retryDelay: 300 }); } catch {}
+        try {
+          fs.renameSync(dest, aside);
+          if (attempt === 0) log(`renamed existing file aside: ${rel}`);
+        } catch (e) {
+          // Rename failed (still locked solid): try the plain copy
+          // anyway — it may succeed for unlocked files.
+          lastErr = e;
+        }
+      }
+      copyFileEnsured(src, dest);
+      return true;
+    } catch (e) {
+      lastErr = e;
+      sleepSync(Math.min(500 * (attempt + 1), 3000));
+    }
+  }
+  if (lastErr) throw lastErr;
+  return false;
+}
 
 function main() {
   // v1.0.17 heartbeat FIRST: main.js quits only after seeing this file.
   try { if (HEARTBEAT) fs.writeFileSync(HEARTBEAT, new Date().toISOString()); } catch {}
-  log(`apply start: version=${VERSION} staging=${STAGING} install=${INSTALL} pid=${PID} heartbeat=written`);
+  log(`apply start: version=${VERSION} staging=${STAGING} install=${INSTALL} pid=${PID} helperPid=${process.pid} heartbeat=written`);
   if (!STAGING || !INSTALL || !fs.existsSync(STAGING) || !fs.existsSync(INSTALL)) {
     log('ERROR: staging or install folder missing — nothing changed.');
     writeResult(false, 'staging or install folder missing');
@@ -126,28 +160,12 @@ function main() {
         preserved += 1;
         continue;
       }
-      // A locked file (the running exe/DLLs, antivirus scan) is renamed
-      // aside first — Windows allows renaming a running exe — then the
-      // new file copies in. Retries cover slow handle release.
-      let lastErr = null;
-      for (let attempt = 0; attempt < 10; attempt++) {
-        try { copyFileEnsured(path.join(STAGING, rel), dest); lastErr = null; break; } catch (e) {
-          lastErr = e;
-          try {
-            const aside = dest + '.update-old';
-            fs.rmSync(aside, { force: true, recursive: true, maxRetries: 10, retryDelay: 300 });
-            fs.renameSync(dest, aside);
-            log(`renamed locked file aside: ${rel}`);
-          } catch {}
-          sleepSync(500);
-        }
-      }
-      if (lastErr) throw lastErr;
+      copyWithRenameAside(path.join(STAGING, rel), dest, rel);
       copied += 1;
     }
     log(`copied ${copied} files, preserved ${preserved} user config file(s)`);
     // Verify the installed package really is the new version before
-    // declaring success (same marker check as the PowerShell path).
+    // declaring success (version marker in the installed asar).
     const asar = path.join(INSTALL, 'resources', 'app.asar');
     let markerOk = false;
     try {
@@ -161,7 +179,7 @@ function main() {
     for (const { existed, rel } of replaced) {
       const dest = path.join(INSTALL, rel);
       try {
-        if (existed) copyFileEnsured(path.join(backupDir, rel), dest);
+        if (existed) copyWithRenameAside(path.join(backupDir, rel), dest, rel);
         else fs.rmSync(dest, { force: true, recursive: true, maxRetries: 10, retryDelay: 300 });
       } catch (e2) { log(`rollback could not restore ${rel}: ${(e2 && e2.message) || e2}`); }
     }

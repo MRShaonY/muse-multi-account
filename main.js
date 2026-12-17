@@ -1189,7 +1189,7 @@ function loadEventStore() {
     eventStore = eventCounts.sanitizeStore(null, app.getVersion());
   }
   // v1.0.15: explicit apply result file written by the apply step
-  // (PowerShell on Windows, JS elsewhere) — {version, ok, error, at}.
+  // (Electron-as-Node helper since v1.0.60) — {version, ok, error, at}.
   // Consumed (deleted) here so it counts exactly once; the pending
   // marker below remains the fallback when no result was written
   // (apply never ran / old version's apply step).
@@ -7299,7 +7299,7 @@ function maybeScheduleAutoInstall() {
   // folder — banner instead, app stays open. v1.0.18: the NSIS route
   // needs no writable probe (the installer installs per-user itself,
   // which is also the migration out of a Program Files copy); only the
-  // zip/PowerShell fallback is guarded.
+  // zip/helper fallback is guarded.
   if (stagedUpdate.kind !== 'nsis'
       && !guardInstallWritable(version, stagedUpdate.asset, currentInstallDir())) return;
   autoInstallCountdownEndsAt = Date.now() + AUTO_INSTALL_DELAY_MS;
@@ -7437,10 +7437,9 @@ async function downloadUpdateInBackground(res) {
   let versionDir = path.join(base, `v${version}`);
   try {
     versionDir = updater.prepareFreshDirSync(versionDir); // v1.0.57 ENOTEMPTY-proof
-    // v1.0.18: NSIS installer first. The detached PowerShell apply
-    // never survived on the user's PC; the installer exe is spawned
-    // directly and verified alive before the app quits. Zip staging
-    // is only the fallback when the EXE asset is missing/invalid.
+    // v1.0.18: NSIS installer first, spawned directly and verified
+    // alive before the app quits. Zip staging + Electron-as-Node
+    // helper (v1.0.60, no PowerShell) is the fallback.
     let staged = null;
     let exeError = null;
     if (exeAsset) {
@@ -7714,19 +7713,34 @@ function guardInstallWritable(version, asset, installDir) {
   blockUpdateNotWritable(version, asset, installDir, probe.error);
   return false;
 }
-async function applyStagedUpdate(version, stagingRoot, installDir) {
+// v1.0.60: last route error, so installUpdate can preserve BOTH the
+// first-route and fallback-route causes in one failure message/log
+// (v1.0.58 overwrote the NSIS error with the helper error).
+let lastUpdateRouteError = null;
+async function applyStagedUpdate(version, stagingRoot, installDir, opts) {
+  const deferFailure = !!(opts && opts.deferFailure);
   recordEvent('update_install_start');
   setUpdateState({ message: `Installing v${version} — the app will close and reopen by itself…`, progress: null, status: 'applying', version });
-  logEvent('update-apply', null, `handing over to updater-apply (install=${installDir}) and quitting`);
+  logEvent('update-apply', null, `handing over to updater-apply via Electron-as-Node helper (install=${installDir}) and quitting`);
   eventStore.pendingUpdateVersion = version; // counted installed/failed next launch
   saveEventStore();
   // v1.0.15: restart actually begins here (countdown expiry or manual
   // click) — only now write the one-time resume token, so a cancelled
   // or postponed update never skips a login.
   writeResumeToken(version);
-  let prepared;
+  // v1.0.60 helper heartbeat: updater-apply.js (extracted from the
+  // staged app.asar, run by this exe with ELECTRON_RUN_AS_NODE=1 —
+  // no PowerShell) writes a heartbeat file as its first action. The
+  // app quits ONLY after seeing it. Wait is 30s (was 5s: AV/policy
+  // delayed the PowerShell helper past it on the owner's v1.0.58
+  // laptop, retry and click the same), spawn error / early exit are
+  // captured and logged, and a silent helper is killed and retried
+  // once before the route fails. No heartbeat = abort, stay open,
+  // show the failed state — never close silently.
+  const heartbeatWaitMs = Number(process.env.MUSE_MULTI_APPLY_HEARTBEAT_MS) || 30000;
+  let result;
   try {
-    prepared = updater.spawnApply({
+    result = await updater.spawnApplyWithHeartbeat({
       exePath: app.getPath('exe'),
       installDir,
       logPath: logFilePath(),
@@ -7735,40 +7749,33 @@ async function applyStagedUpdate(version, stagingRoot, installDir) {
       resultPath: path.join(app.getPath('userData'), 'update-apply-result.json'),
       stagingDir: stagingRoot,
       version,
+    }, {
+      heartbeatWaitMs,
+      log: (m) => logEvent('updater', null, m),
     });
   } catch (e) {
     deleteResumeToken();
     eventStore.pendingUpdateVersion = null;
     saveEventStore();
+    lastUpdateRouteError = (e && e.message) || String(e);
     throw e;
   }
-  // v1.0.17 apply heartbeat: the apply script writes a heartbeat file as
-  // its first action. The app quits ONLY after seeing it (max 5s). No
-  // heartbeat = the script never started (blocked/killed) — abort the
-  // update, stay open, show the failed state, instead of closing
-  // silently and never restarting (user 2026-12-14).
-  const heartbeatPath = prepared && prepared.heartbeatPath;
-  const heartbeatWaitMs = Number(process.env.MUSE_MULTI_APPLY_HEARTBEAT_MS) || 5000;
-  const deadline = Date.now() + heartbeatWaitMs;
-  let heartbeatSeen = false;
-  while (Date.now() < deadline) {
-    if (heartbeatPath && fs.existsSync(heartbeatPath)) { heartbeatSeen = true; break; }
-    await new Promise(r => setTimeout(r, 200));
-  }
-  if (!heartbeatSeen && heartbeatPath && fs.existsSync(heartbeatPath)) heartbeatSeen = true;
-  if (!heartbeatSeen) {
+  if (!result.ok) {
     deleteResumeToken();
     eventStore.pendingUpdateVersion = null;
     saveEventStore();
-    noteUpdateInstallFailure(version, 'the update helper did not respond');
-    const msg = updateFailureMessage(version, updateInstallFailure.count, updateInstallFailure.error);
-    setUpdateState({ message: msg, progress: null, status: 'install-failed', version });
-    scheduleUpdateAutoRetry('heartbeat abort');
-    logEvent('updater', null, `apply heartbeat not seen within ${Math.round(heartbeatWaitMs / 1000)}s — aborting update v${version}, app NOT quitting`);
+    lastUpdateRouteError = result.error || 'the update helper did not respond';
+    logEvent('updater', null, `apply heartbeat not seen (${result.attempts} attempt(s), ${Math.round(heartbeatWaitMs / 1000)}s wait each) — aborting update v${version}, app NOT quitting: ${lastUpdateRouteError}`);
     recordEvents(['update_fail', 'update_install_fail', 'heartbeat_abort']);
+    if (!deferFailure) {
+      noteUpdateInstallFailure(version, lastUpdateRouteError);
+      const msg = updateFailureMessage(version, updateInstallFailure.count, updateInstallFailure.error);
+      setUpdateState({ message: msg, progress: null, status: 'install-failed', version });
+      scheduleUpdateAutoRetry('heartbeat abort');
+    }
     return false;
   }
-  logEvent('updater', null, `apply heartbeat seen — quitting so v${version} can install`);
+  logEvent('updater', null, `apply heartbeat seen (attempt ${result.attempts}, helper pid ${result.prepared.childPid || 'none'}, script source: ${result.prepared.source}) — quitting so v${version} can install`);
   saveState();
   setTimeout(() => app.quit(), 600);
   return true;
@@ -7799,7 +7806,8 @@ function installInfo() {
 // written before quit so the relaunched app skips login and the next
 // launch can tell installed vs failed. Installer not started = abort,
 // stay open, plain failure — never a silent close.
-async function applyNsisUpdate(version, installerPath) {
+async function applyNsisUpdate(version, installerPath, opts) {
+  const deferFailure = !!(opts && opts.deferFailure);
   recordEvent('update_install_start');
   setUpdateState({ message: `Installing v${version} — the app will close and reopen by itself…`, progress: null, status: 'applying', version });
   logEvent('update-apply', null, `handing over to NSIS installer ${installerPath} (silent) and quitting`);
@@ -7816,17 +7824,27 @@ async function applyNsisUpdate(version, installerPath) {
   if (!/\\program files/i.test(installDir) && updater.isInstallDirWritable(installDir).ok) {
     args.push(`/D=${installDir}`);
   }
-  const waitMs = Number(process.env.MUSE_MULTI_INSTALLER_WAIT_MS) || 800;
-  const res = await updater.spawnInstaller(installerPath, { waitMs, args });
+  // v1.0.60: 5s spawn gate (was 800ms) + exit code/signal logged —
+  // an AV-slowed installer must not be declared failed before it has
+  // had a fair chance to start, and its cause must survive in the log.
+  const waitMs = Number(process.env.MUSE_MULTI_INSTALLER_WAIT_MS) || 5000;
+  const res = await updater.spawnInstaller(installerPath, {
+    waitMs, args,
+    onLog: (m) => logEvent('updater', null, m),
+  });
   if (!res.alive) {
     deleteResumeToken();
     eventStore.pendingUpdateVersion = null;
     saveEventStore();
-    noteUpdateInstallFailure(version, `the installer did not start${res.error ? `: ${res.error}` : ''}`);
-    const msg = updateFailureMessage(version, updateInstallFailure.count, updateInstallFailure.error);
-    setUpdateState({ message: msg, progress: null, status: 'install-failed', version });
-    scheduleUpdateAutoRetry('installer not started');
-    logEvent('updater', null, `NSIS installer not started for v${version} (${res.error || 'unknown'}) — aborting update, app NOT quitting`);
+    lastUpdateRouteError = `the installer did not start${res.error ? `: ${res.error}` : ''}`
+      + `${res.exitCode != null ? ` (exit code ${res.exitCode})` : ''}`;
+    logEvent('updater', null, `NSIS installer not started for v${version} (${lastUpdateRouteError}) — aborting update, app NOT quitting`);
+    if (!deferFailure) {
+      noteUpdateInstallFailure(version, lastUpdateRouteError);
+      const msg = updateFailureMessage(version, updateInstallFailure.count, updateInstallFailure.error);
+      setUpdateState({ message: msg, progress: null, status: 'install-failed', version });
+      scheduleUpdateAutoRetry('installer not started');
+    }
     recordEvents(['update_fail', 'update_install_fail']);
     return false;
   }
@@ -7867,29 +7885,34 @@ async function installUpdate() {
   }
   if (ready) {
     const firstKind = stagedUpdate.kind;
+    const fallbackKind = firstKind === 'nsis' ? 'zip' : 'nsis';
     let started = false;
+    // v1.0.60: first route failure is DEFERRED (not noted yet) so the
+    // fallback can run and, if it also fails, ONE failure message/log
+    // line preserves BOTH route causes. v1.0.58 noted the NSIS error,
+    // then the zip helper error overwrote it — the first cause was lost.
+    lastUpdateRouteError = null;
+    let firstError = null;
     try {
       if (firstKind === 'nsis' && stagedUpdate.installerPath) {
         // v1.0.18: no writable guard — the installer installs per-user
         // itself (also the migration out of Program Files/portable).
-        started = await applyNsisUpdate(version, stagedUpdate.installerPath);
+        started = await applyNsisUpdate(version, stagedUpdate.installerPath, { deferFailure: true });
       } else {
-        // Zip fallback keeps the v1.0.17 writable guard + heartbeat.
+        // Zip route keeps the v1.0.17 writable guard + heartbeat.
         if (!guardInstallWritable(version, asset, installDir)) return;
-        started = await applyStagedUpdate(version, stagedUpdate.stagingRoot, installDir);
+        started = await applyStagedUpdate(version, stagedUpdate.stagingRoot, installDir, { deferFailure: true });
       }
+      if (!started) firstError = lastUpdateRouteError || 'route did not start';
     } catch (e) {
       recordEvents(['update_fail', 'update_install_fail']);
-      noteUpdateInstallFailure(version, (e && e.message) || String(e));
-      const msg = updateFailureMessage(version, updateInstallFailure.count, updateInstallFailure.error);
-      setUpdateState({ message: msg, progress: null, status: 'install-failed', version, asset });
-      logEvent('update-failed', null, msg);
-      scheduleUpdateAutoRetry('apply exception');
+      firstError = (e && e.message) || String(e);
+      logEvent('update-failed', null, `v${version} ${firstKind} route exception: ${firstError} — trying ${fallbackKind} route`);
     }
     if (started) return;
     // v1.0.54 fallback route: the first route could not start — try
     // the other one now (fresh download) rather than looping.
-    logEvent('update-retry', null, `v${version} ${firstKind} route could not start — falling back to ${firstKind === 'nsis' ? 'zip' : 'installer'} route`);
+    logEvent('update-retry', null, `v${version} ${firstKind} route could not start (${firstError}) — falling back to ${fallbackKind} route`);
     const urls = updater.assetUrls(version);
     const base = updateStagingBase();
     let versionDir = path.join(base, `v${version}`);
@@ -7897,7 +7920,12 @@ async function installUpdate() {
       versionDir = updater.prepareFreshDirSync(versionDir); // v1.0.57: fallback never dies on ENOTEMPTY staging
       let staged = null;
       if (firstKind === 'nsis') {
-        if (!guardInstallWritable(version, urls.zipAsset, installDir)) return;
+        if (!guardInstallWritable(version, urls.zipAsset, installDir)) {
+          // Zip fallback cannot write here either: preserve both causes.
+          noteUpdateInstallFailure(version, updater.combineRouteErrors(
+            firstKind, firstError, 'zip', 'install folder is not writable'));
+          return;
+        }
         staged = await downloadZipAsset(version, urls.zipAsset, versionDir);
       } else {
         staged = await downloadInstallerAsset(version, urls.exeAsset, versionDir);
@@ -7905,17 +7933,32 @@ async function installUpdate() {
       stagedUpdate = staged;
       fs.mkdirSync(base, { recursive: true });
       fs.writeFileSync(path.join(base, 'ready.json'), JSON.stringify(stagedUpdate, null, 2));
+      lastUpdateRouteError = null;
       const ok = staged.kind === 'nsis'
-        ? await applyNsisUpdate(version, staged.installerPath)
-        : await applyStagedUpdate(version, staged.stagingRoot, installDir);
-      if (!ok) scheduleUpdateAutoRetry('fallback route failed');
+        ? await applyNsisUpdate(version, staged.installerPath, { deferFailure: true })
+        : await applyStagedUpdate(version, staged.stagingRoot, installDir, { deferFailure: true });
+      if (!ok) {
+        const combined = updater.combineRouteErrors(
+          firstKind, firstError, staged.kind, lastUpdateRouteError || 'route did not start');
+        noteUpdateInstallFailure(version, combined);
+        setUpdateState({
+          message: updateFailureMessage(version, updateInstallFailure.count, combined),
+          progress: null, status: 'install-failed', version, asset,
+        });
+        logEvent('update-failed', null, `v${version} both routes failed — ${combined}`);
+        scheduleUpdateAutoRetry('fallback route failed');
+      }
     } catch (e) {
       recordEvents(['update_fail', 'update_download_fail']);
-      noteUpdateInstallFailure(version, `fallback download/apply failed: ${(e && e.message) || e}`);
+      const combined = updater.combineRouteErrors(
+        firstKind, firstError, fallbackKind,
+        `fallback download/apply failed: ${(e && e.message) || e}`);
+      noteUpdateInstallFailure(version, combined);
       setUpdateState({
         message: updateFailureMessage(version, updateInstallFailure.count, updateInstallFailure.error),
         progress: null, status: 'install-failed', version, asset,
       });
+      logEvent('update-failed', null, `v${version} both routes failed — ${combined}`);
       scheduleUpdateAutoRetry('fallback exception');
     }
     return;
@@ -7946,8 +7989,23 @@ async function installUpdate() {
     recordEvent('update_download_success');
     fs.mkdirSync(base, { recursive: true });
     fs.writeFileSync(path.join(base, 'ready.json'), JSON.stringify(stagedUpdate, null, 2));
-    if (staged.kind === 'nsis') await applyNsisUpdate(version, staged.installerPath);
-    else await applyStagedUpdate(version, staged.stagingRoot, installDir);
+    lastUpdateRouteError = null;
+    const startedNow = staged.kind === 'nsis'
+      ? await applyNsisUpdate(version, staged.installerPath, { deferFailure: !!exeError })
+      : await applyStagedUpdate(version, staged.stagingRoot, installDir, { deferFailure: !!exeError });
+    if (!startedNow && exeError) {
+      // v1.0.60: installer download error AND helper error both kept.
+      const combined = updater.combineRouteErrors(
+        'nsis', `installer download failed: ${(exeError && exeError.message) || exeError}`,
+        staged.kind, lastUpdateRouteError || 'route did not start');
+      noteUpdateInstallFailure(version, combined);
+      setUpdateState({
+        message: updateFailureMessage(version, updateInstallFailure.count, combined),
+        progress: null, status: 'install-failed', version, asset,
+      });
+      logEvent('update-failed', null, `v${version} both routes failed — ${combined}`);
+      scheduleUpdateAutoRetry('download+apply failed');
+    }
   } catch (e) {
     recordEvents(stagedUpdate && stagedUpdate.version === version
       ? ['update_fail', 'update_install_fail']

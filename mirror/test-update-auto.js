@@ -12,7 +12,7 @@ const comp = fs.readFileSync(path.join(__dirname, '..', 'companion.js'), 'utf8')
 const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
 
 (async () => {
-  await t('version 1.0.59', async () => assert.strictEqual(pkg.version, '1.0.59'));
+  await t('version 1.0.60', async () => assert.strictEqual(pkg.version, '1.0.60'));
   await t('periodic check every 5 min, env override kept', async () => {
     assert.ok(main.includes('MUSE_MULTI_UPDATE_CHECK_MS) || 5 * 60 * 1000'), '5min interval');
     assert.ok(main.includes("'periodic 5 min'"), 'periodic reason');
@@ -189,7 +189,168 @@ const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'
     const upd = fs.readFileSync(path.join(__dirname, '..', 'updater.js'), 'utf8');
     assert.ok(upd.includes('maxRetries: 10, retryDelay: 300'));
     assert.ok(upd.includes('.stale-'));
-    assert.ok(upd.includes('IsReadOnly = $false'), 'PS apply clears readonly + rename aside');
+    assert.ok(upd.includes('removeTreeRobustSync'), 'robust staging removal');
+  });
+
+
+  // v1.0.60 helper fix (owner v1.0.58: "update helper did not respond",
+  // retry/click same; NSIS cause overwritten). Inert fixtures only.
+  const upd60 = fs.readFileSync(path.join(__dirname, '..', 'updater.js'), 'utf8');
+  const apply60 = fs.readFileSync(path.join(__dirname, '..', 'updater-apply.js'), 'utf8');
+  await t('v1.0.60 win32 prepare is PowerShell-free Electron-as-Node', async () => {
+    const dir = fs.mkdtempSync(path.join(os57.tmpdir(), 'mm60prep-'));
+    const exe = path.join(dir, 'Muse Multi.exe');
+    fs.writeFileSync(exe, 'MZ');
+    const staging = path.join(dir, 'staging');
+    fs.mkdirSync(staging, { recursive: true });
+    const prep = updater57.prepareApply({
+      platform: 'win32', exePath: exe, installDir: dir, stagingDir: staging,
+      pid: 4242, version: '1.0.60', logPath: path.join(dir, 'u.log'),
+      resultPath: path.join(dir, 'r.json'),
+    });
+    assert.strictEqual(prep.kind, 'electron-node');
+    assert.strictEqual(prep.command, exe, 'helper runs via the app exe');
+    assert.strictEqual(prep.env.ELECTRON_RUN_AS_NODE, '1');
+    assert.ok(prep.args[0].endsWith('updater-apply.js'), prep.args[0]);
+    assert.ok(!JSON.stringify(prep.args).toLowerCase().includes('powershell'), 'no powershell in args');
+    assert.ok(!prep.command.toLowerCase().includes('powershell'));
+    assert.strictEqual(prep.source, 'installed', 'no staged asar -> installed script');
+    assert.ok(fs.existsSync(prep.scriptPath));
+    assert.ok(!upd60.includes('buildPowerShellApplyScript'), 'PS generator removed');
+    assert.ok(!upd60.includes("command: 'powershell.exe'"), 'no PS spawn');
+    updater57.removeTreeRobustSync(dir);
+  });
+  await t('v1.0.60 staged updater-apply.js extracted from app.asar + validated', async () => {
+    const dir = fs.mkdtempSync(path.join(os57.tmpdir(), 'mm60asar-'));
+    const staging = path.join(dir, 'staging');
+    fs.mkdirSync(path.join(staging, 'resources'), { recursive: true });
+    const script = "// staged-marker-60\n// heartbeat apply start\n";
+    const header = JSON.stringify({ files: { 'updater-apply.js': { size: Buffer.byteLength(script), offset: '0' } } });
+    const headerBuf = Buffer.from(header, 'utf8');
+    const padded = Buffer.alloc(Math.ceil(headerBuf.length / 4) * 4);
+    headerBuf.copy(padded);
+    const asar = Buffer.alloc(16 + padded.length + Buffer.byteLength(script));
+    asar.writeUInt32LE(4, 0);
+    asar.writeUInt32LE(8 + padded.length, 4); // headerSize
+    asar.writeUInt32LE(4 + padded.length, 8);
+    asar.writeUInt32LE(headerBuf.length, 12);
+    padded.copy(asar, 16);
+    Buffer.from(script).copy(asar, 16 + padded.length);
+    fs.writeFileSync(path.join(staging, 'resources', 'app.asar'), asar);
+    const exe = path.join(dir, 'Muse Multi.exe'); fs.writeFileSync(exe, 'MZ');
+    const prep = updater57.prepareApply({
+      platform: 'win32', exePath: exe, installDir: dir, stagingDir: staging,
+      pid: 1, version: '1.0.60', logPath: path.join(dir, 'u.log'),
+    });
+    assert.strictEqual(prep.source, 'staged');
+    assert.ok(fs.readFileSync(prep.scriptPath, 'utf8').includes('staged-marker-60'));
+    // Corrupt staged script (no heartbeat contract) -> installed fallback.
+    assert.strictEqual(updater57.isUsableApplyScript(Buffer.from('garbage')), false);
+    assert.strictEqual(updater57.isUsableApplyScript(Buffer.from(script)), true);
+    updater57.removeTreeRobustSync(dir);
+  });
+  await t('v1.0.60 delayed heartbeat (>old 5s pattern scaled) still succeeds', async () => {
+    const dir = fs.mkdtempSync(path.join(os57.tmpdir(), 'mm60hb-'));
+    const script = path.join(dir, 'slow-helper.js');
+    fs.writeFileSync(script, `
+      const fs=require('fs'); const a=process.argv;
+      const hb=a[a.indexOf('--heartbeat')+1];
+      setTimeout(()=>fs.writeFileSync(hb,new Date().toISOString()),1200);
+      setTimeout(()=>{},3000);`);
+    const t0 = Date.now();
+    const res = await updater57.spawnApplyWithHeartbeat({
+      exePath: process.execPath, installDir: dir, stagingDir: dir, pid: 999999,
+      version: '1.0.60', logPath: path.join(dir, 'u.log'),
+      runnerCommand: process.execPath, applyScriptPath: script,
+    }, { heartbeatWaitMs: 5000, pollMs: 100 });
+    assert.strictEqual(res.ok, true, JSON.stringify(res.error));
+    assert.ok(Date.now() - t0 >= 1100, 'waited for delayed heartbeat');
+    assert.strictEqual(res.attempts, 1);
+    if (res.prepared.child) res.prepared.child.kill();
+    updater57.removeTreeRobustSync(dir);
+  });
+  await t('v1.0.60 spawn error captured, logged, fails fast + retried once', async () => {
+    const dir = fs.mkdtempSync(path.join(os57.tmpdir(), 'mm60spawn-'));
+    const logPath = path.join(dir, 'u.log');
+    const t0 = Date.now();
+    const res = await updater57.spawnApplyWithHeartbeat({
+      exePath: '/nonexistent/Muse Multi.exe', installDir: dir, stagingDir: dir,
+      pid: 999999, version: '1.0.60', logPath,
+      runnerCommand: '/nonexistent/mm-helper-binary',
+    }, { heartbeatWaitMs: 30000, pollMs: 50 });
+    assert.strictEqual(res.ok, false);
+    assert.strictEqual(res.attempts, 2, 'retried once');
+    assert.ok(Date.now() - t0 < 10000, 'spawn error fails fast, no 30s burn x2');
+    assert.ok(/could not start/.test(res.error), res.error);
+    assert.ok(/attempt 1/.test(res.error) && /attempt 2/.test(res.error), 'both attempts named');
+    const log = fs.readFileSync(logPath, 'utf8');
+    assert.ok(/spawn error|spawn failed/.test(log), 'spawn error in log');
+    updater57.removeTreeRobustSync(dir);
+  });
+  await t('v1.0.60 helper exit-before-heartbeat: exit code captured + retry succeeds', async () => {
+    const dir = fs.mkdtempSync(path.join(os57.tmpdir(), 'mm60retry-'));
+    const bad = path.join(dir, 'bad.js');
+    fs.writeFileSync(bad, 'process.exit(3);');
+    const good = path.join(dir, 'good.js');
+    fs.writeFileSync(good, `
+      const fs=require('fs'); const a=process.argv;
+      fs.writeFileSync(a[a.indexOf('--heartbeat')+1],'ok');
+      setTimeout(()=>{},2000);`);
+    let calls = 0;
+    const res = await updater57.spawnApplyWithHeartbeat({
+      exePath: process.execPath, installDir: dir, stagingDir: dir, pid: 999999,
+      version: '1.0.60', logPath: path.join(dir, 'u.log'),
+    }, {
+      heartbeatWaitMs: 5000, pollMs: 50,
+      spawnApplyFn: (opts) => updater57.spawnApply({
+        ...opts, runnerCommand: process.execPath,
+        applyScriptPath: (++calls === 1 ? bad : good),
+      }),
+    });
+    assert.strictEqual(res.ok, true, res.error || '');
+    assert.strictEqual(res.attempts, 2);
+    assert.strictEqual(calls, 2);
+    const log = fs.readFileSync(path.join(dir, 'u.log'), 'utf8');
+    assert.ok(/exited \(code 3/.test(log), 'exit code logged: ' + log);
+    if (res.prepared.child) res.prepared.child.kill();
+    updater57.removeTreeRobustSync(dir);
+  });
+  await t('v1.0.60 main wiring: 30s heartbeat, NSIS 5s wait, both route errors kept', async () => {
+    assert.ok(main.includes('MUSE_MULTI_APPLY_HEARTBEAT_MS) || 30000'), '30s heartbeat wait');
+    assert.ok(!main.includes('MUSE_MULTI_APPLY_HEARTBEAT_MS) || 5000'), 'old 5s wait gone');
+    assert.ok(main.includes('MUSE_MULTI_INSTALLER_WAIT_MS) || 5000'), 'NSIS 5s spawn gate');
+    assert.ok(!main.includes('MUSE_MULTI_INSTALLER_WAIT_MS) || 800'), 'old 800ms gate gone');
+    assert.ok(main.includes('spawnApplyWithHeartbeat'), 'retry-once helper');
+    assert.ok(main.includes('deferFailure: true'), 'first route deferred');
+    assert.ok((main.match(/combineRouteErrors/g) || []).length >= 3, 'both causes combined');
+    assert.ok(main.includes('both routes failed'), 'combined failure logged');
+    const combined = updater57.combineRouteErrors('nsis', 'installer exited (code 2)', 'zip', 'helper did not respond');
+    assert.ok(combined.includes('nsis route failed: installer exited (code 2)'));
+    assert.ok(combined.includes('zip route failed: helper did not respond'));
+  });
+  await t('v1.0.60 NSIS spawn: exit code + spawn error logged via onLog', async () => {
+    const logs = [];
+    const badScript = path.join(os57.tmpdir(), 'mm-fake-installer-bad60.sh');
+    fs.writeFileSync(badScript, '#!/bin/sh\nexit 7\n', { mode: 0o755 });
+    process.env.MUSE_MULTI_INSTALLER_CMD = badScript;
+    const r1 = await updater57.spawnInstaller('/tmp/fake.exe', { waitMs: 3000, onLog: (m) => logs.push(m) });
+    assert.strictEqual(r1.alive, false);
+    assert.strictEqual(r1.exitCode, 7);
+    assert.ok(/code 7/.test(r1.error), r1.error);
+    assert.ok(logs.some(l => /exited \(code 7/.test(l)), 'exit logged: ' + logs.join(' | '));
+    delete process.env.MUSE_MULTI_INSTALLER_CMD;
+    const logs2 = [];
+    const r2 = await updater57.spawnInstaller('/nonexistent/Muse-Multi-Setup-1.0.60.exe',
+      { waitMs: 3000, onLog: (m) => logs2.push(m) });
+    assert.strictEqual(r2.alive, false);
+    assert.ok(r2.error, 'spawn error returned');
+    assert.ok(logs2.some(l => /spawn error|spawn failed/.test(l)), 'spawn error logged');
+  });
+  await t('v1.0.60 apply script renames locked dest aside before copy', async () => {
+    assert.ok(apply60.includes('copyWithRenameAside'), 'rename-aside copy');
+    assert.ok(apply60.includes("dest + '.update-old'"));
+    assert.ok(!apply60.includes('powershell.exe'), 'no PS in helper');
+    assert.ok(apply60.includes('heartbeat'), 'heartbeat contract kept');
   });
 
   console.log(`\ntest-update-auto: ${pass} pass, ${fail} fail`);

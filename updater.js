@@ -21,8 +21,9 @@
 //   4. hand over to a detached apply step that waits for the app to
 //      exit, backs up the current files, copies the new ones over,
 //      restores from backup on any failure, and relaunches the app.
-//      On Windows that step is a generated PowerShell script in temp
-//      (v1.0.13); elsewhere it is updater-apply.js run as plain Node.
+//      That step is updater-apply.js run by the app's own Electron
+//      exe with ELECTRON_RUN_AS_NODE=1 (v1.0.60; the v1.0.13
+//      PowerShell helper never responded on the owner's laptop).
 // userData (Muse logins, settings, login gate) is never touched, and an
 // existing firebase-config.json / accounts.json beside the exe is
 // preserved (the release zip ships placeholders/defaults for those).
@@ -85,8 +86,8 @@ function pickAsset(release) {
 // child from temp is exactly what AV/policy/job-objects kill. The
 // release's NSIS installer exe is a normal installer binary — spawn IT
 // detached, verify it is alive, then quit; it overwrites the per-user
-// install and relaunches (runAfterFinish). Zip+PowerShell remains only
-// as fallback when no EXE asset exists.
+// install and relaunches (runAfterFinish). The zip + Electron-as-Node
+// helper (v1.0.60) remains the fallback when the EXE route fails.
 function pickExeAsset(release) {
   const assets = (release && release.assets) || [];
   const version = String((release && release.tag_name) || '').replace(/^v/i, '');
@@ -348,39 +349,35 @@ function findStagingRoot(stagingDir) {
 }
 
 // ------------------------------------------------------------------
-// Apply step (v1.0.13 fix — the update-apply loop).
+// Apply step (v1.0.60 — PowerShell helper removed).
 //
-// ROOT CAUSE (user's real log, 2026-12-14, three failed applies
-// v1.0.11 -> v1.0.12): the apply step ran AS the install exe
-// (ELECTRON_RUN_AS_NODE, runner = exePath in place), so the apply
-// process itself held Muse Multi.exe / icudtl.dat /
-// v8_context_snapshot.bin open and mapped. Copying over those files
-// failed ("UNKNOWN: unknown error, copyfile ...icudtl.dat"), rollback
-// could not restore them either (EBUSY), the old version relaunched,
-// the staged update was still "ready", and the user looped forever.
+// Owner laptop on v1.0.58: update to v1.0.59 failed with "the update
+// helper did not respond", retry and Update click the same. The zip
+// fallback helper was a generated PowerShell script
+// (powershell.exe -ExecutionPolicy Bypass -File apply-update.ps1 in
+// temp) and main.js waited only 5s for its heartbeat. A
+// powershell.exe child from temp is exactly what AV / execution
+// policy / slow first-start scanning blocks or delays past 5s, and
+// the spawn error/exit was never captured, so the failure carried no
+// cause. The NSIS route had apparently already failed first (800ms
+// spawn gate) and its error was overwritten by the helper error.
 //
-// FIX: on Windows the apply step is a generated PowerShell script in
-// temp, run detached via powershell.exe. No process from the install
-// folder exists while files are copied. The script waits for the app
-// pid to exit, backs up, renames each destination aside before
-// copying (retries with backoff), preserves firebase-config.json +
-// accounts.json beside the exe, verifies the installed app.asar
-// version marker, rolls back on any failure, relaunches, and logs
-// every step to muse-multi.log with the [updater] prefix.
-// Non-Windows (and the VM tests) keep the JS updater-apply.js path.
+// FIX: the helper is now updater-apply.js run by the app's own
+// Electron exe with ELECTRON_RUN_AS_NODE=1 — no PowerShell anywhere
+// in the apply path. The script copy is extracted from the STAGED
+// update's resources/app.asar when available (validated: heartbeat
+// marker + parses as JS), so an apply fix takes effect on the very
+// update that carries it; any failure falls back to the installed
+// copy. main.js waits 30s for the heartbeat, spawn error / early
+// exit are captured and logged, and a helper that never heartbeats
+// is killed and retried ONCE before the route is declared failed.
 //
-// STAGED LOGIC FIRST: the apply logic is read from the STAGED
-// update's resources/app.asar when available (updater.js generator on
-// Windows, updater-apply.js elsewhere), so a future apply fix takes
-// effect on the very update that carries it instead of one version
-// later. Any failure falls back to the installed copy.
-function psQuote(value) {
-  return "'" + String(value == null ? '' : value).replace(/'/g, "''") + "'";
-}
-
-// Minimal asar reader: extract one file's bytes from an .asar archive
-// (header JSON at offset 16; file data after 8 + headerSize). Returns
-// a Buffer or null. Used to read the staged update's apply logic.
+// Running as the install exe: the helper process holds its own exe
+// image open, so updater-apply.js renames every destination file
+// aside (.update-old, which Windows allows even for a running exe)
+// BEFORE copying the new file in, with retries — the v1.0.11 copy-
+// over-locked-file loop cannot recur. userData is never touched and
+// firebase-config.json / accounts.json beside the exe are preserved.
 function extractAsarFile(asarPath, innerPath) {
   const prevNoAsar = process.noAsar;
   process.noAsar = true;
@@ -402,292 +399,63 @@ function extractAsarFile(asarPath, innerPath) {
   } catch { return null; } finally { process.noAsar = prevNoAsar; }
 }
 
-// Generate the Windows PowerShell apply script. Pure string building
-// (unit-testable on the VM; real Windows copy/rename behaviour is
-// only proven on the user's PC). ASCII only, so PowerShell 5.1 reads
-// it correctly without a BOM. All paths are embedded single-quoted
-// (apostrophes doubled) and used with -LiteralPath.
-function buildPowerShellApplyScript(opts) {
-  const o = opts || {};
-  const lines = [
-    '# Muse Multi update apply (generated by updater.js) - runs under',
-    '# powershell.exe from temp, never from the install folder, so no',
-    '# install file is held open while the new version copies over.',
-    "$ErrorActionPreference = 'Stop'",
-    'Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue',
-    `$PidToWait = ${Number(o.pid) || 0}`,
-    `$Staging = ${psQuote(o.stagingDir)}`,
-    `$Install = ${psQuote(o.installDir)}`,
-    `$Version = ${psQuote(o.version || 'new')}`,
-    `$LogPath = ${psQuote(o.logPath)}`,
-    `$ResultPath = ${psQuote(o.resultPath)}`,
-    `$HeartbeatPath = ${psQuote(o.heartbeatPath)}`,
-    `$RelaunchExe = ${psQuote(o.exePath)}`,
-    `$RelaunchCmd = ${psQuote(o.relaunchCmd)}`,
-    "$Preserve = @('firebase-config.json', 'accounts.json')",
-    'if ($Staging.Length -gt 3) { $Staging = $Staging.TrimEnd([char[]]@(92, 47)) }',
-    'if ($Install.Length -gt 3) { $Install = $Install.TrimEnd([char[]]@(92, 47)) }',
-    '$script:LastCopyError = \'\'',
-    'function Log([string]$Msg) {',
-    '  $line = (Get-Date).ToUniversalTime().ToString(\'yyyy-MM-ddTHH:mm:ss.fff"Z"\') + \' [updater] \' + $Msg',
-    '  try { [IO.File]::AppendAllText($LogPath, $line + "`r`n", (New-Object Text.UTF8Encoding($false))) } catch {}',
-    '  Write-Host $line',
-    '}',
-    'function Ensure-Dir([string]$Dir) {',
-    '  if ($Dir -and -not (Test-Path -LiteralPath $Dir)) { [void][IO.Directory]::CreateDirectory($Dir) }',
-    '}',
-    '# v1.0.15 explicit result file: next launch reads {version, ok,',
-    '# error, at} for the install-failed state instead of guessing.',
-    'function Write-Result([bool]$Ok, [string]$Err) {',
-    '  if (-not $ResultPath) { return }',
-    '  try {',
-    '    Ensure-Dir ([IO.Path]::GetDirectoryName($ResultPath))',
-    '    $obj = [ordered]@{ version = $Version; ok = $Ok; error = $Err; at = (Get-Date).ToUniversalTime().ToString(\'yyyy-MM-ddTHH:mm:ss.fff"Z"\') }',
-    '    $json = $obj | ConvertTo-Json -Compress',
-    '    [IO.File]::WriteAllText($ResultPath, $json, (New-Object Text.UTF8Encoding($false)))',
-    '  } catch { Log "could not write apply result file: $($_.Exception.Message)" }',
-    '}',
-    '# v1.0.57: non-empty/locked dirs (ENOTEMPTY on the JS side) - clear',
-    '# read-only flags, retry, then rename aside so the path is free.',
-    'function Remove-WithRetry([string]$Path) {',
-    '  for ($i = 0; $i -lt 10; $i++) {',
-    '    try {',
-    '      if (Test-Path -LiteralPath $Path) {',
-    '        try { Get-ChildItem -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { try { $_.IsReadOnly = $false } catch {} } } catch {}',
-    '        Remove-Item -LiteralPath $Path -Force -Recurse -ErrorAction Stop',
-    '      }',
-    '      if (-not (Test-Path -LiteralPath $Path)) { return $true }',
-    '    } catch { Start-Sleep -Milliseconds (300 * ($i + 1)) }',
-    '  }',
-    '  try {',
-    '    $aside = $Path + \'.stale-\' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()',
-    '    Rename-Item -LiteralPath $Path -NewName ([IO.Path]::GetFileName($aside)) -Force -ErrorAction Stop',
-    '    Log "moved locked folder aside: $Path -> $aside"',
-    '    return $true',
-    '  } catch { return $false }',
-    '}',
-    '# Rename a destination file aside before replacing it (Windows allows',
-    '# renaming even a locked exe/DLL); retries cover slow handle release.',
-    'function Rename-Aside([string]$Dest) {',
-    '  if (-not (Test-Path -LiteralPath $Dest)) { return $true }',
-    "  $aside = $Dest + '.update-old'",
-    '  [void](Remove-WithRetry $aside)',
-    '  for ($i = 0; $i -lt 10; $i++) {',
-    '    try {',
-    '      Rename-Item -LiteralPath $Dest -NewName ([IO.Path]::GetFileName($aside)) -Force -ErrorAction Stop',
-    '      Log "renamed locked file aside: $Dest"',
-    '      return $true',
-    '    } catch { Start-Sleep -Milliseconds (300 * ($i + 1)) }',
-    '  }',
-    '  return $false',
-    '}',
-    'function Copy-WithRetry([string]$Src, [string]$Dest) {',
-    '  Ensure-Dir ([IO.Path]::GetDirectoryName($Dest))',
-    '  for ($i = 0; $i -lt 10; $i++) {',
-    '    try {',
-    '      if (Test-Path -LiteralPath $Dest) {',
-    '        if (-not (Rename-Aside $Dest)) { throw "could not rename aside: $Dest" }',
-    '      }',
-    '      Copy-Item -LiteralPath $Src -Destination $Dest -Force -ErrorAction Stop',
-    '      return $true',
-    '    } catch {',
-    '      $script:LastCopyError = $_.Exception.Message',
-    '      Start-Sleep -Milliseconds ([Math]::Min(500 * ($i + 1), 3000))',
-    '    }',
-    '  }',
-    '  return $false',
-    '}',
-    'function Relaunch {',
-    '  try {',
-    '    if ($RelaunchCmd) {',
-    "      Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', $RelaunchCmd -WindowStyle Hidden",
-    '      Log "relaunched via command: $RelaunchCmd"',
-    '    } elseif ($RelaunchExe) {',
-    '      Start-Process -FilePath $RelaunchExe -WorkingDirectory $Install',
-    '      Log "relaunched $RelaunchExe"',
-    '    }',
-    '  } catch { Log "relaunch failed: $($_.Exception.Message) - start Muse Multi manually" }',
-    '}',
-    '# Any unhandled error: log it, write the result file, relaunch the',
-    '# previous version, never leave the user with no app running.',
-    'trap {',
-    '  $trapMsg = $_.Exception.Message',
-    '  Log "ERROR (trap): $trapMsg"',
-    '  Write-Result $false $trapMsg',
-    '  Relaunch',
-    '  exit 1',
-    '}',
-    '# v1.0.17 heartbeat: FIRST action — main.js quits only after seeing',
-    '# this file; no heartbeat in 5s means this script never started and',
-    '# the app stays open instead of closing silently.',
-    'try { if ($HeartbeatPath) { [IO.File]::WriteAllText($HeartbeatPath, (Get-Date).ToUniversalTime().ToString(\'o\')) } } catch {}',
-    'Log "apply start (powershell): version=$Version staging=$Staging install=$Install pid=$PidToWait heartbeat=written"',
-    'if (-not (Test-Path -LiteralPath $Staging) -or -not (Test-Path -LiteralPath $Install)) {',
-    "  Log 'ERROR: staging or install folder missing - nothing changed.'",
-    "  Write-Result $false 'staging or install folder missing'",
-    '  Relaunch',
-    '  exit 1',
-    '}',
-    '# Wait for the app to exit (max ~60s) so its files unlock.',
-    '# Pid 0 / missing pid: Get-Process -Id 0 is the System process and',
-    '# would wait forever - skip the wait instead.',
-    'if ($PidToWait -gt 0) {',
-    '  $deadline = (Get-Date).AddSeconds(60)',
-    '  while ((Get-Date) -lt $deadline) {',
-    '    if (-not (Get-Process -Id $PidToWait -ErrorAction SilentlyContinue)) { break }',
-    '    Start-Sleep -Milliseconds 400',
-    '  }',
-    '  if (Get-Process -Id $PidToWait -ErrorAction SilentlyContinue) {',
-    "    Log 'ERROR: app did not exit within 60s - update not applied, nothing changed.'",
-    "    Write-Result $false 'app did not exit within 60s'",
-    '    exit 1',
-    '  }',
-    '} else { Log \'no app pid given - skipping exit wait\' }',
-    'Start-Sleep -Milliseconds 600',
-    '$files = @(Get-ChildItem -LiteralPath $Staging -Recurse -File -Force | ForEach-Object { $_.FullName.Substring($Staging.Length).TrimStart([char[]]@(92, 47)) })',
-    'if ($files.Count -eq 0) {',
-    "  Log 'ERROR: staging folder is empty - nothing changed.'",
-    "  Write-Result $false 'staging folder is empty'",
-    '  Relaunch',
-    '  exit 1',
-    '}',
-    "$backupDir = Join-Path $Install ('.update-backup-' + $Version)",
-    '$replaced = @()',
-    '$failed = $null',
-    'try {',
-    '  [void](Remove-WithRetry $backupDir)',
-    '  foreach ($rel in $files) {',
-    '    $dest = Join-Path $Install $rel',
-    '    $existed = Test-Path -LiteralPath $dest',
-    '    if ($existed) {',
-    '      if (-not (Copy-WithRetry $dest (Join-Path $backupDir $rel))) { throw "backup failed: $rel ($script:LastCopyError)" }',
-    '    }',
-    '    $replaced += [pscustomobject]@{ Rel = $rel; Existed = $existed }',
-    '  }',
-    '  Log "backed up $(@($replaced | Where-Object { $_.Existed }).Count) existing files to $backupDir"',
-    '  $copied = 0',
-    '  $preserved = 0',
-    '  foreach ($rel in $files) {',
-    '    $dest = Join-Path $Install $rel',
-    '    $dirPart = [IO.Path]::GetDirectoryName($rel)',
-    '    $isRoot = (-not $dirPart)',
-    '    if ($isRoot -and ($Preserve -contains [IO.Path]::GetFileName($rel)) -and (Test-Path -LiteralPath $dest)) {',
-    '      $preserved += 1',
-    '      continue',
-    '    }',
-    '    if (-not (Copy-WithRetry (Join-Path $Staging $rel) $dest)) { throw "copy failed: $rel ($script:LastCopyError)" }',
-    '    $copied += 1',
-    '  }',
-    '  Log "copied $copied files, preserved $preserved user config file(s)"',
-    '  # Verify the installed package really is the new version.',
-    "  $asar = Join-Path $Install 'resources\\app.asar'",
-    '  $markerOk = $false',
-    '  if (Test-Path -LiteralPath $asar) {',
-    '    $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($asar))',
-    '    if ($text.Contains(\'"version": "\' + $Version + \'"\') -or $text.Contains(\'"version":"\' + $Version + \'"\')) { $markerOk = $true }',
-    '  }',
-    '  if (-not $markerOk) { throw "installed app.asar does not carry the v$Version version marker" }',
-    '  Log "verified installed version marker v$Version"',
-    '} catch { $failed = $_.Exception.Message }',
-    'if ($failed) {',
-    '  Log "ERROR during copy: $failed - rolling back from backup"',
-    '  foreach ($r in $replaced) {',
-    '    $dest = Join-Path $Install $r.Rel',
-    '    try {',
-    '      if ($r.Existed) {',
-    '        if (-not (Copy-WithRetry (Join-Path $backupDir $r.Rel) $dest)) { Log "rollback could not restore $($r.Rel): $script:LastCopyError" }',
-    '      } else { [void](Remove-WithRetry $dest) }',
-    '    } catch { Log "rollback could not restore $($r.Rel): $($_.Exception.Message)" }',
-    '  }',
-    "  Log 'rollback done - previous version restored'",
-    '  Write-Result $false $failed',
-    '  Relaunch',
-    '  exit 1',
-    '}',
-    '# Best-effort cleanup of renamed-aside leftovers (startup cleanup in',
-    '# the app catches anything still locked here).',
-    'foreach ($rel in $files) {',
-    "  $aside = (Join-Path $Install $rel) + '.update-old'",
-    '  if (Test-Path -LiteralPath $aside) { [void](Remove-WithRetry $aside) }',
-    '}',
-    'Log "update to v$Version applied OK (backup kept at $backupDir)"',
-    "  Write-Result $true ''",
-    'Relaunch',
-    'exit 0',
-    '',
-  ];
-  return lines.join('\r\n');
+// A staged updater-apply.js is only trusted when it carries the
+// heartbeat contract and parses — a truncated/corrupt extraction
+// falls back to the installed copy instead of spawning a dead helper.
+function isUsableApplyScript(buf) {
+  if (!buf || !buf.length) return false;
+  const text = buf.toString('utf8');
+  if (!text.includes('heartbeat') || !text.includes('apply start')) return false;
+  try { new (require('vm').Script)(text); return true; } catch { return false; }
 }
 
 // Prepare the detached apply step without spawning it (testable).
-// Returns { kind, command, args, env, scriptPath, source, tmp, logPath }
-// where source is 'staged' when the apply logic came from the staged
-// update's app.asar, else 'installed'.
+// Returns { kind, command, args, env, scriptPath, heartbeatPath,
+// source, tmp, logPath } where source is 'staged' when the apply
+// script came from the staged update's app.asar, else 'installed'.
+// Test hooks: opts.platform, opts.runnerCommand, opts.applyScriptPath.
 function prepareApply(opts) {
-  const { exePath, installDir, logPath, pid, relaunchCmd, resultPath, stagingDir, version } = opts || {};
-  const platform = (opts && opts.platform) || process.platform;
+  const o = opts || {};
+  const { exePath, installDir, logPath, pid, relaunchCmd, resultPath, stagingDir, version } = o;
+  const platform = o.platform || process.platform;
   const tmp = fs.mkdtempSync(path.join(require('os').tmpdir(), 'muse-multi-update-'));
   const log = logPath || path.join(tmp, 'update.log');
-  const heartbeatPath = path.join(tmp, 'apply-heartbeat.txt'); // v1.0.17
+  const heartbeatPath = path.join(tmp, 'apply-heartbeat.txt');
   const asarPath = stagingDir ? path.join(stagingDir, 'resources', 'app.asar') : null;
 
-  if (platform === 'win32') {
-    // Prefer the staged version's script generator so apply fixes take
-    // effect on the update that carries them. The staged updater.js is
-    // our own release code (staging already validated: exe + asar
-    // version marker); it only requires Node builtins. Any failure
-    // (old staging without the generator, unreadable asar) falls back
-    // to the installed generator.
-    let generator = buildPowerShellApplyScript;
-    let source = 'installed';
-    try {
-      const buf = asarPath ? extractAsarFile(asarPath, 'updater.js') : null;
-      if (buf) {
-        const stagedPath = path.join(tmp, 'updater-staged.js');
-        fs.writeFileSync(stagedPath, buf);
-        const staged = require(stagedPath);
-        if (staged && typeof staged.buildPowerShellApplyScript === 'function') {
-          const probe = staged.buildPowerShellApplyScript({
-            exePath, heartbeatPath, installDir, logPath: log, pid, relaunchCmd, resultPath, stagingDir, version,
-          });
-          // v1.0.17: staged generator must also write the heartbeat, else
-          // fall back to the installed generator (which does).
-          if (typeof probe === 'string' && probe.includes('apply start (powershell)')
-              && probe.includes('HeartbeatPath')) {
-            generator = () => probe;
-            source = 'staged';
-          }
-        }
-      }
-    } catch { /* fall back to installed generator */ }
-    const scriptPath = path.join(tmp, 'apply-update.ps1');
-    fs.writeFileSync(scriptPath, generator({
-      exePath, heartbeatPath, installDir, logPath: log, pid, relaunchCmd, resultPath, stagingDir, version,
-    }));
-    const env = { ...process.env };
-    delete env.ELECTRON_RUN_AS_NODE;
-    return {
-      args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
-      command: 'powershell.exe', env, heartbeatPath, kind: 'powershell', logPath: log,
-      scriptPath, source, tmp,
-    };
-  }
-
-  // Non-Windows: JS apply step, staged copy preferred.
   let applyCopy = path.join(tmp, 'updater-apply.js');
   let source = 'installed';
   let wrote = false;
-  try {
-    const buf = asarPath ? extractAsarFile(asarPath, 'updater-apply.js') : null;
-    if (buf && buf.length) { fs.writeFileSync(applyCopy, buf); wrote = true; source = 'staged'; }
-  } catch { /* fall back below */ }
-  if (!wrote) fs.copyFileSync(path.join(__dirname, 'updater-apply.js'), applyCopy);
-  let runner = process.execPath;
-  const env = { ...process.env };
-  if (exePath && fs.existsSync(exePath) && process.versions.electron) {
-    runner = exePath;
-    env.ELECTRON_RUN_AS_NODE = '1';
+  if (o.applyScriptPath) { // VM test hook: explicit helper script
+    applyCopy = o.applyScriptPath;
+    source = 'override';
+    wrote = true;
+  } else {
+    try {
+      const buf = asarPath ? extractAsarFile(asarPath, 'updater-apply.js') : null;
+      if (isUsableApplyScript(buf)) {
+        fs.writeFileSync(applyCopy, buf);
+        wrote = true;
+        source = 'staged';
+      }
+    } catch { /* fall back below */ }
+    if (!wrote) fs.copyFileSync(path.join(__dirname, 'updater-apply.js'), applyCopy);
   }
+
+  // Windows: the app's own Electron exe as plain Node. Never
+  // powershell.exe (v1.0.60). Elsewhere (VM tests / dev): if we are
+  // running inside Electron use the exe the same way, else node.
+  let runner = o.runnerCommand || null;
+  const env = { ...process.env };
+  if (!runner) {
+    if (platform === 'win32' && exePath) runner = exePath;
+    else if (exePath && fs.existsSync(exePath) && process.versions.electron) runner = exePath;
+    else runner = process.execPath;
+  }
+  if (exePath && runner === exePath) env.ELECTRON_RUN_AS_NODE = '1';
+  else if (platform === 'win32' && !o.runnerCommand) env.ELECTRON_RUN_AS_NODE = '1';
+  else delete env.ELECTRON_RUN_AS_NODE;
+
   const args = [applyCopy,
     '--pid', String(pid),
     '--staging', stagingDir,
@@ -695,33 +463,136 @@ function prepareApply(opts) {
     '--version', String(version || ''),
     '--log', log];
   if (resultPath) args.push('--result', resultPath);
-  args.push('--heartbeat', heartbeatPath); // v1.0.17
+  args.push('--heartbeat', heartbeatPath);
   if (relaunchCmd) args.push('--relaunch-cmd', relaunchCmd);
   else if (exePath) args.push('--relaunch', exePath);
-  return { args, command: runner, env, heartbeatPath, kind: 'node', logPath: log, scriptPath: applyCopy, source, tmp };
+  return {
+    args, command: runner, env, heartbeatPath,
+    kind: platform === 'win32' ? 'electron-node' : 'node',
+    logPath: log, platform, scriptPath: applyCopy, source, tmp,
+  };
 }
 
-// Spawn the detached apply step and return; the caller then quits the app.
+function appendApplyLog(logPath, msg) {
+  try {
+    fs.appendFileSync(logPath, `${new Date().toISOString()} [updater] ${msg}\n`);
+  } catch {}
+}
+
+// Spawn the detached apply helper. Spawn error and early exit are
+// captured on the returned object (spawnError / exitCode / signal /
+// exited) AND written to the update log — v1.0.58 captured neither,
+// so "helper did not respond" carried no cause.
 function spawnApply(opts) {
   const prepared = prepareApply(opts);
+  prepared.spawnError = null;
+  prepared.exitCode = null;
+  prepared.signal = null;
+  prepared.exited = false;
+  appendApplyLog(prepared.logPath,
+    `apply via ${prepared.kind} (script source: ${prepared.source}, command: ${prepared.command})`);
+  let child;
   try {
-    fs.appendFileSync(prepared.logPath,
-      `${new Date().toISOString()} [updater] apply via ${prepared.kind} (script source: ${prepared.source})\n`);
-  } catch {}
-  const child = spawn(prepared.command, prepared.args, {
-    detached: true, env: prepared.env, stdio: 'ignore', windowsHide: true,
-  });
+    child = spawn(prepared.command, prepared.args, {
+      detached: true, env: prepared.env, stdio: 'ignore', windowsHide: true,
+    });
+  } catch (e) {
+    prepared.spawnError = (e && e.message) || String(e);
+    prepared.exited = true;
+    appendApplyLog(prepared.logPath, `apply helper spawn failed: ${prepared.spawnError}`);
+    prepared.child = null;
+    prepared.childPid = null;
+    return prepared;
+  }
+  prepared.child = child;
+  prepared.childPid = child.pid || null;
   child.on('error', (e) => {
-    try { fs.appendFileSync(prepared.logPath, `${new Date().toISOString()} [updater] spawn failed: ${(e && e.message) || e}\n`); } catch {}
+    prepared.spawnError = (e && e.message) || String(e);
+    appendApplyLog(prepared.logPath, `apply helper spawn error: ${prepared.spawnError}`);
+  });
+  child.on('exit', (code, signal) => {
+    prepared.exited = true;
+    prepared.exitCode = code;
+    prepared.signal = signal || null;
+    appendApplyLog(prepared.logPath,
+      `apply helper exited (code ${code}${signal ? `, signal ${signal}` : ''}, pid ${prepared.childPid})`);
   });
   child.unref();
-  prepared.childPid = child.pid || null;
-  return prepared; // v1.0.17: caller watches prepared.heartbeatPath
+  return prepared;
 }
 
-// v1.0.17 install-folder writable probe: per-machine installs (e.g.
-// C:\\Program Files, Users = ReadAndExecute) cannot be updated by the
-// non-elevated apply. Probe-write a temp file and remove it.
+// Wait for the helper heartbeat. Resolves { ok, reason } — ok only
+// when the heartbeat file appears; a spawn error or an exit before
+// the heartbeat fails fast with that cause instead of burning the
+// whole wait (v1.0.60; main.js waits 30s, was 5s).
+async function waitForHeartbeat(prepared, waitMs, pollMs) {
+  const deadline = Date.now() + (Number(waitMs) || 30000);
+  const poll = Number(pollMs) || 200;
+  for (;;) {
+    if (prepared && prepared.heartbeatPath && fs.existsSync(prepared.heartbeatPath)) {
+      return { ok: true, reason: null };
+    }
+    if (prepared && prepared.spawnError) {
+      return { ok: false, reason: `the update helper could not start: ${prepared.spawnError}` };
+    }
+    if (prepared && prepared.exited) {
+      return {
+        ok: false,
+        reason: `the update helper exited before responding (code ${prepared.exitCode}`
+          + `${prepared.signal ? `, signal ${prepared.signal}` : ''})`,
+      };
+    }
+    if (Date.now() >= deadline) {
+      return { ok: false, reason: 'the update helper did not respond' };
+    }
+    await new Promise(r => setTimeout(r, poll));
+  }
+}
+
+// Spawn the helper and wait for its heartbeat, retrying ONCE if the
+// first helper never responds (v1.0.60). A still-running first
+// helper is killed before the retry so two helpers can never race
+// the copy after the app quits. Returns { ok, prepared, attempts,
+// error } — error names both attempts when both fail.
+async function spawnApplyWithHeartbeat(opts, hooks) {
+  const h = hooks || {};
+  const spawnFn = h.spawnApplyFn || spawnApply;
+  const waitMs = Number(h.heartbeatWaitMs) || 30000;
+  const log = h.log || (() => {});
+  let firstError = null;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const prepared = spawnFn(opts);
+    const res = await waitForHeartbeat(prepared, waitMs, h.pollMs);
+    if (res.ok) return { ok: true, prepared, attempts: attempt, error: null };
+    const err = `${res.reason} (attempt ${attempt})`;
+    log(`apply heartbeat failed: ${err} — helper pid ${prepared.childPid || 'none'}, `
+      + `spawnError=${prepared.spawnError || 'none'}, exitCode=${prepared.exitCode}`);
+    if (attempt === 1) {
+      firstError = err;
+      // Kill a live-but-silent helper before retrying (no copy race).
+      if (prepared.child && !prepared.exited) {
+        try { prepared.child.kill(); log('killed silent first update helper before retry'); } catch {}
+        await new Promise(r => setTimeout(r, 500));
+      }
+      continue;
+    }
+    return {
+      ok: false, prepared, attempts: attempt,
+      error: `the update helper did not respond after 2 attempts: ${firstError}; ${err}`,
+    };
+  }
+  return { ok: false, prepared: null, attempts: 2, error: firstError };
+}
+
+// Both update routes failed: keep BOTH causes in the failure
+// message/log (v1.0.58 overwrote the NSIS error with the helper
+// error, hiding why the first route failed).
+function combineRouteErrors(firstKind, firstError, secondKind, secondError) {
+  const a = firstError || 'unknown error';
+  const b = secondError || 'unknown error';
+  return `${firstKind} route failed: ${a}; ${secondKind} route failed: ${b}`;
+}
+
 function isInstallDirWritable(installDir) {
   if (!installDir) return { ok: false, error: 'no install folder' };
   const probe = path.join(installDir, `.muse-multi-update-write-test-${process.pid}`);
@@ -823,15 +694,21 @@ function validateInstaller(installerPath) {
 
 // v1.0.18: spawn the NSIS installer detached so it survives the app
 // quitting, and VERIFY the process is actually alive before the caller
-// quits. Direct spawn of the installer binary (not via PowerShell, not
-// via a shell): the PowerShell-from-temp child is what never survived
-// on the user's PC. Silent args: /S (electron-builder NSIS), plus
-// --force-run so the app relaunches after install even in silent mode.
-// Resolves { pid, alive } — alive=false means DO NOT QUIT.
+// quits. Direct spawn of the installer binary (not via a shell).
+// Silent args: /S (electron-builder NSIS), plus --force-run so the app
+// relaunches after install even in silent mode.
+// v1.0.60: wait window 5s (main.js passed 800ms — an installer slowed
+// by AV scanning could exit nonzero / hand off after the gate had
+// already declared a route, and the exit code was never logged, so
+// the NSIS cause was lost when the zip helper then failed). Spawn
+// error, exit code and signal are captured, logged via opts.onLog,
+// and returned. Resolves { pid, alive, exitCode, signal, error } —
+// alive=false means DO NOT QUIT.
 async function spawnInstaller(installerPath, opts) {
   const o = opts || {};
   const args = o.args || ['/S', '--force-run'];
-  const waitMs = Number(o.waitMs) || 2000;
+  const waitMs = Number(o.waitMs) || 5000;
+  const onLog = typeof o.onLog === 'function' ? o.onLog : () => {};
   const env = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;
   let child;
@@ -843,14 +720,25 @@ async function spawnInstaller(installerPath, opts) {
       cwd: path.dirname(installerPath),
     });
   } catch (e) {
-    return { pid: null, alive: false, error: (e && e.message) || String(e) };
+    const error = (e && e.message) || String(e);
+    onLog(`NSIS installer spawn failed: ${error}`);
+    return { pid: null, alive: false, exitCode: null, signal: null, error };
   }
   let spawnError = null;
   let exited = null;
-  child.on('error', (e) => { spawnError = (e && e.message) || String(e); });
-  child.on('exit', (code) => { exited = code; });
+  let exitSignal = null;
+  child.on('error', (e) => {
+    spawnError = (e && e.message) || String(e);
+    onLog(`NSIS installer spawn error: ${spawnError}`);
+  });
+  child.on('exit', (code, signal) => {
+    exited = code;
+    exitSignal = signal || null;
+    onLog(`NSIS installer exited (code ${code}${signal ? `, signal ${signal}` : ''}, pid ${child.pid || 'none'})`);
+  });
   child.unref();
   const pid = child.pid || null;
+  onLog(`NSIS installer spawned (pid ${pid || 'none'}), waiting up to ${Math.round(waitMs / 1000)}s to confirm it started`);
   // v1.0.54: only a spawn error or a NONZERO early exit means the
   // installer did not start. Exit code 0 inside the wait window means
   // it handed off / finished its first stage — the old code treated
@@ -858,32 +746,37 @@ async function spawnInstaller(installerPath, opts) {
   // same way while the installer waited for the app to close.
   const deadline = Date.now() + waitMs;
   while (Date.now() < deadline) {
-    if (spawnError) return { pid, alive: false, error: spawnError };
+    if (spawnError) return { pid, alive: false, exitCode: exited, signal: exitSignal, error: spawnError };
     if (exited !== null) {
       return exited === 0
-        ? { pid, alive: true, exitedZero: true, error: null }
-        : { pid, alive: false, error: `installer exited immediately (code ${exited})` };
+        ? { pid, alive: true, exitedZero: true, exitCode: 0, signal: exitSignal, error: null }
+        : { pid, alive: false, exitCode: exited, signal: exitSignal, error: `installer exited immediately (code ${exited}${exitSignal ? `, signal ${exitSignal}` : ''})` };
     }
     await new Promise(r => setTimeout(r, 100));
   }
-  if (spawnError) return { pid, alive: false, error: spawnError };
+  if (spawnError) return { pid, alive: false, exitCode: exited, signal: exitSignal, error: spawnError };
   if (exited !== null) {
     return exited === 0
-      ? { pid, alive: true, exitedZero: true, error: null }
-      : { pid, alive: false, error: `installer exited immediately (code ${exited})` };
+      ? { pid, alive: true, exitedZero: true, exitCode: 0, signal: exitSignal, error: null }
+      : { pid, alive: false, exitCode: exited, signal: exitSignal, error: `installer exited immediately (code ${exited}${exitSignal ? `, signal ${exitSignal}` : ''})` };
   }
   let alive = false;
   if (pid) {
     try { process.kill(pid, 0); alive = true; } catch { alive = false; }
   }
-  return { pid, alive, error: alive ? null : 'installer process not running after spawn' };
+  onLog(`NSIS installer ${alive ? `still running after ${Math.round(waitMs / 1000)}s (pid ${pid})` : 'not running after spawn wait'}`);
+  return {
+    pid, alive, exitCode: exited, signal: exitSignal,
+    error: alive ? null : 'installer process not running after spawn',
+  };
 }
 
 module.exports = {
   UPDATE_API_URL, UPDATE_DOWNLOAD_BASE, UPDATE_LATEST_URL, UPDATE_OWNER, UPDATE_REPO,
-  assetUrls, buildPowerShellApplyScript, checkForUpdate, checkViaApi, checkViaRedirect,
-  cleanupInstallLeftovers, downloadAsset, extractAsarFile, extractZip, isInstallDirWritable,
-  findStagingRoot, isNewer, parseSemver, pickAsset, pickExeAsset, prepareApply, prepareFreshDirSync,
-  removeTreeRobustSync, spawnApply,
-  spawnInstaller, validateInstaller, validateStaging,
+  assetUrls, checkForUpdate, checkViaApi, checkViaRedirect, cleanupInstallLeftovers,
+  combineRouteErrors, downloadAsset, extractAsarFile, extractZip, isInstallDirWritable,
+  isUsableApplyScript, findStagingRoot, isNewer, parseSemver, pickAsset, pickExeAsset,
+  prepareApply, prepareFreshDirSync, removeTreeRobustSync, spawnApply,
+  spawnApplyWithHeartbeat, spawnInstaller, validateInstaller, validateStaging,
+  waitForHeartbeat,
 };

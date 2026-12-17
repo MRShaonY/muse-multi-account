@@ -1,3 +1,6 @@
+## v1.0.60 (2026-12-17, published directly)
+Fix "update helper did not respond" (v1.0.58 -> v1.0.59 retry/click same): PowerShell zip-fallback helper + 5s heartbeat removed — helper is staged updater-apply.js (extracted from staged app.asar, validated) run via Electron exe ELECTRON_RUN_AS_NODE, 30s heartbeat, spawn/exit captured+logged, silent helper killed+retried once, rename-aside-before-copy. NSIS gate 800ms -> 5s with exit code logged; both route errors preserved in failure message/log. Tests update-auto 27/27 + all suites inert. APK 1060 same signer. Recovery: a v1.0.58 copy may still fail once with old helper — ONE manual Muse-Multi-Setup-1.0.60.exe install, "Only for me", no uninstall, data preserved; automatic from v1.0.60 onward. See CHANGELOG.
+
 ## v1.0.59 (2026-12-17, published directly)
 Hashed mirror sessions persist in userData across restart (no re-pair/empty grid); 401 shows password box. Composer Enter=send, Shift+Enter=newline, mic voice-to-text Auto/বাংলা/EN. See CHANGELOG.
 
