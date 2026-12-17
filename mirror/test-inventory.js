@@ -13,7 +13,7 @@ async function run(sampleCount) {
   const actions = { userId: 'owner', getState: () => ({ accounts, alwaysAllow: [], needsAllow: [], priorityOrder: accounts.map(a=>a.id), engine:{live:0,sleeping:sampleCount,saved:sampleCount} }),
     refreshState: async () => { refreshes++; }, openAccount: async () => { wakes++; await new Promise(r=>setTimeout(r,60)); return true; },
     closeAccount: async () => { sleeps++; return true; } };
-  const srv = start(0, 'tok', actions, '1.0.52', { activeViewBudget: 2 });
+  const srv = start(0, 'tok', actions, '1.0.53', { activeViewBudget: 2 });
   await new Promise(r => srv.on('listening', r));
   const base = 'http://127.0.0.1:' + srv.address().port;
   const pair = async (dev) => {

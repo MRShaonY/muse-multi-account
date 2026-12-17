@@ -454,16 +454,25 @@ function updateFailureMessage(version, count, error) {
 let autoDownloadInFlight = null; // version currently downloading in background
 let updateNotifiedVersion = null;
 let updateCheckTimer = null;
-// v1.0.17: update check every 30 min (was 6h — a release published just
-// after a check sat unseen for hours, user 2026-12-14) + on window focus,
-// debounced so focus flapping cannot hammer the check (min 5 min apart).
-const UPDATE_CHECK_INTERVAL_MS = Number(process.env.MUSE_MULTI_UPDATE_CHECK_MS) || 30 * 60 * 1000;
+// v1.0.17: update check on window focus, debounced so focus flapping
+// cannot hammer the check. v1.0.53 (owner: "why manual update? force
+// update must be truly automatic"): periodic check every 5 min (was
+// 30 min), focus debounce 5 min, plus companion-request and tray-show
+// triggers below — no manual click is ever needed.
+const UPDATE_CHECK_INTERVAL_MS = Number(process.env.MUSE_MULTI_UPDATE_CHECK_MS) || 5 * 60 * 1000;
 const UPDATE_FOCUS_DEBOUNCE_MS = Number(process.env.MUSE_MULTI_UPDATE_FOCUS_DEBOUNCE_MS) || 5 * 60 * 1000;
+// v1.0.53: any companion/mirror request (phone/browser opening the fixed
+// link, polling state) also triggers a check, globally throttled so
+// unauthenticated spam cannot hammer it: at most one request-triggered
+// check per minute, fire-and-forget, never delays the response.
+const UPDATE_COMPANION_THROTTLE_MS = Number(process.env.MUSE_MULTI_UPDATE_COMPANION_THROTTLE_MS) || 60 * 1000;
+let lastCompanionUpdateCheckAt = 0;
 // Auto-update triggers (user 2026-12-14: the app must update by itself
 // whenever it comes online, zero clicks): startup pre-login, after
 // login, network-online (renderer 'online' event + main net.isOnline()
-// poll transition), window focus, and every 30 min. Sidebar click only
-// speeds a check up; it is never required.
+// poll transition), window focus, tray show/open/restore, any
+// companion/mirror request (throttled), and every 5 min. Sidebar click
+// only speeds a check up; it is never required.
 const UPDATE_ONLINE_DEBOUNCE_MS = Number(process.env.MUSE_MULTI_UPDATE_ONLINE_DEBOUNCE_MS) || 5 * 1000;
 const UPDATE_NET_POLL_MS = Number(process.env.MUSE_MULTI_UPDATE_NET_POLL_MS) || 60 * 1000;
 let lastUpdateCheckStartedAt = 0;
@@ -1299,8 +1308,17 @@ function applyStateObject(s) {
   if (Array.isArray(s.templates) && s.templates.length) templates = s.templates;
   if (s.language) language = s.language;
   if (s.theme) theme = s.theme;
-  if (typeof s.autoDownloadUpdates === 'boolean') autoDownloadUpdates = s.autoDownloadUpdates;
-  if (typeof s.autoInstallUpdates === 'boolean') autoInstallUpdates = s.autoInstallUpdates;
+  // v1.0.53 owner final rule: force update is zero-click, always. A saved
+  // false (old toggle, restored profile) must never silently block it —
+  // migrate both ON at startup and persist (saveState in loadState path
+  // via forceUpdateFlagsOn below). Settings toggles remain visible and
+  // can pause for the session, but the next startup turns them back ON.
+  if (s.autoDownloadUpdates === false || s.autoInstallUpdates === false) {
+    logEvent('update-force-on', null,
+      'force update: saved auto-download/auto-install was OFF — turned back ON (zero-click update rule)');
+  }
+  autoDownloadUpdates = true;
+  autoInstallUpdates = true;
   if (typeof s.uploadDiagnostics === 'boolean') uploadDiagnostics = s.uploadDiagnostics;
   if (typeof s.approvalSweep === 'boolean') approvalSweep = s.approvalSweep;
   if ([1, 2, 5].includes(s.approvalSweepMinutes)) approvalSweepMinutes = s.approvalSweepMinutes;
@@ -1347,6 +1365,7 @@ function loadState() {
     try {
       applyStateObject(JSON.parse(fs.readFileSync(p, 'utf8')));
       if (p !== statePath()) console.warn('loadState: main state file unreadable, restored from backup');
+      saveState(); // v1.0.53 persist force-update ON migration at once
       return;
     } catch { /* try the next file, then defaults */ }
   }
@@ -2721,6 +2740,7 @@ function showEngineWindow(reason) {
   noteEngineLive('window-shown');
   setTimeout(() => recoverAllTileViews('engine-show'), 300);
   logEvent('engine', null, `window shown (${reason || 'open'}) — shown tiles waking`);
+  maybeCheckUpdatesOnTrayShow(reason); // v1.0.53 tray open = update check
   pushState(); refreshTray();
 }
 function notifyEngineTrayOnce() {
@@ -3191,8 +3211,8 @@ function createWindow() {
   });
   win.on('hide', () => { if (!windowHiddenSince) windowHiddenSince = Date.now(); });
   win.on('minimize', () => { if (!windowHiddenSince) windowHiddenSince = Date.now(); });
-  win.on('show', () => { windowHiddenSince = 0; });
-  win.on('restore', () => { windowHiddenSince = 0; });
+  win.on('show', () => { windowHiddenSince = 0; maybeCheckUpdatesOnTrayShow('window show'); });
+  win.on('restore', () => { windowHiddenSince = 0; maybeCheckUpdatesOnTrayShow('window restore'); });
 }
 
 // ------------------------------------------------------------- auth flow
@@ -7431,8 +7451,8 @@ function startUpdateChecker() {
   if (updateCheckerStarted) return;
   updateCheckerStarted = true;
   setTimeout(() => checkUpdates(false, 'app start (before login)'), 1000);
-  // v1.0.17: every 30 min, not 6h.
-  updateCheckTimer = setInterval(() => checkUpdates(false, 'periodic 30 min'), UPDATE_CHECK_INTERVAL_MS);
+  // v1.0.53: every 5 min (was 30 min in v1.0.17, 6h before that).
+  updateCheckTimer = setInterval(() => checkUpdates(false, 'periodic 5 min'), UPDATE_CHECK_INTERVAL_MS);
   // Network-online: poll net.isOnline(); an offline -> online
   // transition triggers a check at once (renderer 'online' event is
   // the other path, via the 'network-online' IPC).
@@ -7451,6 +7471,27 @@ function maybeCheckUpdatesOnFocus() {
   if (!updateCheckerStarted) return false;
   if (Date.now() - lastUpdateCheckStartedAt < UPDATE_FOCUS_DEBOUNCE_MS) return false;
   checkUpdates(false, 'window focus');
+  return true;
+}
+// v1.0.53: tray show/open/restore triggers a check (same 5-min debounce
+// as focus, so tray flapping cannot spam checks).
+function maybeCheckUpdatesOnTrayShow(reason) {
+  if (!updateCheckerStarted) return false;
+  if (Date.now() - lastUpdateCheckStartedAt < UPDATE_FOCUS_DEBOUNCE_MS) return false;
+  checkUpdates(false, `tray show (${reason || 'open'})`);
+  return true;
+}
+// v1.0.53: companion/mirror request trigger. Global throttle (default
+// 60s between request-triggered checks) regardless of client or auth —
+// unauthenticated spam cannot hammer the update check. Fire-and-forget:
+// the companion response is never blocked or delayed by this.
+function maybeCheckUpdatesOnCompanionRequest() {
+  if (!updateCheckerStarted) return false;
+  const nowMs = Date.now();
+  if (nowMs - lastCompanionUpdateCheckAt < UPDATE_COMPANION_THROTTLE_MS) return false;
+  if (nowMs - lastUpdateCheckStartedAt < UPDATE_COMPANION_THROTTLE_MS) return false;
+  lastCompanionUpdateCheckAt = nowMs;
+  checkUpdates(false, 'companion request');
   return true;
 }
 // Network just came back: check now. Short debounce only, and a failed
@@ -7978,6 +8019,13 @@ function mirrorStatePayload() {
     autoApprovePaused,
     engine: engineStatus(),
     version: app.getVersion(),
+    // v1.0.53: plain update status for the mirror page (status/version/
+    // message only — no asset URLs, no credentials).
+    update: {
+      status: updateState.status, version: updateState.version,
+      message: updateState.message, lastCheckedAt: updateState.lastCheckedAt,
+      autoDownload: autoDownloadUpdates, autoInstall: autoInstallUpdates,
+    },
   };
 }
 function stopCompanion(reason) {
@@ -8002,6 +8050,9 @@ function startCompanion(portTry) {
   try {
     const mod = require('./companion');
     const server = mod.start(port, companionToken, {
+      // v1.0.53: any companion/mirror request nudges the update check
+      // (globally throttled in main, fire-and-forget).
+      onRequest: () => maybeCheckUpdatesOnCompanionRequest(),
       getState: () => mirrorStatePayload(),
       refreshState: () => refreshMirrorHistoryForStateFetch(),
       identity: () => ({ userId: companionTestMode ? 'test' : mirrorUserId() }),

@@ -310,7 +310,7 @@ function retryNow(){hideOffline();resendPending();refresh();}
 window.addEventListener('online',retryNow);
 function refresh(){api('/api/mirror/state','GET',null,stateHash?{'x-state-hash':stateHash}:null)
  .then(function(s){if(s.error){document.getElementById('conn').textContent=s.error;return;}
-  hideOffline();document.getElementById('conn').textContent=t('connected')+(s.testMode?' — TEST MODE (sample profiles)':'');
+  hideOffline();document.getElementById('conn').textContent=t('connected')+(s.version?' \u00b7 v'+s.version:'')+(s.update&&s.update.message?' \u00b7 '+s.update.message:'')+(s.testMode?' — TEST MODE (sample profiles)':'');
   if(s.notModified)return; /* idle poll: tiny response, nothing changed */
   if(s.stateHash)stateHash=s.stateHash;render(s);}).catch(showOffline);}
 function reasonText(a){var r=(a&&a.historyReason)||'history-not-loaded';
@@ -659,6 +659,15 @@ function createMirror(actions, version, opts = {}) {
         activeViewBudget, leasedViews: leases.size,
         lowTierHours: [1, 3, 5, 10, 24].includes(s.engine.lowTierHours) ? s.engine.lowTierHours : 3,
       } : { live: leases.size, sleeping: Math.max(0, accounts.length - leases.size), saved: accounts.length, lowTierHours: 3, activeViewBudget, leasedViews: leases.size },
+      // v1.0.53 plain host update status (whitelisted fields only).
+      update: s.update && typeof s.update === 'object' ? {
+        status: ['idle','checking','available','downloading','ready','countdown','applying','up-to-date','no-release','error','install-failed','install-blocked'].includes(s.update.status) ? s.update.status : 'idle',
+        version: s.update.version ? String(s.update.version).slice(0, 20) : null,
+        message: s.update.message ? String(s.update.message).slice(0, 160) : '',
+        lastCheckedAt: s.update.lastCheckedAt ? String(s.update.lastCheckedAt).slice(0, 40) : null,
+        autoDownload: s.update.autoDownload !== false,
+        autoInstall: s.update.autoInstall !== false,
+      } : null,
       accounts, pendingApprovals: accounts.filter(a => a.needsAllow).map(a => a.id),
       recentResults: [...commands.values()].slice(-20).map(c => ({ id: c.id, receiptId: c.receiptId, hostAckAt: c.hostAckAt, type: c.type, accountId: c.accountId, profileId: c.profileId, status: c.status, result: c.result, at: c.at })),
     };
@@ -950,6 +959,21 @@ function createMirror(actions, version, opts = {}) {
 // ---------------------------------------------------------------- server
 function start(port, token, actions, version, opts = {}) {
   const mirror = createMirror(actions, version, opts);
+  // v1.0.53: fire-and-forget update-check hook on ANY request (incl.
+  // unauthenticated), throttled globally here AND in main, so spam
+  // cannot hammer it. Never blocks or delays the response.
+  const updateHookThrottleMs = Number(opts.updateHookThrottleMs) >= 0 && opts.updateHookThrottleMs != null
+    ? Number(opts.updateHookThrottleMs) : 60 * 1000;
+  let lastUpdateHookAt = 0;
+  const pokeUpdateCheck = () => {
+    try {
+      if (!actions || typeof actions.onRequest !== 'function') return;
+      const t = Date.now();
+      if (t - lastUpdateHookAt < updateHookThrottleMs) return;
+      lastUpdateHookAt = t;
+      actions.onRequest();
+    } catch {}
+  };
   const seenClients = new Set(); // one companion_connect per client per run
   const emitEvent = (type, id) => {
     try { if (actions && typeof actions.onEvent === 'function') actions.onEvent(type, id); } catch {}
@@ -957,6 +981,7 @@ function start(port, token, actions, version, opts = {}) {
   const json = (res, status, obj) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
 
   const server = http.createServer(async (req, res) => {
+    pokeUpdateCheck(); // v1.0.53 throttled, fire-and-forget
     const url = new URL(req.url, 'http://localhost');
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Headers', 'x-token, x-mirror-session, authorization, content-type');
