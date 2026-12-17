@@ -703,3 +703,7 @@ quit, important Allow/update events). Upload cadence is unchanged.
 - `firebase-config.example.json` — example Firebase config shape
 - `package.json` — Electron 32, electron-builder, `npm start` / `npm run build:win`
 - `run.bat` — Windows double-click runner
+
+
+## v1.0.48 PRIVATE (inventory/open leases)
+Zero-wake inventory, shared-view open/close leases, active-view budget. See CHANGELOG. DO NOT PUBLISH.
