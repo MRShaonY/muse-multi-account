@@ -1033,3 +1033,8 @@ Zero-wake inventory, shared-view open/close leases, active-view budget. See CHAN
 
 ## v1.0.49 (published, automatic update)
 Simultaneous-open race fix (atomic lease reservation, one wake, openClients 2) + mirror client wired to inventory/open/close with saved/live/sleeping status. Owner workflow 2026-12-17: direct publication, no Hermes QA hold. See CHANGELOG.
+
+## v1.0.50 (published, automatic update)
+
+Owner acceptance end to end: same Muse Multi login on Android A, Android B and Chrome (simulated clients, same mirror page/protocol as APK WebView + Chrome) shows matching 50/100 saved-account inventory, listing wakes zero views, simultaneous opens share one host view, and the selected account is actually used through the Windows host (message/comment/approve/thread/controls). Gaps fixed: use-commands and thread fetch previously bypassed the lease/budget and the host slept the shared view after message/comment/history; now they run on the one shared leased view (transient budget-enforced lease when the client has not opened the chat, sleeps after if last), leased views never sleep under a client, and revoking a device sleeps any view left with no client. No cookies/passwords/tokens to clients; partitions/auth/integrity preserved. Tests: acceptance 12/12 (50+100), inventory 10/10, mirror 82/82, engine, history, tray, auth-entry suites; APK 1050 same signer.
+
