@@ -101,6 +101,73 @@ function assetUrls(version) {
   };
 }
 
+// v1.0.57 ENOTEMPTY fix (owner laptop, v1.0.56 fallback): the fallback
+// route deleted the staging folder with a plain recursive rmSync while
+// the just-spawned installer / antivirus still held files inside it;
+// Windows answered ENOTEMPTY (rmdir on a non-empty dir) and the whole
+// fallback died before downloading anything. Removal now: (1) rmSync
+// recursive+force WITH maxRetries/retryDelay (Node retries ENOTEMPTY/
+// EBUSY/EPERM on Windows), (2) clear read-only flags + retry, (3) rename
+// the folder aside (.stale-<ts>) so the original path is free even if a
+// file stays locked, best-effort delete of the renamed copy. Never
+// throws. prepareFreshDirSync additionally falls back to a NEW folder
+// name if the old one cannot be cleared or moved at all, so staging
+// always starts clean and a half-removed folder can never block the
+// next attempt (stale folders are cleaned on startup restore).
+const RM_ROBUST = { force: true, recursive: true, maxRetries: 10, retryDelay: 300 };
+function sleepSyncMs(ms) {
+  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch {}
+}
+function clearReadOnlyTree(target) {
+  try {
+    const st = fs.lstatSync(target);
+    try { fs.chmodSync(target, st.isDirectory() ? 0o777 : 0o666); } catch {}
+    if (st.isDirectory()) {
+      for (const e of fs.readdirSync(target)) clearReadOnlyTree(path.join(target, e));
+    }
+  } catch {}
+}
+function removeTreeRobustSync(target) {
+  if (!target) return { ok: true, renamedTo: null, error: null };
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) { // rmSync itself retries 10x
+    try {
+      fs.rmSync(target, RM_ROBUST);
+      if (!fs.existsSync(target)) return { ok: true, renamedTo: null, error: null };
+      lastErr = new Error(`ENOTEMPTY: directory not empty, rmdir '${target}'`);
+      lastErr.code = 'ENOTEMPTY';
+    } catch (e) { lastErr = e; }
+    clearReadOnlyTree(target);
+    sleepSyncMs(300 * (attempt + 1));
+  }
+  // Still there (locked file inside): move it aside so the path is free.
+  const aside = `${target}.stale-${Date.now()}`;
+  try {
+    fs.renameSync(target, aside);
+    try { fs.rmSync(aside, RM_ROBUST); } catch {}
+    return { ok: true, renamedTo: fs.existsSync(aside) ? aside : null, error: null };
+  } catch (e) {
+    return { ok: false, renamedTo: null, error: (lastErr && lastErr.message) || (e && e.message) || String(e) };
+  }
+}
+// Return a clean, empty folder at `dir` (or a fresh sibling if the old
+// folder is locked solid). Throws only a plain message if even a new
+// folder cannot be created.
+function prepareFreshDirSync(dir) {
+  const r = removeTreeRobustSync(dir);
+  if (r.ok && !fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+  const alt = `${dir}-retry-${Date.now()}`;
+  try {
+    fs.mkdirSync(alt, { recursive: true });
+    return alt;
+  } catch (e) {
+    throw new Error(`old update staging files are still in use and a fresh staging folder could not be created (${(e && e.code) || e}) — nothing was changed, automatic retry will try again`);
+  }
+}
+
 function httpGet(url, headers, redirectsLeft) {
   return new Promise((resolve, reject) => {
     let u;
@@ -380,14 +447,24 @@ function buildPowerShellApplyScript(opts) {
     '    [IO.File]::WriteAllText($ResultPath, $json, (New-Object Text.UTF8Encoding($false)))',
     '  } catch { Log "could not write apply result file: $($_.Exception.Message)" }',
     '}',
+    '# v1.0.57: non-empty/locked dirs (ENOTEMPTY on the JS side) - clear',
+    '# read-only flags, retry, then rename aside so the path is free.',
     'function Remove-WithRetry([string]$Path) {',
     '  for ($i = 0; $i -lt 10; $i++) {',
     '    try {',
-    '      if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force -Recurse -ErrorAction Stop }',
-    '      return $true',
+    '      if (Test-Path -LiteralPath $Path) {',
+    '        try { Get-ChildItem -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { try { $_.IsReadOnly = $false } catch {} } } catch {}',
+    '        Remove-Item -LiteralPath $Path -Force -Recurse -ErrorAction Stop',
+    '      }',
+    '      if (-not (Test-Path -LiteralPath $Path)) { return $true }',
     '    } catch { Start-Sleep -Milliseconds (300 * ($i + 1)) }',
     '  }',
-    '  return $false',
+    '  try {',
+    '    $aside = $Path + \'.stale-\' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()',
+    '    Rename-Item -LiteralPath $Path -NewName ([IO.Path]::GetFileName($aside)) -Force -ErrorAction Stop',
+    '    Log "moved locked folder aside: $Path -> $aside"',
+    '    return $true',
+    '  } catch { return $false }',
     '}',
     '# Rename a destination file aside before replacing it (Windows allows',
     '# renaming even a locked exe/DLL); retries cover slow handle release.',
@@ -650,10 +727,10 @@ function isInstallDirWritable(installDir) {
   const probe = path.join(installDir, `.muse-multi-update-write-test-${process.pid}`);
   try {
     fs.writeFileSync(probe, 'ok');
-    fs.rmSync(probe, { force: true });
+    fs.rmSync(probe, { force: true, maxRetries: 10, retryDelay: 300 });
     return { ok: true, error: null };
   } catch (e) {
-    try { fs.rmSync(probe, { force: true }); } catch {}
+    try { fs.rmSync(probe, { force: true, maxRetries: 10, retryDelay: 300 }); } catch {}
     return { ok: false, error: (e && (e.code || e.message)) || String(e) };
   }
 }
@@ -671,13 +748,12 @@ function cleanupInstallLeftovers(installDir) {
     for (const e of entries) {
       const full = path.join(dir, e.name);
       try {
-        if (e.isDirectory() && e.name.startsWith('.update-backup-')) {
-          fs.rmSync(full, { force: true, recursive: true });
-          removed += 1;
+        if (e.isDirectory() && (e.name.startsWith('.update-backup-') || e.name.includes('.stale-'))) {
+          if (removeTreeRobustSync(full).ok) removed += 1;
         } else if (e.isDirectory()) {
           walk(full);
         } else if (e.isFile() && (e.name.endsWith('.update-old') || /\.old-[^/\\]*$/.test(e.name))) {
-          fs.rmSync(full, { force: true });
+          fs.rmSync(full, { force: true, maxRetries: 10, retryDelay: 300 });
           removed += 1;
         }
       } catch { /* still locked; next startup retries */ }
@@ -807,6 +883,7 @@ module.exports = {
   UPDATE_API_URL, UPDATE_DOWNLOAD_BASE, UPDATE_LATEST_URL, UPDATE_OWNER, UPDATE_REPO,
   assetUrls, buildPowerShellApplyScript, checkForUpdate, checkViaApi, checkViaRedirect,
   cleanupInstallLeftovers, downloadAsset, extractAsarFile, extractZip, isInstallDirWritable,
-  findStagingRoot, isNewer, parseSemver, pickAsset, pickExeAsset, prepareApply, spawnApply,
+  findStagingRoot, isNewer, parseSemver, pickAsset, pickExeAsset, prepareApply, prepareFreshDirSync,
+  removeTreeRobustSync, spawnApply,
   spawnInstaller, validateInstaller, validateStaging,
 };

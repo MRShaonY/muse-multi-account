@@ -12,7 +12,7 @@ const comp = fs.readFileSync(path.join(__dirname, '..', 'companion.js'), 'utf8')
 const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
 
 (async () => {
-  await t('version 1.0.56', async () => assert.strictEqual(pkg.version, '1.0.56'));
+  await t('version 1.0.57', async () => assert.strictEqual(pkg.version, '1.0.57'));
   await t('periodic check every 5 min, env override kept', async () => {
     assert.ok(main.includes('MUSE_MULTI_UPDATE_CHECK_MS) || 5 * 60 * 1000'), '5min interval');
     assert.ok(main.includes("'periodic 5 min'"), 'periodic reason');
@@ -136,6 +136,61 @@ const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'
       assert.ok(!JSON.stringify(body).includes('SECRET-ASSET'), 'asset leaked');
     });
   } finally { srv.close(); }
+
+
+  // v1.0.57 ENOTEMPTY regression (owner v1.0.56 fallback died deleting
+  // non-empty staging). Inert temp dirs only.
+  const updater57 = require('../updater');
+  const os57 = require('os');
+  await t('v1.0.57 non-empty nested staging -> prepareFreshDirSync clean', async () => {
+    const dir = fs.mkdtempSync(path.join(os57.tmpdir(), 'mm57-'));
+    const staging = path.join(dir, 'v1.0.57', 'staging', 'resources');
+    fs.mkdirSync(staging, { recursive: true });
+    fs.writeFileSync(path.join(staging, 'app.asar'), 'x');
+    fs.writeFileSync(path.join(dir, 'v1.0.57', 'Muse-Multi-Setup-1.0.57.exe'), 'MZ');
+    const fresh = updater57.prepareFreshDirSync(path.join(dir, 'v1.0.57'));
+    assert.strictEqual(fresh, path.join(dir, 'v1.0.57'));
+    assert.deepStrictEqual(fs.readdirSync(fresh), []);
+    updater57.removeTreeRobustSync(dir);
+  });
+  await t('v1.0.57 simulated ENOTEMPTY (locked staging) -> moved aside, fresh dir, retryable', async () => {
+    const dir = fs.mkdtempSync(path.join(os57.tmpdir(), 'mm57lock-'));
+    const target = path.join(dir, 'v1.0.57');
+    fs.mkdirSync(path.join(target, 'staging'), { recursive: true });
+    fs.writeFileSync(path.join(target, 'staging', 'locked.bin'), 'x');
+    const realRm = fs.rmSync;
+    fs.rmSync = (p, o) => { const e = new Error(`ENOTEMPTY: directory not empty, rmdir '${p}'`); e.code = 'ENOTEMPTY'; throw e; };
+    let fresh;
+    try { fresh = updater57.prepareFreshDirSync(target); } finally { fs.rmSync = realRm; }
+    assert.strictEqual(fresh, target);
+    assert.deepStrictEqual(fs.readdirSync(fresh), [], 'fresh staging empty');
+    assert.ok(fs.readdirSync(dir).some(n => n.includes('.stale-')), 'locked copy moved aside, not blocking');
+    updater57.removeTreeRobustSync(dir);
+  });
+  await t('v1.0.57 ENOTEMPTY + rename fails -> alternate fresh dir, never throws ENOTEMPTY', async () => {
+    const dir = fs.mkdtempSync(path.join(os57.tmpdir(), 'mm57alt-'));
+    const target = path.join(dir, 'v1.0.57');
+    fs.mkdirSync(target, { recursive: true });
+    fs.writeFileSync(path.join(target, 'locked.exe'), 'MZ');
+    const realRm = fs.rmSync, realRename = fs.renameSync;
+    fs.rmSync = (p) => { const e = new Error(`ENOTEMPTY: directory not empty, rmdir '${p}'`); e.code = 'ENOTEMPTY'; throw e; };
+    fs.renameSync = () => { const e = new Error('EPERM: operation not permitted'); e.code = 'EPERM'; throw e; };
+    let fresh;
+    try { fresh = updater57.prepareFreshDirSync(target); } finally { fs.rmSync = realRm; fs.renameSync = realRename; }
+    assert.ok(fresh.includes('-retry-'), fresh);
+    assert.deepStrictEqual(fs.readdirSync(fresh), []);
+    updater57.removeTreeRobustSync(dir);
+  });
+  await t('v1.0.57 wiring: fallback/bg/not-staged use prepareFreshDirSync, plain reason, backoff kept', async () => {
+    assert.strictEqual((main.match(/prepareFreshDirSync\(versionDir\)/g) || []).length, 3);
+    assert.ok(!main.includes('fs.rmSync(versionDir'), 'no plain staging rmSync left');
+    assert.ok(main.includes('old update files were still in use'));
+    assert.ok(main.includes('scheduleUpdateAutoRetry'));
+    const upd = fs.readFileSync(path.join(__dirname, '..', 'updater.js'), 'utf8');
+    assert.ok(upd.includes('maxRetries: 10, retryDelay: 300'));
+    assert.ok(upd.includes('.stale-'));
+    assert.ok(upd.includes('IsReadOnly = $false'), 'PS apply clears readonly + rename aside');
+  });
 
   console.log(`\ntest-update-auto: ${pass} pass, ${fail} fail`);
   process.exit(fail ? 1 : 0);

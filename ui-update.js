@@ -346,15 +346,15 @@ async function checkAndStage({ userData, appVersion, currentUiVersion, latestUrl
     throw new Error('bundle SHA-256 mismatch — discarded');
   }
   const stageDir = path.join(stagingRoot(userData), manifest.uiVersion);
-  fs.rmSync(stageDir, { recursive: true, force: true });
+  fs.rmSync(stageDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
   extractBundleZip(zipBuf, stageDir);
   fs.writeFileSync(path.join(stageDir, MANIFEST_NAME), JSON.stringify(manifest, null, 2));
   if (!validateBundleDir(stageDir, manifest.uiVersion, appVersion)) {
-    fs.rmSync(stageDir, { recursive: true, force: true });
+    fs.rmSync(stageDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
     throw new Error('staged bundle failed validation');
   }
   const destDir = bundleDir(userData, manifest.uiVersion);
-  fs.rmSync(destDir, { recursive: true, force: true });
+  fs.rmSync(destDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
   fs.mkdirSync(bundleRoot(userData), { recursive: true });
   fs.renameSync(stageDir, destDir);
   return { status: 'staged', manifest, dir: destDir };

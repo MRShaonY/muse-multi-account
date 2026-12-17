@@ -443,7 +443,13 @@ const AUTO_INSTALL_DELAY_MS = Number(process.env.MUSE_MULTI_AUTO_INSTALL_DELAY_M
 // applies). { version, count } — count is consecutive failures.
 let updateInstallFailure = null;
 function updateFailureMessage(version, count, error) {
-  const base = `Update v${version} failed to install. Nothing was changed; you are still on v${app.getVersion()}.${error ? ` Reason: ${error}` : ''}`;
+  // v1.0.57: plain words for the locked-staging failure (was raw
+  // "ENOTEMPTY directory not empty rmdir..." in the banner).
+  let reason = error || '';
+  if (/ENOTEMPTY|EBUSY|EPERM|directory not empty/i.test(reason)) {
+    reason = 'old update files were still in use on this computer, so the staging folder could not be cleared — it will be moved aside and retried automatically (পুরনো আপডেট ফাইল ব্যবহারে ছিল; আবার নিজে নিজে চেষ্টা হবে)';
+  }
+  const base = `Update v${version} failed to install. Nothing was changed; you are still on v${app.getVersion()}.${reason ? ` Reason: ${reason}` : ''}`;
   const retry = ` It will retry automatically in about ${Math.round(updateRetryBackoffMs(count) / 60000)} min — or click the Update button to retry now.`;
   return count >= 3
     ? `${base}${retry} If it keeps failing, download Muse-Multi-Setup-${version}.exe from the release page and run it — logins and settings are preserved.`
@@ -7325,11 +7331,11 @@ function updateStagingBase() {
 function cleanupStagedUpdate(version) {
   try {
     const base = updateStagingBase();
-    if (version) fs.rmSync(path.join(base, `v${version}`), { force: true, recursive: true });
+    if (version) updater.removeTreeRobustSync(path.join(base, `v${version}`)); // v1.0.57 ENOTEMPTY-proof
     const readyPath = path.join(base, 'ready.json');
     try {
       const ready = JSON.parse(fs.readFileSync(readyPath, 'utf8'));
-      if (!version || ready.version === version) fs.rmSync(readyPath, { force: true });
+      if (!version || ready.version === version) fs.rmSync(readyPath, { force: true, maxRetries: 10, retryDelay: 300 });
     } catch {}
   } catch {}
   if (!version || (stagedUpdate && stagedUpdate.version === version)) stagedUpdate = null;
@@ -7344,9 +7350,9 @@ function restoreStagedUpdate() {
   try {
     for (const entry of fs.readdirSync(base, { withFileTypes: true })) {
       const full = path.join(base, entry.name);
-      if (entry.name.endsWith('.partial')) { fs.rmSync(full, { force: true, recursive: true }); continue; }
+      if (entry.name.endsWith('.partial')) { updater.removeTreeRobustSync(full); continue; }
       if (entry.isDirectory() && (!ready || entry.name !== `v${ready.version}`)) {
-        fs.rmSync(full, { force: true, recursive: true });
+        updater.removeTreeRobustSync(full); // incl. .stale-*/-retry-* leftovers (v1.0.57)
       }
     }
   } catch {}
@@ -7398,10 +7404,9 @@ async function downloadUpdateInBackground(res) {
   if (!app.isPackaged && !process.env.MUSE_MULTI_INSTALL_DIR) return false;
   autoDownloadInFlight = version;
   const base = updateStagingBase();
-  const versionDir = path.join(base, `v${version}`);
+  let versionDir = path.join(base, `v${version}`);
   try {
-    fs.rmSync(versionDir, { force: true, recursive: true });
-    fs.mkdirSync(versionDir, { recursive: true });
+    versionDir = updater.prepareFreshDirSync(versionDir); // v1.0.57 ENOTEMPTY-proof
     // v1.0.18: NSIS installer first. The detached PowerShell apply
     // never survived on the user's PC; the installer exe is spawned
     // directly and verified alive before the app quits. Zip staging
@@ -7495,7 +7500,7 @@ async function downloadZipAsset(version, asset, versionDir) {
   await updater.extractZip(zipPath, stagingDir);
   const root = updater.findStagingRoot(stagingDir);
   updater.validateStaging(root, version); // exe + asar version marker
-  try { fs.rmSync(zipPath, { force: true }); } catch {}
+  try { fs.rmSync(zipPath, { force: true, maxRetries: 10, retryDelay: 300 }); } catch {}
   return { asset, installerPath: null, kind: 'zip', stagingRoot: root, version };
 }
 async function checkUpdates(manual, reason) {
@@ -7857,10 +7862,9 @@ async function installUpdate() {
     logEvent('update-retry', null, `v${version} ${firstKind} route could not start — falling back to ${firstKind === 'nsis' ? 'zip' : 'installer'} route`);
     const urls = updater.assetUrls(version);
     const base = updateStagingBase();
-    const versionDir = path.join(base, `v${version}`);
+    let versionDir = path.join(base, `v${version}`);
     try {
-      fs.rmSync(versionDir, { force: true, recursive: true });
-      fs.mkdirSync(versionDir, { recursive: true });
+      versionDir = updater.prepareFreshDirSync(versionDir); // v1.0.57: fallback never dies on ENOTEMPTY staging
       let staged = null;
       if (firstKind === 'nsis') {
         if (!guardInstallWritable(version, urls.zipAsset, installDir)) return;
@@ -7891,10 +7895,9 @@ async function installUpdate() {
   const exeAsset = updateState.exeAsset || urls.exeAsset;
   const zipAsset = updateState.zipAsset || urls.zipAsset;
   const base = updateStagingBase();
-  const versionDir = path.join(base, `v${version}`);
+  let versionDir = path.join(base, `v${version}`);
   try {
-    fs.rmSync(versionDir, { force: true, recursive: true });
-    fs.mkdirSync(versionDir, { recursive: true });
+    versionDir = updater.prepareFreshDirSync(versionDir); // v1.0.57 ENOTEMPTY-proof
     let staged = null;
     let exeError = null;
     try {

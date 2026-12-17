@@ -104,7 +104,12 @@ function main() {
   const replaced = []; // { rel, existed }
   try {
     // 1) Back up everything we are about to replace.
-    fs.rmSync(backupDir, { force: true, recursive: true });
+    // v1.0.57: non-empty/locked backup dir must not kill the apply
+    // (ENOTEMPTY) — retrying remove, then rename aside.
+    try { fs.rmSync(backupDir, { force: true, recursive: true, maxRetries: 10, retryDelay: 300 }); } catch {}
+    if (fs.existsSync(backupDir)) {
+      try { fs.renameSync(backupDir, `${backupDir}.stale-${Date.now()}`); } catch {}
+    }
     for (const rel of files) {
       const dest = path.join(INSTALL, rel);
       const existed = fs.existsSync(dest);
@@ -130,7 +135,7 @@ function main() {
           lastErr = e;
           try {
             const aside = dest + '.update-old';
-            fs.rmSync(aside, { force: true });
+            fs.rmSync(aside, { force: true, recursive: true, maxRetries: 10, retryDelay: 300 });
             fs.renameSync(dest, aside);
             log(`renamed locked file aside: ${rel}`);
           } catch {}
@@ -157,7 +162,7 @@ function main() {
       const dest = path.join(INSTALL, rel);
       try {
         if (existed) copyFileEnsured(path.join(backupDir, rel), dest);
-        else fs.rmSync(dest, { force: true });
+        else fs.rmSync(dest, { force: true, recursive: true, maxRetries: 10, retryDelay: 300 });
       } catch (e2) { log(`rollback could not restore ${rel}: ${(e2 && e2.message) || e2}`); }
     }
     log('rollback done — previous version restored');
@@ -168,7 +173,7 @@ function main() {
   // Best-effort cleanup of renamed-aside leftovers; the app's startup
   // cleanup catches anything still locked here.
   for (const { rel } of replaced) {
-    try { fs.rmSync(path.join(INSTALL, rel) + '.update-old', { force: true }); } catch {}
+    try { fs.rmSync(path.join(INSTALL, rel) + '.update-old', { force: true, recursive: true, maxRetries: 10, retryDelay: 300 }); } catch {}
   }
   log(`update to v${VERSION} applied OK (backup kept at ${backupDir})`);
   writeResult(true, '');
