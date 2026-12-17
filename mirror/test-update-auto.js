@@ -12,7 +12,7 @@ const comp = fs.readFileSync(path.join(__dirname, '..', 'companion.js'), 'utf8')
 const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
 
 (async () => {
-  await t('version 1.0.57', async () => assert.strictEqual(pkg.version, '1.0.57'));
+  await t('version 1.0.58', async () => assert.strictEqual(pkg.version, '1.0.58'));
   await t('periodic check every 5 min, env override kept', async () => {
     assert.ok(main.includes('MUSE_MULTI_UPDATE_CHECK_MS) || 5 * 60 * 1000'), '5min interval');
     assert.ok(main.includes("'periodic 5 min'"), 'periodic reason');
@@ -138,24 +138,24 @@ const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'
   } finally { srv.close(); }
 
 
-  // v1.0.57 ENOTEMPTY regression (owner v1.0.56 fallback died deleting
+  // v1.0.58 ENOTEMPTY regression (owner v1.0.56 fallback died deleting
   // non-empty staging). Inert temp dirs only.
   const updater57 = require('../updater');
   const os57 = require('os');
-  await t('v1.0.57 non-empty nested staging -> prepareFreshDirSync clean', async () => {
+  await t('v1.0.58 non-empty nested staging -> prepareFreshDirSync clean', async () => {
     const dir = fs.mkdtempSync(path.join(os57.tmpdir(), 'mm57-'));
-    const staging = path.join(dir, 'v1.0.57', 'staging', 'resources');
+    const staging = path.join(dir, 'v1.0.58', 'staging', 'resources');
     fs.mkdirSync(staging, { recursive: true });
     fs.writeFileSync(path.join(staging, 'app.asar'), 'x');
-    fs.writeFileSync(path.join(dir, 'v1.0.57', 'Muse-Multi-Setup-1.0.57.exe'), 'MZ');
-    const fresh = updater57.prepareFreshDirSync(path.join(dir, 'v1.0.57'));
-    assert.strictEqual(fresh, path.join(dir, 'v1.0.57'));
+    fs.writeFileSync(path.join(dir, 'v1.0.58', 'Muse-Multi-Setup-1.0.58.exe'), 'MZ');
+    const fresh = updater57.prepareFreshDirSync(path.join(dir, 'v1.0.58'));
+    assert.strictEqual(fresh, path.join(dir, 'v1.0.58'));
     assert.deepStrictEqual(fs.readdirSync(fresh), []);
     updater57.removeTreeRobustSync(dir);
   });
-  await t('v1.0.57 simulated ENOTEMPTY (locked staging) -> moved aside, fresh dir, retryable', async () => {
+  await t('v1.0.58 simulated ENOTEMPTY (locked staging) -> moved aside, fresh dir, retryable', async () => {
     const dir = fs.mkdtempSync(path.join(os57.tmpdir(), 'mm57lock-'));
-    const target = path.join(dir, 'v1.0.57');
+    const target = path.join(dir, 'v1.0.58');
     fs.mkdirSync(path.join(target, 'staging'), { recursive: true });
     fs.writeFileSync(path.join(target, 'staging', 'locked.bin'), 'x');
     const realRm = fs.rmSync;
@@ -167,9 +167,9 @@ const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'
     assert.ok(fs.readdirSync(dir).some(n => n.includes('.stale-')), 'locked copy moved aside, not blocking');
     updater57.removeTreeRobustSync(dir);
   });
-  await t('v1.0.57 ENOTEMPTY + rename fails -> alternate fresh dir, never throws ENOTEMPTY', async () => {
+  await t('v1.0.58 ENOTEMPTY + rename fails -> alternate fresh dir, never throws ENOTEMPTY', async () => {
     const dir = fs.mkdtempSync(path.join(os57.tmpdir(), 'mm57alt-'));
-    const target = path.join(dir, 'v1.0.57');
+    const target = path.join(dir, 'v1.0.58');
     fs.mkdirSync(target, { recursive: true });
     fs.writeFileSync(path.join(target, 'locked.exe'), 'MZ');
     const realRm = fs.rmSync, realRename = fs.renameSync;
@@ -181,7 +181,7 @@ const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'
     assert.deepStrictEqual(fs.readdirSync(fresh), []);
     updater57.removeTreeRobustSync(dir);
   });
-  await t('v1.0.57 wiring: fallback/bg/not-staged use prepareFreshDirSync, plain reason, backoff kept', async () => {
+  await t('v1.0.58 wiring: fallback/bg/not-staged use prepareFreshDirSync, plain reason, backoff kept', async () => {
     assert.strictEqual((main.match(/prepareFreshDirSync\(versionDir\)/g) || []).length, 3);
     assert.ok(!main.includes('fs.rmSync(versionDir'), 'no plain staging rmSync left');
     assert.ok(main.includes('old update files were still in use'));

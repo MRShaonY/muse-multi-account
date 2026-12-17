@@ -129,6 +129,7 @@ let advancedMode = false; // v1.0.23 Lite/simple mode: default simple UI (accoun
 // v1.0.30 mirror/companion: ON after login, localhost-only by default.
 // LAN bind only when the user explicitly enables it in Settings.
 let companionEnabled = true;
+let companionWatchdog = null;
 let companionLan = false;
 let companionTestMode = process.env.MUSE_MULTI_MIRROR_TEST === '1';
 let companionStatus = { listening: false, host: '127.0.0.1', port: 4780, error: '' };
@@ -3144,6 +3145,13 @@ function enterApp(enterReason) {
   }, 0);
   startScheduler();
   startCompanion();
+  // v1.0.58: companion watchdog — if 4780 is not listening while logged
+  // in (stuck gate recovery), retry every 15s instead of staying 502.
+  if (!companionWatchdog) {
+    companionWatchdog = setInterval(() => {
+      if (loggedIn && companionEnabled && !companionStatus.listening) startCompanion();
+    }, 15000);
+  }
   scheduleAutoRotation('enter-app');
   createTray(); // v1.0.36 engine tray (Open / Pause auto approve / Quit)
   startIdleSleepTimer();
@@ -3245,8 +3253,8 @@ function createWindow() {
       if (removed) logEvent('update-cleanup', null, `removed ${removed} update leftover item(s) from the install folder`);
     }
   } catch {}
-  restoreStagedUpdate();
-  startUpdateChecker();
+  try { restoreStagedUpdate(); } catch (e) { logEvent('update', null, `restoreStagedUpdate failed (${(e && e.message) || e}) — entry continues`); }
+  try { startUpdateChecker(); } catch (e) { logEvent('update', null, `startUpdateChecker failed (${(e && e.message) || e}) — entry continues`); }
   startEventUploadTimer();
   // v1.0.15: one-time update-restart resume. Token is consumed
   // (deleted) whether valid or not; only a valid, unexpired token for
@@ -3258,6 +3266,7 @@ function createWindow() {
   // needs no password typing. Fresh install (no login record) still
   // shows the create-login gate — the flag never creates/bypasses a
   // first login. Update-resume above wins when both apply.
+  logEvent('auth-qa', null, `QA enter requested: ${authEntry.qaEnterRequested(process.env, process.argv) ? 'yes' : 'no'}; loggedIn: ${loggedIn ? 'yes' : 'no'}`);
   const qaDecision = authEntry.decideQaEntry({
     qaRequested: authEntry.qaEnterRequested(process.env, process.argv),
     loggedIn, loginRecord,
@@ -9044,7 +9053,16 @@ app.on('certificate-error', (_event, webContents, url, error, certificate, callb
 const singleInstance = process.env.MUSE_MULTI_ALLOW_MULTI === '1'
   || app.requestSingleInstanceLock();
 if (!singleInstance) app.quit();
-app.on('second-instance', () => showEngineWindow('second launch'));
+app.on('second-instance', (_event, argv) => {
+  // v1.0.58: a relaunch with --qa-enter while the gate process is still
+  // alive (single-instance lock) must enter, not just show the window —
+  // argv was previously discarded, so the flag silently did nothing.
+  if (!loggedIn && authEntry.qaEnterRequested(process.env, argv || [])) {
+    logEvent('auth-qa', null, 'QA enter flag received via second launch — entering with existing local login');
+    if (enterWithExistingLocalLogin('QA enter flag (second launch)')) return;
+  }
+  showEngineWindow('second launch');
+});
 app.whenReady().then(() => {
   if (!singleInstance) return;
   createWindow();

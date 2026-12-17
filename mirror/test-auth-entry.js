@@ -103,5 +103,11 @@ ok('main: cancel decision receives justInstalled marker',
   main.includes('justInstalled: diagState.justInstalledVersion === app.getVersion()'));
 ok('partitions untouched marker', !main.includes("partition: 'persist:muse-new'"));
 
+ok('v1.0.58: second-instance argv --qa-enter enters (packaged relaunch)',
+  main.includes("app.on('second-instance', (_event, argv)")
+  && main.includes("enterWithExistingLocalLogin('QA enter flag (second launch)')")
+  && authEntry.qaEnterRequested({}, ['C:\\Muse Multi.exe', '--qa-enter']));
+ok('v1.0.58: QA decision logged + companion watchdog',
+  main.includes('QA enter requested:') && main.includes('companionWatchdog'));
 console.log(`\nauth-entry: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
