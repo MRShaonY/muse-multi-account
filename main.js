@@ -7967,6 +7967,7 @@ function mirrorStatePayload() {
         preview: snap.preview, previewAt: snap.previewAt, unread: snap.unread,
         historyConnected: snap.historyConnected, historyReason: snap.historyReason,
         previewStale: snap.previewStale,
+        viewStatus: views.has(a.id) ? (viewLoadState(a.id).status === 'failed' ? 'failed' : 'live') : 'sleeping',
       };
     }),
     alwaysAllow: [...alwaysAllow],
@@ -8048,6 +8049,13 @@ function startCompanion(portTry) {
         return true;
       },
       message: async (id, text) => sendMessageInTile(id, text),
+      // v1.0.48 open/use lease: wake on demand, one shared host view;
+      // close draft-safe-sleeps (sleepAccountView defers when busy).
+      openAccount: async (id) => ensureViewLoaded(id, 'mirror open'),
+      closeAccount: async (id) => {
+        if (visibleIds().includes(id) || alwaysAllow.has(id)) return true;
+        return sleepAccountView(id, 'mirror close (last client)');
+      },
       // v1.0.35: opening a conversation on a paired device wakes the
       // tile if needed and returns whitelisted history (or a plain
       // unavailable reason). Mark-seen is the explicit host ack.
