@@ -1159,6 +1159,7 @@ if ($('copyBrowserLinkBtn')) $('copyBrowserLinkBtn').onclick = async () => {
   catch { $('copyBrowserLinkBtn').textContent = browserLinkUrl; }
   setTimeout(() => { $('copyBrowserLinkBtn').textContent = 'Copy link'; }, 2000);
 };
+document.addEventListener('click', async (e) => { const b = e.target.closest && e.target.closest('[data-copy-link]'); if (!b) return; try { await navigator.clipboard.writeText(b.getAttribute('data-copy-link')); b.textContent = 'Copied ✓'; } catch {} });
 window.museMulti.onCompanionInfo((d) => {
   const esc = (x) => String(x == null ? '' : x).replace(/&/g, '&amp;').replace(/</g, '&lt;');
   const exp = d.pairingExpiresAt ? new Date(d.pairingExpiresAt).toLocaleTimeString() : '';
@@ -1180,9 +1181,9 @@ window.museMulti.onCompanionInfo((d) => {
   }
   $('companionBox').innerHTML =
     `<b>Mirror: Listening</b> on <b>${esc(d.host)}:${d.port}</b>${d.testMode ? ' · <b>TEST MODE</b> (Sample 1–3 only, real accounts hidden)' : ''}${d.lan ? ' · LAN on' : ' · localhost only'}<br>`
-    + `This PC / Chrome: <b>${esc(d.mirrorUrl)}</b><br>`
+    + `This PC / Chrome: <b>${esc(d.mirrorUrl)}</b> <button data-copy-link="${esc(d.mirrorUrl)}">Copy localhost link</button><br>`
     + `Android emulator: <b>${esc(d.emulatorUrl)}</b> (10.0.2.2 reaches this PC's loopback — LAN can stay OFF; adb reverse tcp:${d.port} tcp:${d.port} also works)<br>`
-    + ((d.lanUrls || []).length ? `Real phone (same Wi-Fi): <b>${d.lanUrls.map(esc).join('</b> · <b>')}</b><br>` : 'Real phone: turn on LAN above, same Wi-Fi, allow Private networks if Firewall asks, then use the Wi-Fi URL shown here.<br>')
+    + ((d.lanUrls || []).length ? `Real phone (same Wi-Fi): <b>${d.lanUrls.map(esc).join('</b> · <b>')}</b> <button data-copy-link="${esc(d.lanUrls[0])}">Copy LAN link</button><br>` : 'Real phone: turn on LAN above, same Wi-Fi, allow Private networks if Firewall asks, then use the Wi-Fi URL shown here.<br>')
     + `Pair with Muse Multi ID <code>${esc(d.userId || '—')}</code> and pairing code <code style="font-size:16px">${esc(d.pairingCode || '—')}</code>`
     + `${exp ? ` (expires ${exp}, one-time)` : ''}.<br>`
     + `<span class="hint">Work runs on this PC — no Muse login is copied to the phone. `

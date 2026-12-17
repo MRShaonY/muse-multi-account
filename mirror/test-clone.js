@@ -7,13 +7,13 @@ let pass=0,fail=0;async function t(n,f){try{await f();pass++;console.log('ok',n)
 (async()=>{
  let wakes=0;const accounts=Array.from({length:100},(_,k)=>({id:k+1,name:'Inert '+(k+1),mirrorShare:true}));
  const actions={userId:'owner',getState:()=>({accounts,alwaysAllow:[],needsAllow:[],priorityOrder:accounts.map(a=>a.id),engine:{live:0,sleeping:100,saved:100}}),
-  refreshState:async()=>{},openAccount:async()=>{wakes++;return true;},closeAccount:async()=>true};
+  refreshState:async()=>{},addAccount:async(name)=>{const id=accounts.length+1;const a={id,name:name||('Inert '+id),mirrorShare:true,needsLogin:true};accounts.push(a);return a;},openAccount:async()=>{wakes++;return true;},closeAccount:async()=>true};
  const srv=start(0,'tok',actions,'1.0.51',{activeViewBudget:5});
  await new Promise(r=>srv.on('listening',r));const base='http://127.0.0.1:'+srv.address().port;
  try{
   const html=await (await fetch(base+'/mirror')).text();
   await t('accounts grid is home, clone-style markers',async()=>{
-   for(const p of ['tabAccounts','accountsPane','accGrid','renderAccounts','openSelected','toggleOpenSet','data-aa-card','autoApprove','maxFive','openStrip'])
+   for(const p of ['addAccountMirror','add-account','needsLogin','tabAccounts','accountsPane','accGrid','renderAccounts','openSelected','toggleOpenSet','data-aa-card','autoApprove','maxFive','openStrip'])
     assert.ok(html.includes(p),'missing '+p);
    assert.ok(html.includes("showTab('accounts')"));});
   const pair=async()=>{const r=await fetch(base+'/api/mirror/pair',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({userId:'owner',code:srv.mirror.pairingCode(),deviceName:'test'})});return (await r.json()).sessionToken;};
@@ -33,6 +33,12 @@ let pass=0,fail=0;async function t(n,f){try{await f();pass++;console.log('ok',n)
    const main=fs.readFileSync(path.join(__dirname,'..','main.js'),'utf8');
    assert.ok(main.includes('[1, 3, 5, 10, 24]'),'low tier 24h');
    assert.ok(idx.includes('24 hours'));});
+  await t('add 10 from mirror creates needs-login profiles on host',async()=>{
+   const r=await api('/api/mirror/add-account','POST',{count:10});
+   assert.strictEqual(r.status,200);assert.strictEqual(r.body.added.length,10);
+   assert.ok(r.body.added.every(a=>a.needsLogin&&a.guide.includes('computer')));
+   const inv=await api('/api/mirror/inventory');assert.strictEqual(inv.body.saved,110);
+   assert.strictEqual(inv.body.accounts.filter(a=>a.needsLogin).length,10);});
  }finally{srv.close();}
  console.log(`clone ${pass}/${pass+fail}`);process.exit(fail?1:0);
 })();

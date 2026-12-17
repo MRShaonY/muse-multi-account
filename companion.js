@@ -138,7 +138,7 @@ body.accounts-open #listPane,body.accounts-open #rightPane{display:none}
 <div id="app" style="display:none">
  <section id="accountsPane">
   <div class="row"><b data-t="accounts"></b><span class="hint" id="accInfo"></span>
-  <button class="small" id="openSelBtn" onclick="openSelected()" data-t="openSelected"></button></div>
+  <button class="small" id="openSelBtn" onclick="openSelected()" data-t="openSelected"></button><button class="small" onclick="addAccountMirror(1)" data-t="addAccount"></button><button class="small ghost" onclick="addAccountMirror(10)" data-t="addTen"></button></div><div class="hint" id="addMsg"></div>
   <p class="hint" data-t="accountsHint"></p>
   <div id="accGrid"></div>
  </section>
@@ -165,8 +165,8 @@ body.accounts-open #listPane,body.accounts-open #rightPane{display:none}
  </section>
 </div>
 <script>
-var L={en:{pairHint:'Pair this device once with the code shown in Muse Multi on your laptop. After that, reopening this link reconnects — no password here, no Muse login copied. The laptop can revoke this device any time in Settings.',userId:'Muse Multi ID',code:'Pairing code (from laptop)',pair:'Pair',chats:'Chats',controls:'Controls',controlsHint:'Auto approve toggle is on each account card and here. Comment, close this device — auto approve and everything keep running from the main engine on your computer. Priority accounts rotate at intervals; low priority wakes briefly every 10/24h (set in desktop EXE) then sleeps.',comment:'Fill comment',sendToName:'Send to ',selectAccount:'Select an account',results:'Results',unpair:'Unpair this device',allow:'Allow',allowNeeded:'Allow needed!',aaOn:'Always Allow ON',aaOff:'Always Allow OFF',turnOn:'Turn ON',turnOff:'Turn OFF',connected:'Connected to laptop',offline:'Offline — will retry',priority:'Priority',search:'Search accounts',noHistory:'Chat history not connected yet. Sending from here still runs on the laptop tile; past Muse messages are not shown until that integration exists.',testHistory:'TEST sample conversation (inert fixture — not real Muse history).',pickChat:'Pick a chat on the left.',waitingHost:'Waiting for laptop…',pending:'… pending (not confirmed by laptop yet)',hostOk:'✓ host confirmed',done:'✓✓ done on laptop',failed:'! failed',filled:'✓ filled in laptop composer (not sent)',refresh:'Refresh',emptyChat:'No messages yet in this chat.',stalePreview:'last known preview',reasonTileAsleep:'Tile is asleep on the laptop — open the chat to wake it and load history.',reasonLoggedOut:'This Muse is logged out on the laptop — sign in there to load history.',reasonNotLoaded:'Chat history not loaded yet on the laptop tile.',reasonExtraction:'Chat history could not be read from the laptop tile yet.',updateApp:'Update app',updateChecking:'Checking for app update…',updateInAppOnly:'Open this page inside the Muse Multi Mirror app to update the app.',live:'live',sleeping:'sleeping',saved:'saved',budgetFull:'Live limit full — close another account first.',accounts:'Accounts',accountsHint:'All your Muse accounts in one place, like Clone Master. Tap Open to use one; tick 2–5 and Open selected to keep them live together. Auto approve is on each card. Logins stay on your computer.',open:'Open',openSelected:'Open selected',autoApprove:'Auto approve',maxFive:'Choose at most 5 accounts.'},
-bn:{pairHint:'ল্যাপটপের Muse Multi-তে দেখানো কোড দিয়ে এই ডিভাইসটি একবার পেয়ার করুন। তারপর এই লিংক খুললেই আবার সংযুক্ত হবে — এখানে পাসওয়ার্ড লাগে না, Muse লগইন কপি হয় না। ল্যাপটপ থেকে Settings-এ যেকোনো সময় এই ডিভাইস বাতিল করা যাবে।',userId:'Muse Multi ID',code:'পেয়ারিং কোড (ল্যাপটপ থেকে)',pair:'পেয়ার করুন',chats:'চ্যাট',controls:'কন্ট্রোল',controlsHint:'Auto Allow শুধু এখানেই — চ্যাটের ভেতরে কখনো নয়। ল্যাপটপ নিশ্চিত করলেই পরিবর্তন কার্যকর হবে।',comment:'কমেন্ট বসান',sendToName:'পাঠান: ',selectAccount:'একটি অ্যাকাউন্ট বাছুন',results:'ফলাফল',unpair:'এই ডিভাইস আনপেয়ার করুন',allow:'Allow',allowNeeded:'Allow দরকার!',aaOn:'Always Allow চালু',aaOff:'Always Allow বন্ধ',turnOn:'চালু করুন',turnOff:'বন্ধ করুন',connected:'ল্যাপটপে সংযুক্ত',offline:'অফলাইন — আবার চেষ্টা হবে',priority:'Priority',search:'অ্যাকাউন্ট খুঁজুন',noHistory:'চ্যাটের পুরোনো মেসেজ এখনো সংযুক্ত হয়নি। এখান থেকে পাঠালে ল্যাপটপের টাইলেই চলবে; আগের Muse মেসেজ দেখানো হবে না যতক্ষণ না সেই সংযোগ তৈরি হয়।',testHistory:'TEST নমুনা কথোপকথন (নিষ্ক্রিয় ফিক্সচার — আসল Muse ইতিহাস নয়)।',pickChat:'বাম থেকে একটি চ্যাট বাছুন।',waitingHost:'ল্যাপটপের অপেক্ষায়…',pending:'… অপেক্ষমাণ (ল্যাপটপ এখনো নিশ্চিত করেনি)',hostOk:'✓ ল্যাপটপ নিশ্চিত করেছে',done:'✓✓ ল্যাপটপে সম্পন্ন',failed:'! ব্যর্থ',filled:'✓ ল্যাপটপের কম্পোজারে বসানো হয়েছে (পাঠানো হয়নি)',refresh:'রিফ্রেশ',emptyChat:'এই চ্যাটে এখনো কোনো মেসেজ নেই।',stalePreview:'সর্বশেষ জানা প্রিভিউ',reasonTileAsleep:'ল্যাপটপে টাইলটি ঘুমন্ত — চ্যাট খুললে জাগবে ও ইতিহাস আসবে।',reasonLoggedOut:'ল্যাপটপে এই Muse লগআউট — সেখানে সাইন ইন করলে ইতিহাস আসবে।',reasonNotLoaded:'ল্যাপটপের টাইলে চ্যাটের ইতিহাস এখনো লোড হয়নি।',reasonExtraction:'ল্যাপটপের টাইল থেকে চ্যাটের ইতিহাস এখনো পড়া যায়নি।',updateApp:'অ্যাপ আপডেট',updateChecking:'অ্যাপ আপডেট যাচাই হচ্ছে…',updateInAppOnly:'অ্যাপ আপডেট করতে এই পেজটি Muse Multi Mirror অ্যাপের ভেতরে খুলুন।',live:'চালু',sleeping:'ঘুমন্ত',saved:'সংরক্ষিত',budgetFull:'চালু সীমা পূর্ণ — আগে অন্য অ্যাকাউন্ট বন্ধ করুন।',accounts:'অ্যাকাউন্ট',accountsHint:'সব Muse অ্যাকাউন্ট এক জায়গায়, Clone Master-এর মতো। একটা ব্যবহার করতে Open চাপুন; ২–৫টা টিক দিয়ে Open selected চাপলে একসাথে চালু থাকবে। প্রতিটি কার্ডে Auto approve আছে। লগইন আপনার কম্পিউটারেই থাকে।',open:'খুলুন',openSelected:'নির্বাচিত খুলুন',autoApprove:'Auto approve',maxFive:'সর্বোচ্চ ৫টা অ্যাকাউন্ট বাছুন।'}};
+var L={en:{pairHint:'Pair this device once with the code shown in Muse Multi on your laptop. After that, reopening this link reconnects — no password here, no Muse login copied. The laptop can revoke this device any time in Settings.',userId:'Muse Multi ID',code:'Pairing code (from laptop)',pair:'Pair',chats:'Chats',controls:'Controls',controlsHint:'Auto approve toggle is on each account card and here. Comment, close this device — auto approve and everything keep running from the main engine on your computer. Priority accounts rotate at intervals; low priority wakes briefly every 10/24h (set in desktop EXE) then sleeps.',comment:'Fill comment',sendToName:'Send to ',selectAccount:'Select an account',results:'Results',unpair:'Unpair this device',allow:'Allow',allowNeeded:'Allow needed!',aaOn:'Always Allow ON',aaOff:'Always Allow OFF',turnOn:'Turn ON',turnOff:'Turn OFF',connected:'Connected to laptop',offline:'Offline — will retry',priority:'Priority',search:'Search accounts',noHistory:'Chat history not connected yet. Sending from here still runs on the laptop tile; past Muse messages are not shown until that integration exists.',testHistory:'TEST sample conversation (inert fixture — not real Muse history).',pickChat:'Pick a chat on the left.',waitingHost:'Waiting for laptop…',pending:'… pending (not confirmed by laptop yet)',hostOk:'✓ host confirmed',done:'✓✓ done on laptop',failed:'! failed',filled:'✓ filled in laptop composer (not sent)',refresh:'Refresh',emptyChat:'No messages yet in this chat.',stalePreview:'last known preview',reasonTileAsleep:'Tile is asleep on the laptop — open the chat to wake it and load history.',reasonLoggedOut:'This Muse is logged out on the laptop — sign in there to load history.',reasonNotLoaded:'Chat history not loaded yet on the laptop tile.',reasonExtraction:'Chat history could not be read from the laptop tile yet.',updateApp:'Update app',updateChecking:'Checking for app update…',updateInAppOnly:'Open this page inside the Muse Multi Mirror app to update the app.',live:'live',sleeping:'sleeping',saved:'saved',budgetFull:'Live limit full — close another account first.',accounts:'Accounts',accountsHint:'All your Muse accounts in one place, like Clone Master. Tap Open to use one; tick 2–5 and Open selected to keep them live together. Auto approve is on each card. Logins stay on your computer.',open:'Open',openSelected:'Open selected',autoApprove:'Auto approve',maxFive:'Choose at most 5 accounts.',addAccount:'+ Add account',addTen:'+ Add 10',needsLogin:'Needs login on computer',addGuide:'New account created on your computer. Complete its Muse login in the main EXE tile now open there — then it appears here automatically. No Muse login on this device.'},
+bn:{pairHint:'ল্যাপটপের Muse Multi-তে দেখানো কোড দিয়ে এই ডিভাইসটি একবার পেয়ার করুন। তারপর এই লিংক খুললেই আবার সংযুক্ত হবে — এখানে পাসওয়ার্ড লাগে না, Muse লগইন কপি হয় না। ল্যাপটপ থেকে Settings-এ যেকোনো সময় এই ডিভাইস বাতিল করা যাবে।',userId:'Muse Multi ID',code:'পেয়ারিং কোড (ল্যাপটপ থেকে)',pair:'পেয়ার করুন',chats:'চ্যাট',controls:'কন্ট্রোল',controlsHint:'Auto Allow শুধু এখানেই — চ্যাটের ভেতরে কখনো নয়। ল্যাপটপ নিশ্চিত করলেই পরিবর্তন কার্যকর হবে।',comment:'কমেন্ট বসান',sendToName:'পাঠান: ',selectAccount:'একটি অ্যাকাউন্ট বাছুন',results:'ফলাফল',unpair:'এই ডিভাইস আনপেয়ার করুন',allow:'Allow',allowNeeded:'Allow দরকার!',aaOn:'Always Allow চালু',aaOff:'Always Allow বন্ধ',turnOn:'চালু করুন',turnOff:'বন্ধ করুন',connected:'ল্যাপটপে সংযুক্ত',offline:'অফলাইন — আবার চেষ্টা হবে',priority:'Priority',search:'অ্যাকাউন্ট খুঁজুন',noHistory:'চ্যাটের পুরোনো মেসেজ এখনো সংযুক্ত হয়নি। এখান থেকে পাঠালে ল্যাপটপের টাইলেই চলবে; আগের Muse মেসেজ দেখানো হবে না যতক্ষণ না সেই সংযোগ তৈরি হয়।',testHistory:'TEST নমুনা কথোপকথন (নিষ্ক্রিয় ফিক্সচার — আসল Muse ইতিহাস নয়)।',pickChat:'বাম থেকে একটি চ্যাট বাছুন।',waitingHost:'ল্যাপটপের অপেক্ষায়…',pending:'… অপেক্ষমাণ (ল্যাপটপ এখনো নিশ্চিত করেনি)',hostOk:'✓ ল্যাপটপ নিশ্চিত করেছে',done:'✓✓ ল্যাপটপে সম্পন্ন',failed:'! ব্যর্থ',filled:'✓ ল্যাপটপের কম্পোজারে বসানো হয়েছে (পাঠানো হয়নি)',refresh:'রিফ্রেশ',emptyChat:'এই চ্যাটে এখনো কোনো মেসেজ নেই।',stalePreview:'সর্বশেষ জানা প্রিভিউ',reasonTileAsleep:'ল্যাপটপে টাইলটি ঘুমন্ত — চ্যাট খুললে জাগবে ও ইতিহাস আসবে।',reasonLoggedOut:'ল্যাপটপে এই Muse লগআউট — সেখানে সাইন ইন করলে ইতিহাস আসবে।',reasonNotLoaded:'ল্যাপটপের টাইলে চ্যাটের ইতিহাস এখনো লোড হয়নি।',reasonExtraction:'ল্যাপটপের টাইল থেকে চ্যাটের ইতিহাস এখনো পড়া যায়নি।',updateApp:'অ্যাপ আপডেট',updateChecking:'অ্যাপ আপডেট যাচাই হচ্ছে…',updateInAppOnly:'অ্যাপ আপডেট করতে এই পেজটি Muse Multi Mirror অ্যাপের ভেতরে খুলুন।',live:'চালু',sleeping:'ঘুমন্ত',saved:'সংরক্ষিত',budgetFull:'চালু সীমা পূর্ণ — আগে অন্য অ্যাকাউন্ট বন্ধ করুন।',accounts:'অ্যাকাউন্ট',accountsHint:'সব Muse অ্যাকাউন্ট এক জায়গায়, Clone Master-এর মতো। একটা ব্যবহার করতে Open চাপুন; ২–৫টা টিক দিয়ে Open selected চাপলে একসাথে চালু থাকবে। প্রতিটি কার্ডে Auto approve আছে। লগইন আপনার কম্পিউটারেই থাকে।',open:'খুলুন',openSelected:'নির্বাচিত খুলুন',autoApprove:'Auto approve',maxFive:'সর্বোচ্চ ৫টা অ্যাকাউন্ট বাছুন।',addAccount:'+ অ্যাকাউন্ট যোগ করুন',addTen:'+ ১০টা যোগ করুন',needsLogin:'কম্পিউটারে লগইন দরকার',addGuide:'নতুন অ্যাকাউন্ট আপনার কম্পিউটারে তৈরি হয়েছে। সেখানে খোলা main EXE টাইলে Muse লগইন শেষ করুন — তারপর এখানে নিজে থেকেই আসবে। এই ডিভাইসে Muse লগইন লাগবে না।'}};
 var lang=localStorage.getItem('mm-lang')||'en';
 function t(k){return (L[lang]&&L[lang][k])||L.en[k]||k;}
 function escHtml(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
@@ -215,6 +215,12 @@ function closeLease(){var pids=openSet.length?openSet.slice():(openLeaseProfile?
 function toggleOpenSet(pid,on){if(on){if(openSet.indexOf(pid)<0){if(openSet.length>=5){alert(t('maxFive'));renderAccounts(lastState);return;}openSet.push(pid);}}
  else openSet=openSet.filter(function(x){return x!==pid;});
  localStorage.setItem('mm-open-set',JSON.stringify(openSet));if(lastState)renderAccounts(lastState);}
+function addAccountMirror(count){var name='';
+ if(count===1){name=prompt(t('addAccount'),'');if(name===null)return;}
+ document.getElementById('addMsg').textContent=t('waitingHost');
+ api('/api/mirror/add-account','POST',{name:name,count:count}).then(function(j){
+  document.getElementById('addMsg').textContent=j.error?j.error:t('addGuide');
+  stateHash='';loadInventory();refresh();}).catch(showOffline);}
 function openSelected(){if(!openSet.length)return;var first=openSet[0];
  Promise.all(openSet.map(function(pid){return api('/api/mirror/open','POST',{profileId:pid}).catch(function(){});}))
  .then(function(rs){var full=rs.some(function(j){return j&&j._status===429;});
@@ -301,7 +307,7 @@ function renderAccounts(s){if(!s)return;var g=document.getElementById('accGrid')
    +'<div class="avatar" style="background:'+escHtml(a.color||'#7c5cff')+'">'+escHtml((a.name||'?').slice(0,1).toUpperCase())+'</div>'
    +'<div class="nm">'+escHtml(a.name)+'</div>'
    +'<div class="st">'+(a.viewStatus==='live'?'\u25cf '+escHtml(t('live')):'\u25cb '+escHtml(t('sleeping')))
-   +(a.needsAllow?' \u00b7 '+escHtml(t('allowNeeded')):'')+'</div>'
+   +(a.needsAllow?' \u00b7 '+escHtml(t('allowNeeded')):'')+(a.needsLogin?' \u00b7 <b>'+escHtml(t('needsLogin'))+'</b>':'')+'</div>'
    +'<label class="hint"><input type="checkbox" data-open-set="'+escHtml(pid)+'" '+(openSet.indexOf(pid)>=0?'checked':'')+'> '+escHtml(t('openSelected'))+'</label>'
    +'<button data-open-acc="'+escHtml(pid)+'">'+escHtml(t('open'))+'</button>'
    +'<button class="ghost" data-aa-card="'+escHtml(pid)+'" '+(pend?'disabled':'')+'>'
@@ -562,7 +568,7 @@ function createMirror(actions, version, opts = {}) {
       return {
         id: a.id, profileId, threadId: String(a.threadId || (profileId + ':main')),
         name: String(a.name || ('Muse ' + a.id)), color: String(a.color || '#7c5cff'),
-        alwaysAllow: aa.has(a.id), needsAllow: need.has(a.id),
+        alwaysAllow: aa.has(a.id), needsAllow: need.has(a.id), needsLogin: !!a.needsLogin && !a.historyConnected,
         tier: ['auto', 'active', 'low'].includes(a.tier) ? a.tier : (aa.has(a.id) ? 'auto' : 'active'),
         priority: order.indexOf(a.id) >= 0 ? order.indexOf(a.id) : 999,
         // Chat preview/time/unread: null when the desktop has no real chat
@@ -684,6 +690,28 @@ function createMirror(actions, version, opts = {}) {
     return { status: 200, body: { id, receiptId: rec.receiptId, hostAckAt: rec.hostAckAt, status: rec.status, result: rec.result, deduped: false } };
   }
 
+  async function addAccount(sess, body) {
+    const count = Math.max(1, Math.min(10, Number(body && body.count) || 1));
+    const name = String((body && body.name) || '').slice(0, 40);
+    const added = [];
+    for (let i = 0; i < count; i++) {
+      let acc = null;
+      if (testMode) {
+        const n = sample.accounts.length + 1;
+        acc = { id: 9000 + n, profileId: 'sample-' + n, name: name || ('Sample ' + n + ' (TEST)'), needsLogin: true };
+        sample.accounts.push({ ...acc, color: '#7c5cff', tier: 'low', preview: null, previewAt: null, unread: null, historyConnected: false });
+        sample.priorityOrder.push(acc.id);
+      } else {
+        if (typeof actions.addAccount !== 'function') return { status: 501, body: { error: 'add-account not wired in desktop yet' } };
+        acc = await actions.addAccount(count > 1 ? '' : name);
+        if (!acc) return { status: 409, body: { error: 'account list is full (100 saved profiles) or host refused', added } };
+      }
+      added.push({ id: acc.id, profileId: String(acc.profileId || ('muse-' + acc.id)),
+        name: String(acc.name || ('Muse ' + acc.id)), needsLogin: true,
+        guide: 'Complete the Muse login on the computer (main EXE tile now open). This account then appears here automatically — no login on this device.' });
+    }
+    return { status: 200, body: { ok: true, added, needsLogin: true } };
+  }
   async function thread(sess, profileId, sessHash) {
     const pid = String(profileId || '');
     const s = testMode ? sample : (actions.getState() || {});
@@ -835,7 +863,7 @@ function createMirror(actions, version, opts = {}) {
   }
 
   return {
-    laptopId, pair, auth, sanitizedState, sanitizedStateFresh, command, thread, markSeen, inventory, openAccount, closeAccount, activeViewBudget,
+    laptopId, pair, auth, sanitizedState, sanitizedStateFresh, command, thread, markSeen, inventory, openAccount, closeAccount, addAccount, activeViewBudget,
     pairingCode: () => currentCode,
     newPairingCode: () => { currentCode = newPairingCode(); return currentCode; },
     // v1.0.50: revoking a device releases its leases AND sleeps any
@@ -904,6 +932,9 @@ function start(port, token, actions, version, opts = {}) {
             return json(res, 200, { notModified: true, stateHash: st.stateHash, serverTime: st.serverTime });
           }
           return json(res, 200, st);
+        }
+        if (url.pathname === '/api/mirror/add-account' && req.method === 'POST') {
+          const r = await mirror.addAccount(sess, await readBody()); return json(res, r.status, r.body);
         }
         if (url.pathname === '/api/mirror/inventory' && req.method === 'GET') {
           const r = mirror.inventory(sess); return json(res, r.status, r.body);

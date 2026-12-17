@@ -1429,7 +1429,7 @@ function statePayload() {
     };
   }
   return {
-    accounts: ACCOUNTS.map(a => ({ autoName: a.autoName || null, baseName: `Muse ${a.id}`, color: a.color, group: a.group, id: a.id, name: accountDisplayName(a), nameSource: a.nameSource || null, partition: a.partition, mirrorShare: !mirrorShareOff.has(a.id), tier: tierOf(a.id) })),
+    accounts: ACCOUNTS.map(a => ({ autoName: a.autoName || null, baseName: `Muse ${a.id}`, color: a.color, group: a.group, id: a.id, name: accountDisplayName(a), nameSource: a.nameSource || null, partition: a.partition, mirrorShare: !mirrorShareOff.has(a.id), needsLogin: !!a.needsLogin, tier: tierOf(a.id) })),
     activity, allowDebug, alwaysAllow: [...alwaysAllow], autoAllowLog: autoAllowLog.slice(-20), autoFront,
     auth: authPayload(),
     delays, focusedId, history: history.slice(0, 30), language, layout,
@@ -8049,6 +8049,18 @@ function startCompanion(portTry) {
         }
         saveState(); syncTileLoading(); layoutViews();
         return true;
+      },
+      addAccount: async (name) => {
+        const acc = addAccount(name);
+        if (!acc) return null;
+        acc.needsLogin = true; saveAccounts();
+        focusedId = acc.id;
+        if (win && !win.isDestroyed()) { win.show(); win.focus(); }
+        layoutViews(); pushState();
+        ensureViewLoaded(acc.id, 'mirror add-account login').catch(() => {});
+        logEvent('mirror', acc.id, `${acc.name} added from phone/browser — complete Muse login on this computer tile`);
+        notify('Muse Multi', `New account ${acc.name}: complete its Muse login in this window.`);
+        return { id: acc.id, name: acc.name, profileId: mirrorProfileId(acc.id), needsLogin: true };
       },
       message: async (id, text) => sendMessageInTile(id, text),
       // v1.0.48 open/use lease: wake on demand, one shared host view;
