@@ -70,7 +70,7 @@
   "dependencies": {
     "electron-updater": "^6.3.0"
   },
-  "description": "Muse Multi v1.0.47 PRIVATE TEST \u2014 Android update check without GitHub API quota (redirect fallback, rate-limit message), resume auto-continue install, tray max 2, phone/browser main, desktop light engine, per-account Always Allow, auto-update",
+  "description": "Muse Multi v1.0.48 PRIVATE TEST \u2014 inventory/open leases (zero-wake listing, shared host view, active-view budget), phone/browser main, desktop light engine",
   "devDependencies": {
     "electron": "^32.0.0",
     "electron-builder": "^25.0.0"
@@ -85,5 +85,5 @@
     "start": "electron .",
     "make-ui-bundle": "node scripts/make-ui-bundle.js"
   },
-  "version": "1.0.47"
+  "version": "1.0.48"
 }
