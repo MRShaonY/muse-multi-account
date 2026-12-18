@@ -372,7 +372,10 @@ const mainWrap = kids => el('main', {}, kids);
     p.excluded.duplicate === 1 && p.excluded.tooShort === 1 && p.extracted === 3
     && p.visibleBlocks === 5, formatParity(p, 'Muse 2'));
 }
-// Shape L: prose alone is unknown, not guessed assistant (v1.0.42).
+// Shape L: prose in a logged-in root chat (composer+main, no sign-in
+// button) is assistant (v1.0.65 — v1.0.42 unknown rule zeroed the
+// owner's live chat); the same prose on a landing with a sign-in
+// button is NOT guessed/served (no fake intro).
 {
   const raw = runExtractor([mainWrap([
     el('div', { class: 'scroll-area', 'data-scroll-h': '2000', 'data-client-h': '600' }, [
@@ -381,10 +384,16 @@ const mainWrap = kids => el('main', {}, kids);
     ]),
   ]), composer()], '/');
   const n = normalizeExtraction(raw);
-  ok('prose no-signal -> unknown/noAnchor, not served',
-    !n.connected && n.messages.length === 0 && n.parity.roles.unknown === 2
-    && n.parity.excluded.noAnchor === 2 && n.parity.extracted === 0,
+  ok('prose logged-in root -> assistant (v65), landing sign-in -> not served',
+    n.connected && n.messages.length === 2
+    && n.messages.every(m => m.role === 'assistant'),
     formatParity(n.parity, 'Muse 2'));
+  const landing = normalizeExtraction(runExtractor([mainWrap([
+    el('div', { class: 'prose' }, [el('p', {}, [], 'landing prose block with plenty of fixture text here')]),
+    el('button', {}, [], 'Sign in'),
+  ]), composer()], '/'));
+  ok('landing prose with sign-in button -> zero fake messages',
+    landing.messages.length === 0, JSON.stringify(landing.counts));
   const craftedUnknown = normalizeExtraction({ strategy: 'data-role', counts: {},
     threadKey: 'main', hasComposer: true, hasMain: true,
     messages: [{ role: 'unknown', text: 'Canary unknown text', at: null },
@@ -831,13 +840,100 @@ const mainWrap = kids => el('main', {}, kids);
   ok('after needs-login transient, connected read restores assistant',
     snap.historyConnected && !snap.needsLogin
     && store.thread('muse-1').messages.some(m => m.role === 'assistant'));
-  // Sustained needs-login (3 consecutive) drops stored copy for good
+  // Sustained needs-login (6 consecutive) drops stored copy for good
   // (real logout / intro account: no fake intro ever served).
-  store.update('muse-1', introExt);
-  store.update('muse-1', introExt);
+  for (let i = 0; i < 5; i++) store.update('muse-1', introExt);
   snap = store.update('muse-1', introExt);
-  ok('sustained needs-login x3 clears stored history',
+  ok('sustained needs-login x6 clears stored history',
     snap.needsLogin && snap.storedMessageCount === 0 && snap.messageCount === 0);
+}
+
+
+// ---- v1.0.65 owner still-empty (AiSolution/MD02/Linkedin 'No messages
+// yet' on live v1.0.64): shapes the v1.0.64 extractor returned ZERO on.
+// (a) Tray-hidden / 0x0 / occluded view: Chromium defers layout, so
+// innerText is '' while textContent carries the chat (preload-allow
+// v1.0.14 already knew innerText needs rendered layout). rawText used
+// innerText whenever non-null, so every block read empty -> zero.
+{
+  const hideInner = e => { Object.defineProperty(e, 'innerText', { get: () => '' });
+    e.children.forEach(hideInner); return e; };
+  const turns = hideInner(el('div', { class: 'chat-container' }, [
+    el('div', { 'data-testid': 'user-message' }, [], 'hidden view question fixture T'),
+    el('div', { class: 'prose markdown' }, [el('p', {}, [], 'hidden view assistant answer fixture T with enough text')]),
+  ]));
+  const n = normalizeExtraction(runExtractor([mainWrap([turns]), composer()], '/'));
+  ok('v65 hidden-view innerText empty -> textContent fallback extracts both roles',
+    n.connected && n.messages.length === 2
+    && n.messages.map(m => m.role).join(',') === 'user,assistant',
+    n.strategy + ' ' + JSON.stringify(n.counts));
+}
+// (b) Composer is role=textbox / contenteditable="" (not textarea /
+// contenteditable=true), page is SPA root, no chat-container class,
+// no data-role/class bubbles: v1.0.64 loggedInChatContext required
+// composer AND (conversationPath|chatContainer|s1-s3>0) — circular,
+// so prose stayed unknown and extraction was zero on a logged-in chat.
+{
+  const n = normalizeExtraction(runExtractor([
+    mainWrap([el('div', { class: 'x9f2 scrollarea' }, [
+      el('div', { class: 'w1' }, [el('div', { class: 'prose' }, [
+        el('p', {}, [], 'root textbox assistant answer fixture U one with enough text')])]),
+      el('div', { class: 'w2' }, [el('div', { class: 'prose' }, [
+        el('p', {}, [], 'root textbox assistant answer fixture U two with enough text')])]),
+    ])]),
+    el('div', { role: 'textbox', contenteditable: '', 'aria-label': 'Message Muse' }, [], ''),
+  ], '/'));
+  ok('v65 role=textbox composer at root, no container -> logged-in prose assistant',
+    n.connected && !n.needsLogin && n.hasComposer && n.messages.length === 2
+    && n.messages.every(m => m.role === 'assistant'),
+    n.strategy + ' ' + JSON.stringify(n.counts) + ' composer=' + n.hasComposer);
+}
+// (c) Hashed/utility classes only, plain div/p blocks, each turn in its
+// own wrapper chain, zero rects (tray size), root path: no prose class,
+// no bubble class, no aria/data role. Broad text-block fallback must
+// still return the conversation (long=assistant, short right-ish=user
+// via alternation from the assistant anchor), never zero.
+{
+  const turn = (cls, text) => el('div', { class: cls }, [
+    el('div', { class: 'a1b2' }, [el('p', { class: 'c3d4' }, [], text)])]);
+  const n = normalizeExtraction(runExtractor([
+    mainWrap([el('div', { class: 'e5f6' }, [
+      turn('g7h8', 'plain blocks question fixture V please explain this thing'),
+      turn('i9j0', 'plain blocks assistant answer fixture V with a long detailed explanation that goes on and on about the topic at hand and covers several points in depth for the owner to read'),
+      turn('k1l2', 'plain blocks followup fixture V thanks'),
+      turn('m3n4', 'plain blocks second assistant answer fixture V also long and detailed with plenty of explanation text so it is clearly a reply and not a short prompt from the owner side'),
+    ])]), composer()], '/'));
+  ok('v65 plain hashed-class blocks -> text-block fallback, both roles, order',
+    n.connected && n.messages.length === 4
+    && n.messages.map(m => m.role).join(',') === 'user,assistant,user,assistant',
+    n.strategy + ' ' + JSON.stringify(n.counts) + ' ' + JSON.stringify(n.messages.map(m => m.role)));
+}
+// (d) Store: empty read on a DIFFERENT threadKey must not erase stored
+// history (v1.0.64 preserved only sameThread; root<->chat threadKey
+// flips after update restart erased it), and history persists across
+// restart (serialize/restore) so an update never blanks a known chat.
+{
+  const extT = (msgs, key) => normalizeExtraction({ strategy: 'data-role', counts: {},
+    threadKey: key, hasComposer: true, hasMain: true, messages: msgs });
+  const store = new HistoryStore();
+  store.update('muse-1', extT([
+    { role: 'user', text: 'persist q fixture', at: null },
+    { role: 'assistant', text: 'persist a fixture answer', at: null }], 'threadAAA'));
+  let snap = store.update('muse-1', extT([], 'threadBBB'));
+  ok('v65 empty read different threadKey preserves stored history',
+    snap.messageCount === 2 && store.thread('muse-1').messages.length === 2);
+  const saved = store.serializeHistory();
+  const store2 = new HistoryStore();
+  store2.restoreHistory(JSON.parse(JSON.stringify(saved)));
+  const th = store2.thread('muse-1');
+  ok('v65 history serialize/restore survives restart, served stale',
+    th.messages.length === 2 && th.messages[1].role === 'assistant'
+    && th.messages[1].text === 'persist a fixture answer' && th.stale === true
+    && store2.snapshot('muse-1').preview === 'persist a fixture answer');
+  // Restored history is not erased by a connected-empty first read.
+  snap = store2.update('muse-1', extT([], 'main'));
+  ok('v65 restored history survives connected-empty first read',
+    snap.messageCount === 2 && store2.thread('muse-1').messages.length === 2);
 }
 
 // ------------------------------------------------- companion integration

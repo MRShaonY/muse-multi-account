@@ -10,7 +10,7 @@ const ok = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(`${
 (async () => {
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
-  ok('version 1.0.64', pkg.version === '1.0.64', pkg.version);
+  ok('version 1.0.65', pkg.version === '1.0.65', pkg.version);
   ok('MAX_TRAY_LIVE = 2 total in tray', main.includes('const MAX_TRAY_LIVE = 2'));
   ok('hide unloads shown immediately', main.includes('unloadShownForTray(reason')
     && main.includes('tray hide unload shown view'));
@@ -108,7 +108,7 @@ const ok = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(`${
   ok('evidence scheduled dues staggered priority-wise',
     ev.scheduled[0].dueOffsetMs === 0 && ev.scheduled[9].dueOffsetMs === 96000);
 
-  // v1.0.64 tray-hidden approval (owner: tray engine did NOT approve;
+  // v1.0.65 tray-hidden approval (owner: tray engine did NOT approve;
   // opening from Start menu approved at once) + Windows-login autostart.
   const preload = fs.readFileSync(path.join(__dirname, '..', 'preload-ui.js'), 'utf8');
   const renderer = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'renderer.js'), 'utf8');

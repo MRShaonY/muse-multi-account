@@ -9,7 +9,7 @@ async function t(name, fn) { try { await fn(); pass++; console.log('ok', name); 
   catch (e) { fail++; console.log('FAIL', name, e.message); } }
 (async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
-  await t('version 1.0.64', () => assert.strictEqual(pkg.version, '1.0.64'));
+  await t('version 1.0.65', () => assert.strictEqual(pkg.version, '1.0.65'));
   await t('unknown message time stays unknown, real time/label kept (v1.0.61)', () => {
     const s = new HistoryStore();
     const ex = msgs => ({ connected: true, strategy: 'x', counts: {}, threadKey: 'main', messages: msgs });
@@ -134,7 +134,7 @@ async function t(name, fn) { try { await fn(); pass++; console.log('ok', name); 
     const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
     for (const m of ['muse-multi-accounts.json', 'accountsStore.loadAccounts',
       'accountsStore.mergeProfileAccounts', 'mirror share gate cleared',
-      'mirrorShareOff: []', 'accountNames:', 'retryDelays', '[1200, 2500]',
+      'mirrorShareOff: []', 'accountNames:', 'retryDelays', '[900, 1800, 3200, 5000]',
       'every wake/load rescans', 'second rescan after load', 'mirrorShare: true'])
       assert.ok(main.includes(m), 'missing ' + m);
     assert.ok(!main.includes("markUnavailable(pid, 'not-shared')"), 'no not-shared path');

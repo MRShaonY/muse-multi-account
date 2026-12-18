@@ -41,7 +41,7 @@ const MAX_MESSAGES = 50;      // latest N only
 const MAX_TEXT = 4000;        // per-message character cap
 const MAX_PREVIEW = 160;
 const REASONS = ['tile-asleep', 'logged-out', 'needs-login', 'history-not-loaded', 'extraction-empty', 'tile-failed']; // v1.0.56: no not-shared gate (owner UI, all accounts)
-const STRATEGIES = ['data-role', 'semantic-article', 'class-bubble', 'aria-message', 'prose', 'repeated-siblings'];
+const STRATEGIES = ['data-role', 'semantic-article', 'class-bubble', 'aria-message', 'prose', 'repeated-siblings', 'text-blocks'];
 // Parity allowlists: the ONLY keys that may appear in [mirror-parity].
 const PARITY_EXCLUDED = ['nav', 'composer', 'controls', 'tooShort', 'duplicate', 'noAnchor', 'actionLine', 'timeOnly', 'capped'];
 const PARITY_HEIGHTS = ['h0', 'h1', 'h2', 'h3', 'h4', 'h5'];
@@ -63,9 +63,18 @@ function extractorScript() {
   function cls(el) { return String(el.className || ''); }
   function rawText(el) {
     var t = '';
-    try { t = el.innerText != null ? String(el.innerText) : String(el.textContent || ''); } catch (e) { t = ''; }
+    try { t = el.innerText != null ? String(el.innerText) : ''; } catch (e) { t = ''; }
+    // v1.0.65: innerText needs rendered layout — Chromium defers it
+    // while the tile is tray-hidden / occluded / 0x0, returning ''
+    // for a populated chat (every block read empty, extraction zero,
+    // 'No messages yet' on live v1.0.64). textContent is the fallback
+    // whenever innerText is empty (preload-allow v1.0.14 same lesson).
+    if (!t.trim()) {
+      try { t = String(el.textContent || ''); } catch (e) { t = ''; }
+    }
     return t.replace(/\\u00a0/g, ' ').replace(/[ \\t]+\\n/g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim();
   }
+  var COMPOSER_SEL = 'textarea, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], [role="textbox"]';
   function hasAttachment(el) {
     if (all(el, 'img, video, audio, iframe, embed, object').length) return true;
     var links = all(el, 'a');
@@ -297,7 +306,7 @@ function extractorScript() {
     return null;
   }
   function excluded(el) { return !!excludedReason(el); }
-  function hasComposerInside(el) { return all(el, 'textarea, [contenteditable="true"]').length > 0; }
+  function hasComposerInside(el) { return all(el, COMPOSER_SEL).length > 0; }
   function signalRole(el) {
     var r = roleFrom(attr(el, 'data-message-author-role') || attr(el, 'data-role')
       || attr(el, 'data-speaker') || attr(el, 'aria-label') || '');
@@ -351,8 +360,8 @@ function extractorScript() {
     if (mQuery) threadKey = mQuery[1];
   }
   var conversationPath = !!mPath || threadKey !== 'main';
-  var hasComposer = all(document, 'textarea, [contenteditable="true"]').length > 0;
-  var hasChatContainer = all(document, '[data-testid*="chat"], [data-testid*="conversation"], [class*="chat-container"], [class*="conversation"], [class*="thread"]').length > 0;
+  var hasComposer = all(document, COMPOSER_SEL).length > 0; // v1.0.65: role=textbox / contenteditable variants count (send path already did)
+  var hasChatContainer = all(document, '[data-testid*="chat"], [data-testid*="conversation"], [data-testid*="message"], [class*="chat"], [class*="conversation"], [class*="thread"], [class*="message-list"], [role="log"]').length > 0;
   var hasMain = all(document, 'main, [role="main"]').length > 0 || hasChatContainer;
   var hasPassword = all(document, 'input[type="password"]').length > 0;
   var loginPage = hasPassword || /\\/(login|signin|sign-in|auth)(\\/|$)/i.test(path);
@@ -386,8 +395,16 @@ function extractorScript() {
   var needsLogin = loginPage
     || (signInButtons > 0 && introHeading)
     || (signInButtons > 0 && !hasComposer && !conversationPath && !hasChatContainer);
+  // v1.0.65: break the circular gate — v1.0.64 required composer AND
+  // (conversationPath | chatContainer | s1-s3 already extracted), so a
+  // logged-in SPA-root chat whose container/composer shape was not
+  // recognised never established context and prose stayed unknown
+  // (zero extraction). Composer + main + NO sign-in button is itself
+  // a logged-in signal; a landing/intro carries sign-in/get-started
+  // and stays needs-login / no-context, so no fake intro messages.
   var loggedInChatContext = !needsLogin && hasComposer
-    && (conversationPath || hasChatContainer || s1.length + s2.length + s3.length > 0);
+    && (conversationPath || hasChatContainer || s1.length + s2.length + s3.length > 0
+      || (signInButtons === 0 && hasMain));
   // Strategy 4: aria-labelled messages + role=log/listitem entries.
   var candidateBlocks = 0, candidateTextChars = 0, parityPartial = null;
   function broadStrategies() {
@@ -730,15 +747,107 @@ function extractorScript() {
     return messages.map(function (x) { x.m._ord = allEls.indexOf(x.el); return x.m; });
   }
   var s6 = candidatePipeline();
-  return { s4: s4, s5: s5, s6: s6 };
+  // Strategy 7 (v1.0.65) broad text-block fallback: hashed/utility
+  // classes, plain div/p turns in own wrapper chains, zero rects —
+  // every earlier strategy returned zero on the owner's live chat.
+  // Runs only in a logged-in chat context and only when earlier
+  // strategies found no assistant message; leaf-most rich-text blocks
+  // in main, nav/composer/controls/buttons/headings excluded, roles
+  // from signal/ancestor/bubble/alignment, long blocks assistant,
+  // remaining unknowns by alternation from a known anchor.
+  function textBlocks() {
+    if (!loggedInChatContext) return [];
+    var earlier = s1.concat(s2, s3, s4, s5, s6);
+    if (earlier.some(function (m) { return m.role === 'assistant'; })
+        && earlier.length >= 2) return [];
+    function ancestorRole(el) {
+      var n = el, hops = 0;
+      while (n && hops++ < 4) {
+        var r = signalRole(n) || bubbleRole(n, true);
+        if (r) return r;
+        n = parentOf(n);
+      }
+      return alignmentRole(el, parentOf(el));
+    }
+    var cands = [];
+    allEls.forEach(function (el) {
+      var t = tagOf(el);
+      if (!/^(div|p|section|article|li|blockquote|pre|td|span)$/.test(t)) return;
+      if (!inMain(el) || excluded(el) || hasComposerInside(el) || isControlEl(el)) return;
+      var n = el, hops = 0, inLinkBtn = false;
+      while (n && hops++ < 6) {
+        if (/^(a|button)$/.test(tagOf(n)) && n !== el) { inLinkBtn = true; break; }
+        n = parentOf(n);
+      }
+      if (inLinkBtn) return;
+      if ((el.children || []).length > 16) return;
+      var text = cleanText(el);
+      if (text.length < 2 || text.length > 8000) return;
+      if (t === 'span' && text.length < 40) return;
+      if (isActionOnly(el) || isTimeOnlyText(text)) return;
+      var btnChars = buttonTexts(el).join(' ').length;
+      if (btnChars >= text.length * 0.5) return;
+      var inner = all(el, '*');
+      for (var i = 0; i < inner.length; i++) {
+        if (/^(button|time|svg|img)$/.test(tagOf(inner[i]))) continue;
+        if (cleanText(inner[i]).length >= text.length * 0.85) return;
+      }
+      // A container of >=2 wrapper turns is not itself a message
+      // (its turns are); a rich-text block of p/li/code children is.
+      var wrapperKids = (el.children || []).filter(function (k) {
+        return /^(div|section|article)$/.test(tagOf(k))
+          && cleanText(k).length >= 20;
+      });
+      if (wrapperKids.length >= 2) return;
+      cands.push({ el: el, text: text });
+    });
+    var kept = [];
+    cands.forEach(function (c) {
+      var dup = kept.some(function (k) {
+        return overlaps(k.el, c.el)
+          || (c.text.length >= 8 && k.text.indexOf(c.text) >= 0)
+          || (k.text.length >= 8 && c.text.indexOf(k.text) >= 0);
+      });
+      if (!dup) kept.push(c);
+    });
+    var total = kept.reduce(function (a, c) { return a + c.text.length; }, 0);
+    if (kept.length < 2 && total < 120) return [];
+    if (total < 40) return [];
+    var roles = kept.map(function (c) {
+      return ancestorRole(c.el) || (c.text.length >= 200 ? 'assistant' : null);
+    });
+    var anchor = -1;
+    for (var i = 0; i < roles.length; i++) if (roles[i]) { anchor = i; break; }
+    if (anchor < 0) {
+      if (!kept.some(function (c) { return c.text.length >= 120; })) return [];
+      roles = kept.map(function (c, idx) {
+        return c.text.length >= 120 ? 'assistant' : (idx % 2 === 0 ? 'user' : 'assistant');
+      });
+      anchor = 0;
+    }
+    var out = [];
+    kept.forEach(function (c, idx) {
+      var role = roles[idx] || (((idx - anchor) % 2 === 0) ? roles[anchor]
+        : (roles[anchor] === 'user' ? 'assistant' : 'user'));
+      var m = toMessage(c.el, role);
+      if (m) { m._ord = ordOf(c.el); out.push(m); }
+    });
+    if (out.length) {
+      candidateBlocks = Math.max(candidateBlocks, out.length);
+      candidateTextChars = Math.max(candidateTextChars, total);
+    }
+    return out;
+  }
+  var s7 = textBlocks();
+  return { s4: s4, s5: s5, s6: s6, s7: s7 };
   }
   var broad = broadStrategies();
-  if (!broad.s4.length && !broad.s5.length && !broad.s6.length
+  if (!broad.s4.length && !broad.s5.length && !broad.s6.length && !broad.s7.length
       && bodyEl !== scopeEl && bodyEl !== document) {
     scopeEl = bodyEl; // conversation rendered outside <main> at SPA root
     broad = broadStrategies();
   }
-  var s4 = broad.s4, s5 = broad.s5, s6 = broad.s6;
+  var s4 = broad.s4, s5 = broad.s5, s6 = broad.s6, s7 = broad.s7;
   // DOM shape diagnostic: allowlisted structural tokens ONLY (v1.0.41).
   // Free-form aria/class/role/tag values are never emitted; anything not
   // allowlisted counts as other=N and the value is dropped in the tile.
@@ -792,6 +901,7 @@ function extractorScript() {
     { name: 'aria-message', messages: s4 },
     { name: 'prose', messages: s5 },
     { name: 'repeated-siblings', messages: s6 },
+    { name: 'text-blocks', messages: s7 },
   ];
   var counts = {};
   strategies.forEach(function (s) { counts[s.name] = s.messages.length; });
@@ -1173,7 +1283,7 @@ class HistoryStore {
         // needs-login (3 consecutive reads: a real logout / intro
         // account) drops the stored copy for good.
         e.needsLoginStreak = (e.needsLoginStreak || 0) + 1;
-        if (e.needsLoginStreak >= 3) {
+        if (e.needsLoginStreak >= 6) { // v1.0.65: 6 consecutive, timer transients must not erase
           e.messages = []; e.preview = null; e.previewAt = null; e.previewKey = null;
         }
       } else {
@@ -1202,16 +1312,17 @@ class HistoryStore {
     // and deletions are reflected.
     const storedHasAssistant = e.messages.some(m => m.role === 'assistant');
     const freshHasAssistant = fresh.some(m => m.role === 'assistant');
-    if (sameThread && e.messages.length && !fresh.length) {
+    if (e.messages.length && !fresh.length) { // v1.0.65: any threadKey — root<->chat flips must not erase
       e.connected = false; e.reason = 'history-not-loaded'; e.needsLogin = false;
       return this.snapshot(profileId); // stored kept, served stale
     }
     e.connected = true; e.reason = null; e.everConnected = true; e.needsLogin = false;
-    if (sameThread && storedHasAssistant && fresh.length && !freshHasAssistant) {
+    if (storedHasAssistant && fresh.length && !freshHasAssistant
+        && (sameThread || fresh.some(m => e.messages.some(x => x.role === m.role && x.text === m.text)))) {
       const known = new Set(e.messages.map(m => m.role + '|' + m.text));
       e.messages = dedupeMessages([...e.messages,
         ...fresh.filter(m => !known.has(m.role + '|' + m.text))]).slice(-MAX_MESSAGES);
-    } else if (sameThread && storedHasAssistant && fresh.length
+    } else if (storedHasAssistant && fresh.length
         && fresh.length < e.messages.length
         && fresh.every(m => e.messages.some(x => x.role === m.role && x.text === m.text))) {
       // Subset partial read: keep the fuller stored copy.
@@ -1239,7 +1350,7 @@ class HistoryStore {
     if (e.reason === 'needs-login' || e.reason === 'logged-out') {
       e.needsLogin = true;
       e.needsLoginStreak = (e.needsLoginStreak || 0) + 1;
-      if (e.needsLoginStreak >= 3) { // sustained: drop stored copy
+      if (e.needsLoginStreak >= 6) { // v1.0.65: 6 consecutive, timer transients must not erase // sustained: drop stored copy
         e.messages = []; e.preview = null; e.previewAt = null; e.previewKey = null;
       }
     }
@@ -1310,6 +1421,48 @@ class HistoryStore {
         at: m.at || null, atLabel: m.at ? null : (m.atLabel || null),
       })),
     };
+  }
+
+  // v1.0.65: persist extracted messages locally (userData state file
+  // only) so an app update/restart never blanks a known chat while
+  // the tile re-renders. Caps mirror extraction caps; restore
+  // re-validates roles/text/time. Never uploaded (profile excludes it).
+  serializeHistory() {
+    const out = {};
+    for (const [pid, e] of this.byProfile) {
+      if (!e.messages.length) continue;
+      out[pid] = { threadKey: e.threadKey,
+        messages: e.messages.slice(-MAX_MESSAGES).map(m => ({
+          role: m.role, text: String(m.text).slice(0, MAX_TEXT),
+          at: m.at || null, atLabel: m.at ? null : validTimeLabel(m.atLabel) })) };
+    }
+    return out;
+  }
+  restoreHistory(obj) {
+    if (!obj || typeof obj !== 'object') return;
+    for (const pid of Object.keys(obj).slice(0, 200)) {
+      const v = obj[pid];
+      if (!v || !Array.isArray(v.messages)) continue;
+      const msgs = dedupeMessages(v.messages
+        .filter(m => m && (m.role === 'user' || m.role === 'assistant')
+          && typeof m.text === 'string' && m.text.trim() && !validTimeLabel(m.text))
+        .map(m => ({ role: m.role, text: m.text.slice(0, MAX_TEXT),
+          at: Number.isFinite(Number(m.at)) && Number(m.at) > 0 ? Number(m.at) : null,
+          atLabel: Number(m.at) > 0 ? null : validTimeLabel(m.atLabel) })))
+        .slice(-MAX_MESSAGES);
+      if (!msgs.length) continue;
+      const e = this._entry(String(pid).slice(0, 80));
+      if (e.messages.length) continue; // live extraction already won
+      e.messages = msgs;
+      e.threadKey = /^[A-Za-z0-9_-]{1,80}$/.test(String(v.threadKey || ''))
+        ? String(v.threadKey) : 'main';
+      e.everConnected = true;
+      e.connected = false; e.reason = 'history-not-loaded'; e.needsLogin = false;
+      const latest = msgs[msgs.length - 1];
+      e.preview = latest.text.replace(/\s+/g, ' ').slice(0, MAX_PREVIEW);
+      e.previewAt = latest.at || null;
+      e.previewKey = messageKey(latest);
+    }
   }
 
   clear(profileId) { this.byProfile.delete(profileId); }

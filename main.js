@@ -201,6 +201,8 @@ let mirrorHistoryTimer = null;
 const mirrorHistoryLogSig = {}; // id -> last logged strategy/count signature
 const mirrorHistoryFetchGate = new mirrorHistory.FetchThrottle(2000); // state-fetch re-extract throttle
 const mirrorHistoryInFlight = new Map(); // id -> extraction promise (coalesce concurrent fetches)
+const historyExtractIds = new Set(); // v1.0.65 ids extracting now: park full-size offscreen (never 0x0)
+const mirrorHistorySavedSig = {}; // id -> last persisted history signature
 // v1.0.22 UI bundle state: bundled renderer counts as UI = app version;
 // a cached bundle in userData/ui-bundle/<uiVersion> wins when valid.
 let activeUiVersion = null; // null until resolved at window creation
@@ -352,6 +354,7 @@ function noteLastGoodUrl(id, raw, source) {
   const clean = normalizeUrl(raw);
   if (lastGoodMuseUrl[id] !== clean) {
     lastGoodMuseUrl[id] = clean;
+    try { saveState(); } catch {} // v1.0.65 persist return-to-conversation across update restart
     logEvent('last-good-url', id,
       `Muse ${id} last-good URL verified (${source || 'load'}): ${urlHostPath(clean)}`);
   }
@@ -1442,6 +1445,21 @@ function applyStateObject(s) {
   if ([1, 3, 5, 10, 24].includes(s.lowTierHours)) lowTierHours = s.lowTierHours;
   if (s.tierLastSyncAt && typeof s.tierLastSyncAt === 'object') tierLastSyncAt = s.tierLastSyncAt;
   if (s.mirrorSeen && typeof s.mirrorSeen === 'object') historyStore.restoreSeen(s.mirrorSeen);
+  // v1.0.65: restored extracted history (local userData only, never in
+  // the Firebase profile) so update/restart serves the known chat
+  // stale at once instead of 'No messages yet' while tiles re-render.
+  if (s.mirrorHistory && typeof s.mirrorHistory === 'object') historyStore.restoreHistory(s.mirrorHistory);
+  // v1.0.65: last-good chat URL persisted (sanitised) — after an update
+  // restart tiles returned to muse.ai home (new-chat, no conversation
+  // in DOM) instead of the conversation, so history read zero.
+  if (s.lastGoodUrls && typeof s.lastGoodUrls === 'object') {
+    for (const [k, v] of Object.entries(s.lastGoodUrls.chat || {})) {
+      if (known.has(Number(k)) && isGoodMuseUrl(v)) lastGoodChatUrl[Number(k)] = normalizeUrl(v);
+    }
+    for (const [k, v] of Object.entries(s.lastGoodUrls.muse || {})) {
+      if (known.has(Number(k)) && isGoodMuseUrl(v)) lastGoodMuseUrl[Number(k)] = normalizeUrl(v);
+    }
+  }
   // v1.0.5: the old optional PIN is gone (superseded by the mandatory
   // login gate). A pinHash left in an older state file is simply ignored
   // here and dropped on the next save; accounts/settings are untouched.
@@ -1479,6 +1497,8 @@ function saveState() {
       language, layout, pinnedSets, priorityMode, priorityOrder,
       autoDownloadUpdates, autoInstallUpdates, uploadDiagnostics, approvalSweep, approvalSweepMinutes, instantUiUpdates, advancedMode, companionEnabled, companionLan, companionTestMode, scheduled, sleepInactive, soundOn, starred: [...starred], templates, theme,
       mirrorShareOff: [], mirrorSeen: historyStore.serializeSeen(),
+      mirrorHistory: historyStore.serializeHistory(), // v1.0.65 local only
+      lastGoodUrls: { chat: lastGoodChatUrl, muse: lastGoodMuseUrl },
       accountNames: ACCOUNTS.map(a => ({ id: a.id, name: a.name, autoName: a.autoName || null, nameSource: a.nameSource || null })),
       engineMode, startInTray, autoStartEngine, idleSleepMinutes, engineNoticeShown, trayDefaultV55,
       accountTiers, lowTierHours, tierLastSyncAt,
@@ -2041,6 +2061,8 @@ function layoutViews(opts) {
     if (loggedIn && st !== 'failed' && st !== 'sleeping'
         && (remoteLoginIds.has(acc.id) || mirrorLeasedIds.has(acc.id)
           || tierAwake.has(acc.id)
+          || (historyExtractIds.has(acc.id)
+            && (idx === -1 || windowHidden || settingsOpen))
           || (alwaysAllow.has(acc.id)
             && (idx === -1 || idleSleptShown.has(acc.id) || windowHidden || settingsOpen)))) {
       assertTileView(acc.id, v, HIDDEN_OFFSCREEN_BOUNDS, true);
@@ -8404,9 +8426,15 @@ async function extractHistoryInner(id, { wake = false, source = 'timer' } = {}) 
       return historyStore.markUnavailable(pid, 'tile-failed');
     }
   }
+  historyExtractIds.add(id); // v1.0.65 park full-size before reading
   try {
     const view = views.get(id);
     if (!view) return historyStore.markUnavailable(pid, 'tile-asleep');
+    layoutViews({ push: false });
+    try {
+      const b = view.getBounds();
+      if (!b || b.width < 200 || b.height < 200) await sleep(350); // let layout/render settle
+    } catch {}
     // v1.0.56 open-with-live-sync retry: a just-woken/just-loaded tile
     // often has no rendered history on the first read. On a thread open
     // retry briefly (2 more reads, spaced) before declaring empty /
@@ -8414,26 +8442,56 @@ async function extractHistoryInner(id, { wake = false, source = 'timer' } = {}) 
     // A connected-empty read on a long-loaded tile is truly empty: no
     // retry delay. Live-sync polls (source thread, already loaded with
     // messages) return on the first read as before.
-    const retryDelays = (source === 'thread' || wake) ? [1200, 2500] : [];
-    let norm = null; let snap = null;
+    // v1.0.65: longer wait/retry until messages (or assistant) appear
+    // or timeout — SPA conversation fetch + virtual-list render can
+    // take well past the old 1.2s+2.5s, and a connected-empty read on
+    // a long-loaded tile was never retried at all. Best read wins;
+    // transient reads are still never applied to the store.
+    const retryDelays = (source === 'thread' || wake)
+      ? [900, 1800, 3200, 5000] : [1500];
+    const storedBefore = historyStore.snapshot(pid).storedMessageCount || 0;
+    let norm = null; let snap = null; let attempts = 0;
+    const scoreOf = n => (n.messages || []).length
+      + ((n.messages || []).some(m => m.role === 'assistant') ? 100 : 0);
     for (let attempt = 0; ; attempt++) {
+      attempts = attempt + 1;
       const raw = await view.webContents.executeJavaScript(mirrorHistory.extractorScript());
-      norm = mirrorHistory.normalizeExtraction(raw);
-      // v1.0.64: transient reads are NOT applied to the store (an
-      // empty / user-only / needs-login first read on a just-woken
-      // sleeping tile used to clear stored history, then the retry
-      // had nothing left to restore). Only the final read updates.
+      const read = mirrorHistory.normalizeExtraction(raw);
+      if (!norm || scoreOf(read) >= scoreOf(norm)) norm = read;
       const hasAssistant = (norm.messages || []).some(m => m.role === 'assistant');
+      if (hasAssistant && norm.messages.length >= 2) break;
       const loadedAt = viewLoadState(id).loadedAt || 0;
-      const justLoaded = loadedAt && Date.now() - loadedAt < 30000;
-      const retryable = attempt < retryDelays.length && (
-        (norm.messages.length === 0 && (justLoaded || wasSleeping || !norm.connected))
-        || (norm.messages.length > 0 && !hasAssistant && (justLoaded || wasSleeping)));
+      const justLoaded = loadedAt && Date.now() - loadedAt < 60000;
+      const retryable = attempt < retryDelays.length && !hasAssistant && (
+        attempt < 1 || justLoaded || wasSleeping || !read.connected
+        || read.populatedLooking || read.messageBlocks > 0 || storedBefore > 0);
       if (!retryable) break;
+      // Virtualized list: nudge the chat scroller to the bottom so
+      // the latest turns mount — only while the tile is not shown
+      // (never yank a tile the owner is looking at).
+      if (!visibleIds().includes(id) || !win || !win.isVisible() || win.isMinimized()) {
+        try {
+          await view.webContents.executeJavaScript(`(() => {
+            const els = [...document.querySelectorAll('*')].filter(e =>
+              e.scrollHeight > e.clientHeight + 100 && e.clientHeight > 100);
+            els.sort((a, b) => b.scrollHeight - a.scrollHeight);
+            if (els[0]) { els[0].scrollTop = els[0].scrollHeight; return true; }
+            return false; })()`);
+        } catch {}
+      }
       await sleep(retryDelays[attempt]);
       if (!views.has(id)) break;
+      layoutViews({ push: false }); // re-assert full-size parking
     }
     snap = historyStore.update(pid, norm);
+    // v1.0.65 persist extracted history locally when it changes, so
+    // the next update/restart serves it stale immediately.
+    try {
+      const hsig = `${snap.storedMessageCount}|${snap.preview || ''}|${snap.threadKey}`;
+      if (snap.storedMessageCount > 0 && mirrorHistorySavedSig[id] !== hsig) {
+        mirrorHistorySavedSig[id] = hsig; saveState();
+      }
+    } catch {}
     // v1.0.62: persist detected not-logged-in state (intro/landing) so
     // every surface shows Login here; a connected extraction clears it.
     try {
@@ -8459,7 +8517,7 @@ async function extractHistoryInner(id, { wake = false, source = 'timer' } = {}) 
       logEvent('mirror-history', id,
         `Muse ${id} history strategy=${norm.strategy} counts=${JSON.stringify(norm.counts)} `
         + `messages=${snap.messageCount} connected=${snap.historyConnected}`
-        + `${snap.historyReason ? ' reason=' + snap.historyReason : ''} thread=${snap.threadKey === 'main' ? 'main' : 'custom'} fetch=${source}`);
+        + `${snap.historyReason ? ' reason=' + snap.historyReason : ''} thread=${snap.threadKey === 'main' ? 'main' : 'custom'} fetch=${source} attempts=${attempts} composer=${norm.hasComposer ? 'yes' : 'no'} container=${norm.hasChatContainer ? 'yes' : 'no'} blocks=${norm.messageBlocks} stored=${snap.storedMessageCount}`);
       // Count-only parity (v1.0.42): visibleBlocks/extracted/excluded/
       // roles/depths/heights, allowlisted keys + numbers ONLY (no text,
       // names, URLs), safe to send for owner count comparison.
@@ -8477,6 +8535,8 @@ async function extractHistoryInner(id, { wake = false, source = 'timer' } = {}) 
     logEvent('mirror-history', id, `Muse ${id} history extraction failed (${(e && e.message) || e})`);
     return historyStore.markUnavailable(pid, 'extraction-empty');
   } finally {
+    historyExtractIds.delete(id);
+    layoutViews({ push: false });
     if (wake && wasHidden && !alwaysAllow.has(id) && !mirrorLeasedIds.has(id)) sleepAccountView(id, 'mirror history done');
   }
 }
