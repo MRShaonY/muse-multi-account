@@ -899,6 +899,19 @@ function createMirror(actions, version, opts = {}) {
           : (typeof a.historyReason === 'string' && a.historyReason !== 'not-shared'
             ? a.historyReason.slice(0, 40) : 'history-not-loaded'),
         previewStale: shared && !!a.previewStale,
+        // v1.0.66 counts-only history diagnostics (no text/names/URLs)
+        historyDiag: a.historyDiag && typeof a.historyDiag === 'object' ? {
+          strategy: String(a.historyDiag.strategy || 'none').slice(0, 30),
+          counts: Object.fromEntries(Object.entries(a.historyDiag.counts || {})
+            .slice(0, 10).map(([k, v]) => [String(k).slice(0, 30), Number(v) || 0])),
+          blocks: Number(a.historyDiag.blocks) || 0,
+          composer: !!a.historyDiag.composer, container: !!a.historyDiag.container,
+          path: ['/', '/chat', '/login', '/other', ''].includes(a.historyDiag.path) ? a.historyDiag.path : '/other',
+          needsLogin: !!a.historyDiag.needsLogin,
+          signInButtons: Number(a.historyDiag.signInButtons) || 0,
+          extracted: Number(a.historyDiag.extracted) || 0,
+          assistant: Number(a.historyDiag.assistant) || 0,
+        } : null,
         viewStatus: leases.has(profileId) ? 'live'
           : (['live','sleeping','offline','failed'].includes(a.viewStatus) ? a.viewStatus : 'sleeping'),
         openClients: leases.has(profileId) ? leases.get(profileId).size : 0,

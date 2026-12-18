@@ -58,7 +58,79 @@ const DOM_CLASS_WORDS = ['message','chat','composer','prose','markdown','bubble'
 function extractorScript() {
   return `(() => {
   var MAXM = ${MAX_MESSAGES}, MAXT = ${MAX_TEXT};
-  function all(root, sel) { try { return Array.prototype.slice.call(root.querySelectorAll(sel)); } catch (e) { return []; } }
+  function all(root, sel) {
+    // v1.0.66: pierce shadow roots + same-origin iframes. Approval
+    // scans always did; history did not — a conversation rendered
+    // inside a shadow root / iframe was invisible (zero extraction,
+    // 'No messages yet' on live v1.0.65 while chat was on screen).
+    var out = [], seen = [];
+    function add(list) {
+      for (var i = 0; i < list.length; i++) {
+        if (seen.indexOf(list[i]) < 0) { seen.push(list[i]); out.push(list[i]); }
+      }
+    }
+    function scan(r, depth) {
+      if (!r || depth > 6) return;
+      try { add(Array.prototype.slice.call(r.querySelectorAll(sel))); } catch (e) {}
+      var els = [];
+      try { els = Array.prototype.slice.call(r.querySelectorAll('*')); } catch (e) {}
+      for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        try { if (el.shadowRoot) scan(el.shadowRoot, depth + 1); } catch (e) {}
+        try {
+          if (String(el.tagName || '').toLowerCase() === 'iframe' && el.contentDocument) {
+            scan(el.contentDocument, depth + 1);
+          }
+        } catch (e) {}
+      }
+    }
+    scan(root, 0);
+    return out;
+  }
+  // Cache the deep universe once per extraction; all() above stays
+  // the fallback for roots/matchers the cache cannot serve.
+  var _deepAll = null;
+  var _allPlain = all;
+  function deepUniverse() {
+    if (_deepAll) return _deepAll;
+    _deepAll = _allPlain(document, '*');
+    return _deepAll;
+  }
+  all = function (root, sel) {
+    try {
+      var uni = deepUniverse();
+      if (root === document) {
+        if (sel === '*') return uni.slice();
+        if (!uni.length || !uni[0].matches) return _allPlain(root, sel);
+        return uni.filter(function (el) {
+          try { return el.matches ? el.matches(sel) : false; } catch (e) { return false; }
+        });
+      }
+      if (root && root.contains) {
+        var containsDeep = function (el) {
+          var n = el, hops = 0;
+          while (n && hops++ < 60) {
+            if (n === root) return true;
+            if (n.parentElement) { n = n.parentElement; continue; }
+            try {
+              var rn = n.getRootNode && n.getRootNode();
+              n = rn && rn.host ? rn.host : (n.parent || null);
+            } catch (e) { n = n.parent || null; }
+          }
+          try { return root.contains(el); } catch (e) { return false; }
+        };
+        var sub = uni.filter(function (el) { return el !== root && containsDeep(el); });
+        if (sel === '*') return sub;
+        var matched = sub.filter(function (el) {
+          try { return el.matches ? el.matches(sel) : false; } catch (e) { return false; }
+        });
+        // Fixture DOMs may lack matches(): fall back to plain scan.
+        if (!matched.length && sub.length && !sub[0].matches) return _allPlain(root, sel);
+        return matched;
+      }
+    } catch (e) {}
+    return _allPlain(root, sel);
+  };
   function attr(el, n) { try { return el.getAttribute ? el.getAttribute(n) : null; } catch (e) { return null; } }
   function cls(el) { return String(el.className || ''); }
   function rawText(el) {
@@ -283,7 +355,11 @@ function extractorScript() {
 
   // ---- v1.0.40 broader strategies (real muse.ai DOM missed s1-s3) ----
   function tagOf(el) { return String(el.tagName || '').toLowerCase(); }
-  function parentOf(el) { return el.parentElement || el.parent || null; }
+  function parentOf(el) {
+    if (el.parentElement || el.parent) return el.parentElement || el.parent;
+    try { var rn = el.getRootNode && el.getRootNode(); return rn && rn.host ? rn.host : null; }
+    catch (e) { return null; }
+  }
   function rectOf(el) {
     try { var r = el.getBoundingClientRect && el.getBoundingClientRect();
       return r ? { left: r.left || 0, right: r.right || 0, width: r.width || 0, top: r.top || 0, height: r.height || 0 } : null;
@@ -1266,6 +1342,16 @@ class HistoryStore {
     const e = this._entry(profileId);
     const prevThreadKey = e.threadKey;
     e.strategy = extraction.strategy; e.counts = extraction.counts || {};
+    // v1.0.66 counts-only diagnostics, served in mirror state so a
+    // zero-history account shows WHY (no text/names/URLs).
+    e.diag = { strategy: extraction.strategy, counts: e.counts,
+      blocks: extraction.messageBlocks || 0,
+      composer: !!extraction.hasComposer, container: !!extraction.hasChatContainer,
+      path: extraction.path || '', needsLogin: !!extraction.needsLogin,
+      signInButtons: extraction.signInButtons || 0,
+      extracted: (extraction.messages || []).length,
+      assistant: (extraction.messages || []).filter(m => m.role === 'assistant').length,
+      at: at };
     e.threadKey = extraction.threadKey || e.threadKey;
     e.updatedAt = at;
     if (!extraction.connected) {
@@ -1397,6 +1483,7 @@ class HistoryStore {
       messageCount: hideForLogin ? 0 : e.messages.length,
       storedMessageCount: e.messages.length,
       storedHasAssistant: e.messages.some(m => m.role === 'assistant'),
+      diag: e.diag || null,
       updatedAt: e.updatedAt,
     };
   }
@@ -1513,4 +1600,41 @@ class FetchThrottle {
   stamp(id, now = Date.now()) { this.lastAt.set(id, now); }
 }
 
-module.exports = { FetchThrottle, extractorScript, normalizeExtraction, dedupeMessages, validTimeLabel, normalizeDomShape, formatDomShape, normalizeParity, formatParity, HistoryStore, messageKey, MAX_MESSAGES, MAX_TEXT, REASONS, STRATEGIES, DOM_TAGS, DOM_ROLES, DOM_ARIA_WORDS, DOM_CLASS_WORDS, PARITY_EXCLUDED, PARITY_HEIGHTS };
+// v1.0.66 accessibility-tree fallback: when DOM extraction is zero
+// but the tile visibly shows a conversation, CDP Accessibility nodes
+// (StaticText) still carry the rendered text. Pure + testable: input
+// is [{role, name}] in tree order; nav/composer/control labels are
+// dropped, consecutive fragments merged, long blocks = assistant,
+// short blocks alternate from the first long anchor. Counts only in
+// diagnostics; text itself is the owner's own chat, served as history.
+const AX_DROP = /^(chat|feed|ideas|goals|library|more|message|send|attach|search|settings|new chat|sign in|log in|allow|deny|approve|decline|copy|retry|edit|share|menu|back|close|home|history|activity|profile|account|upgrade|help)$/i;
+function axMessages(nodes) {
+  const texts = [];
+  for (const n of (Array.isArray(nodes) ? nodes : [])) {
+    if (!n || String(n.role || '') !== 'StaticText') continue;
+    const t = String(n.name || '').replace(/\s+/g, ' ').trim();
+    if (t.length < 2 || AX_DROP.test(t) || validTimeLabel(t)) continue;
+    if (texts.length && texts[texts.length - 1] === t) continue;
+    texts.push(t);
+  }
+  // Merge short fragments into the following long block (AX splits
+  // paragraphs); a standalone short text stays its own message.
+  const blocks = [];
+  let buf = '';
+  for (const t of texts) {
+    if (t.length >= 120) { if (buf) blocks.push(buf); blocks.push(t); buf = ''; }
+    else if (buf && (buf + ' ' + t).length < 120) buf += ' ' + t;
+    else { if (buf) blocks.push(buf); buf = t; }
+  }
+  if (buf) blocks.push(buf);
+  if (!blocks.some(b => b.length >= 120)) return [];
+  let anchor = blocks.findIndex(b => b.length >= 120);
+  return blocks.slice(-MAX_MESSAGES).map((text, i) => {
+    const idx = blocks.length - Math.min(blocks.length, MAX_MESSAGES) + i;
+    const role = text.length >= 120 ? 'assistant'
+      : ((idx - anchor) % 2 === 0 ? 'assistant' : 'user');
+    return { role, text: text.slice(0, MAX_TEXT), at: null, atLabel: null };
+  });
+}
+
+module.exports = { FetchThrottle, extractorScript, normalizeExtraction, dedupeMessages, validTimeLabel, normalizeDomShape, formatDomShape, normalizeParity, formatParity, HistoryStore, messageKey, axMessages, MAX_MESSAGES, MAX_TEXT, REASONS, STRATEGIES, DOM_TAGS, DOM_ROLES, DOM_ARIA_WORDS, DOM_CLASS_WORDS, PARITY_EXCLUDED, PARITY_HEIGHTS };

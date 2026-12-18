@@ -1117,6 +1117,33 @@ const mainWrap = kids => el('main', {}, kids);
     && mainSrc.includes('threadCached: async')
     && mainSrc.includes('existing.promise.catch')
     && mainSrc.includes('wasSleeping'));
+  // v1.0.66: shadow-DOM conversation + AX fallback + diag counts.
+  {
+    const host = el('div', { class: 'hostx' }, []);
+    const shadowKids = [
+      el('div', { 'data-message-author-role': 'user' }, [el('p', {}, [], 'shadow question fixture')]),
+      el('div', { 'data-message-author-role': 'assistant' }, [el('p', {}, [], 'shadow answer fixture with detail')]),
+    ];
+    host.shadowRoot = { querySelectorAll: sel => {
+      const pool = shadowKids.flatMap(c => [c, ...descendants(c)]);
+      return sel === '*' ? pool : pool.filter(e => matches(e, sel.split(',')[0].trim()));
+    } };
+    const n = normalizeExtraction(runExtractor([mainWrap([host]), composer()], '/'));
+    ok('v66 shadow-DOM conversation extracted', n.connected && n.messages.length === 2
+      && n.messages[1].role === 'assistant', n.strategy + ' ' + JSON.stringify(n.counts));
+    const { axMessages } = require('../history');
+    const ax = axMessages([
+      { role: 'StaticText', name: 'Chat' },
+      { role: 'StaticText', name: 'ax question fixture please' },
+      { role: 'StaticText', name: 'ax assistant answer fixture with a long detailed explanation covering the topic in depth for the owner and more than enough characters here' },
+    ]);
+    ok('v66 AX fallback messages both roles', ax.length === 2
+      && ax[0].role === 'user' && ax[1].role === 'assistant', JSON.stringify(ax.map(m => m.role)));
+    const st = new HistoryStore();
+    const snap = st.update('muse-9', n);
+    ok('v66 diag counts in snapshot', !!snap.diag && snap.diag.extracted === 2
+      && snap.diag.assistant === 1 && snap.diag.composer === true);
+  }
   srv.close();
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);

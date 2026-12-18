@@ -8483,6 +8483,46 @@ async function extractHistoryInner(id, { wake = false, source = 'timer' } = {}) 
       if (!views.has(id)) break;
       layoutViews({ push: false }); // re-assert full-size parking
     }
+    // v1.0.66 definitive fallbacks when DOM extraction has no
+    // assistant message: (1) tile may sit on muse.ai home/new-chat —
+    // open the most recent conversation link, re-extract; (2) CDP
+    // accessibility tree StaticText (rendered text even when DOM
+    // selectors/shadow structure defeat the extractor).
+    if (!(norm.messages || []).some(m => m.role === 'assistant') && !norm.needsLogin) {
+      try {
+        const clicked = await view.webContents.executeJavaScript(`(() => {
+          const links = [...document.querySelectorAll('a[href*="/chat/"], a[href*="/c/"], a[href*="thread"]')];
+          const el = links.find(a => a.offsetParent !== null) || links[0];
+          if (!el) return false; el.click(); return true; })()`);
+        if (clicked) {
+          await sleep(2500);
+          const raw2 = await view.webContents.executeJavaScript(mirrorHistory.extractorScript());
+          const read2 = mirrorHistory.normalizeExtraction(raw2);
+          if (scoreOf(read2) > scoreOf(norm)) norm = read2;
+          logEvent('mirror-history', id, `Muse ${id} opened recent chat for history, messages=${(norm.messages || []).length}`);
+        }
+      } catch {}
+    }
+    if (!(norm.messages || []).some(m => m.role === 'assistant') && !norm.needsLogin
+        && norm.hasComposer) {
+      try {
+        const dbg = view.webContents.debugger;
+        if (!dbg.isAttached()) dbg.attach('1.3');
+        const ax = await dbg.sendCommand('Accessibility.getFullAXTree');
+        const nodes = (ax.nodes || []).map(n => ({
+          role: n.role && n.role.value, name: n.name && n.name.value }));
+        const msgs = mirrorHistory.axMessages(nodes);
+        logEvent('mirror-history', id,
+          `Muse ${id} ax-fallback nodes=${nodes.length} messages=${msgs.length}`);
+        if (msgs.length) {
+          norm = { ...norm, connected: true, reason: null,
+            strategy: norm.strategy === 'none' ? 'text-blocks' : norm.strategy,
+            messages: msgs };
+        }
+      } catch (e) {
+        logEvent('mirror-history', id, `Muse ${id} ax-fallback failed (${(e && e.message) || e})`);
+      }
+    }
     snap = historyStore.update(pid, norm);
     // v1.0.65 persist extracted history locally when it changes, so
     // the next update/restart serves it stale immediately.
@@ -8594,6 +8634,7 @@ function mirrorStatePayload() {
         preview: snap.preview, previewAt: snap.previewAt, unread: snap.unread,
         historyConnected: snap.historyConnected, historyReason: snap.historyReason,
         previewStale: snap.previewStale,
+        historyDiag: snap.diag || null, // v1.0.66 counts only
         viewStatus: views.has(a.id) ? (viewLoadState(a.id).status === 'failed' ? 'failed' : 'live') : 'sleeping',
       };
     }),

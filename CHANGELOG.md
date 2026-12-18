@@ -1,3 +1,6 @@
+## v1.0.66 (2026-12-18, published directly)
+History still zero on live v1.0.65. Definitive fallbacks: extractor pierces shadow DOM + same-origin iframes (approval scans always did, history did not — conversation inside shadow/iframe was invisible); if still no assistant, open most recent conversation link (tile on home/new-chat) and re-extract; then CDP Accessibility.getFullAXTree StaticText fallback (axMessages pure/tested). Counts-only historyDiag in mirror state per account (strategy/counts/blocks/composer/container/path/extracted/assistant, no text). Tests history 116 (shadow, AX, diag), all suites green. Automatic update; real DOM unobserved VM.
+
 # Muse Multi — Changelog Also v1.0.55 owner final: desktop UI tray-only — one-time migration forces engine mode + start hidden in tray after login (older saved OFF superseded), no desktop window unless opened from tray (add-account no longer pops it; tray Open to complete a new login), engine/auto-approve/sync continue hidden. Cream light theme default on web/mobile + landing (owner: why so dark — cream like Muse, clean visualization).
 
 ## v1.0.65 (2026-12-18, published directly)
