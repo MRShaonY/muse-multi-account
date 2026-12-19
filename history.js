@@ -41,6 +41,31 @@ const MAX_MESSAGES = 50;      // latest N only
 const MAX_TEXT = 4000;        // per-message character cap
 const MAX_PREVIEW = 160;
 const REASONS = ['tile-asleep', 'logged-out', 'needs-login', 'history-not-loaded', 'extraction-empty', 'tile-failed']; // v1.0.56: no not-shared gate (owner UI, all accounts)
+// v1.0.74 URGENT: v1.0.72 body-text fallback read document.body
+// textContent, which includes inline <script>/<style> — minified JS/CSS
+// was stored and served as assistant messages. Fallback REMOVED.
+// isScriptLikeText purges already-stored junk + guards every intake.
+// Strong signals only, so a real code answer in prose survives.
+function isScriptLikeText(text) {
+  const t = String(text || '');
+  if (!t.trim()) return false;
+  if (/__NEXT_DATA__|self\.__next_f|webpackChunk|sourceMappingURL|<\/?script\b|<\/?style\b/i.test(t)) return true;
+  const cssRules = (t.match(/[.#][\w-]+\s*\{[^}]*:[^}]*\}/g) || []).length;
+  if (cssRules >= 3) return true;
+  if (t.length < 300) return false;
+  const semis = (t.match(/;/g) || []).length;
+  const braces = (t.match(/[{}]/g) || []).length;
+  const jsWords = (t.match(/\b(function|var|let|const|return|=>|require|module\.exports)\b/g) || []).length;
+  const spaces = (t.match(/ /g) || []).length;
+  const spaceRatio = spaces / t.length;
+  // Minified bundle chunk: dense ;{} , JS keywords, almost no spaces.
+  if (semis >= 12 && braces >= 8 && jsWords >= 3 && spaceRatio < 0.08) return true;
+  if (/^\s*(!function|\(function|self\.|window\.|document\.)/.test(t) && semis >= 6 && braces >= 4) return true;
+  return false;
+}
+function purgeScriptMessages(messages) {
+  return (Array.isArray(messages) ? messages : []).filter(m => m && !isScriptLikeText(m.text));
+}
 const STRATEGIES = ['data-role', 'semantic-article', 'class-bubble', 'aria-message', 'prose', 'repeated-siblings', 'text-blocks'];
 // Parity allowlists: the ONLY keys that may appear in [mirror-parity].
 const PARITY_EXCLUDED = ['nav', 'composer', 'controls', 'tooShort', 'duplicate', 'noAnchor', 'actionLine', 'timeOnly', 'capped'];
@@ -152,16 +177,46 @@ function extractorScript() {
   };
   function attr(el, n) { try { return el.getAttribute ? el.getAttribute(n) : null; } catch (e) { return null; } }
   function cls(el) { return String(el.className || ''); }
+  var NON_TEXT = { script: 1, style: 1, noscript: 1, template: 1, link: 1, meta: 1, title: 1, head: 1 };
+  function textExcluding(el) {
+    // v1.0.74: textContent includes <script>/<style> descendants —
+    // never read them. Walk childNodes, skip non-text subtrees.
+    var tg = String((el && el.tagName) || '').toLowerCase();
+    if (!el || NON_TEXT[tg]) return '';
+    var kids = [];
+    try { kids = Array.prototype.slice.call(el.childNodes || el.children || []); } catch (e) {}
+    if (!kids.length) {
+      try { return String(el.textContent || ''); } catch (e) { return ''; }
+    }
+    var out = [];
+    if (typeof el.ownText === 'string' && el.ownText) out.push(el.ownText);
+    for (var i = 0; i < kids.length; i++) {
+      var k = kids[i];
+      if (k.nodeType === 3) { out.push(String(k.textContent || '')); continue; }
+      if (k.tagName) {
+        if (NON_TEXT[String(k.tagName).toLowerCase()]) continue;
+        out.push(textExcluding(k));
+        try { if (k.shadowRoot) out.push(textExcluding(k.shadowRoot)); } catch (e) {}
+      } else if (k.childNodes) out.push(textExcluding(k));
+    }
+    return out.join('\\n');
+  }
   function rawText(el) {
+    if (!el || NON_TEXT[String(el.tagName || '').toLowerCase()]) return '';
     var t = '';
-    try { t = el.innerText != null ? String(el.innerText) : ''; } catch (e) { t = ''; }
+    // If script/style descendants exist, innerText cannot be trusted
+    // to exclude them in every surface — use the excluding walk.
+    var hasNonText = false;
+    try { hasNonText = all(el, 'script, style, noscript, template').length > 0; } catch (e) {}
+    if (hasNonText) t = textExcluding(el);
+    else { try { t = el.innerText != null ? String(el.innerText) : ''; } catch (e) { t = ''; } }
     // v1.0.65: innerText needs rendered layout — Chromium defers it
     // while the tile is tray-hidden / occluded / 0x0, returning ''
     // for a populated chat (every block read empty, extraction zero,
     // 'No messages yet' on live v1.0.64). textContent is the fallback
     // whenever innerText is empty (preload-allow v1.0.14 same lesson).
     if (!t.trim()) {
-      try { t = String(el.textContent || ''); } catch (e) { t = ''; }
+      t = textExcluding(el);
       // v1.0.67: textContent excludes shadow-root text. A message
       // bubble that is (or wraps) a shadow host read empty and was
       // dropped. Append shadow text of el + descendants (only on the
@@ -172,7 +227,7 @@ function extractorScript() {
         var hosts = [el].concat(all(el, '*'));
         for (var hi = 0; hi < hosts.length; hi++) {
           var sr = hosts[hi] && hosts[hi].shadowRoot;
-          if (sr && sr.textContent) t += '\\n' + String(sr.textContent);
+          if (sr) t += '\\n' + textExcluding(sr);
         }
       } catch (e) {}
     }
@@ -1254,7 +1309,7 @@ function normalizeExtraction(raw) {
     const cleaned = cleanMessageText(String(m.text == null ? '' : m.text)
       .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ''));
     let text = cleaned.text;
-    if (!text || validTimeLabel(text)) continue; // time-only: never a message
+    if (!text || validTimeLabel(text) || isScriptLikeText(text)) continue; // time-only/script junk: never a message
     if (text.length > MAX_TEXT) text = text.slice(0, MAX_TEXT) + '…';
     let at = Number(m.at);
     if (!Number.isFinite(at) || at <= 0 || at > Date.now() + 86400000) at = null;
@@ -1459,8 +1514,18 @@ class HistoryStore {
   }
 
   // Apply one normalised extraction. Returns the public snapshot.
+  _purge(e) { // v1.0.74 drop stored script/style junk (v72 body-text leak)
+    const before = e.messages.length;
+    e.messages = purgeScriptMessages(e.messages);
+    if (e.messages.length !== before) {
+      const latest = e.messages[e.messages.length - 1] || null;
+      e.preview = latest ? latest.text.replace(/\s+/g, ' ').slice(0, MAX_PREVIEW) : null;
+      e.previewAt = latest ? (latest.at || null) : null;
+      e.previewKey = latest ? messageKey(latest) : null;
+    }
+  }
   update(profileId, extraction, at = Date.now()) {
-    const e = this._entry(profileId);
+    const e = this._entry(profileId); this._purge(e);
     const prevThreadKey = e.threadKey;
     e.strategy = extraction.strategy; e.counts = extraction.counts || {};
     // v1.0.66 counts-only diagnostics, served in mirror state so a
@@ -1481,7 +1546,7 @@ class HistoryStore {
         extraction.recentAttempt || extraction.recentResult
           ? { ...(extraction.recentAttempt || {}), ...(extraction.recentResult || {}) }
           : null) || e.lastRecent || null)
-        ? { links: e.lastRecent.links, method: e.lastRecent.method, navButtons: e.lastRecent.navButtons, navLabels: e.lastRecent.navLabels, routesTried: e.lastRecent.routesTried, routeHit: e.lastRecent.routeHit, navVisible: e.lastRecent.navVisible, domTotal: e.lastRecent.domTotal, domButtons: e.lastRecent.domButtons, domAnchors: e.lastRecent.domAnchors, domFrames: e.lastRecent.domFrames, domShadow: e.lastRecent.domShadow, bodyTextLen: e.lastRecent.bodyTextLen, readyState: e.lastRecent.readyState, hostClass: e.lastRecent.hostClass, clickLog: e.lastRecent.clickLog, bodySegs: e.lastRecent.bodySegs, bodyMsgs: e.lastRecent.bodyMsgs } : null,
+        ? { links: e.lastRecent.links, method: e.lastRecent.method, navButtons: e.lastRecent.navButtons, navLabels: e.lastRecent.navLabels, routesTried: e.lastRecent.routesTried, routeHit: e.lastRecent.routeHit, navVisible: e.lastRecent.navVisible, domTotal: e.lastRecent.domTotal, domButtons: e.lastRecent.domButtons, domAnchors: e.lastRecent.domAnchors, domFrames: e.lastRecent.domFrames, domShadow: e.lastRecent.domShadow, bodyTextLen: e.lastRecent.bodyTextLen, readyState: e.lastRecent.readyState, hostClass: e.lastRecent.hostClass, clickLog: e.lastRecent.clickLog, searchOverlay: e.lastRecent.searchOverlay } : null,
       recentResult: e.lastRecent
         ? { result: e.lastRecent.result, finalPath: e.lastRecent.finalPath } : null,
       signInButtons: extraction.signInButtons || 0,
@@ -1520,7 +1585,7 @@ class HistoryStore {
     // first-seen fill stamped every old message with the sync time
     // (owner screenshot: all 5:00 PM). Only a real extracted
     // timestamp (at) or visible label (atLabel) is ever shown.
-    const fresh = dedupeMessages((extraction.messages || []).map(m => ({
+    const fresh = dedupeMessages(purgeScriptMessages(extraction.messages || []).map(m => ({
       role: m.role, text: m.text,
       at: Number.isFinite(Number(m.at)) && Number(m.at) > 0 ? Number(m.at) : null,
       atLabel: Number(m.at) > 0 ? null : validTimeLabel(m.atLabel),
@@ -1601,7 +1666,7 @@ class HistoryStore {
   }
 
   snapshot(profileId) {
-    const e = this._entry(profileId);
+    const e = this._entry(profileId); this._purge(e);
     const hideForLogin = !!e.needsLogin && !e.connected;
     return {
       historyConnected: e.connected,
@@ -1653,6 +1718,7 @@ class HistoryStore {
   serializeHistory() {
     const out = {};
     for (const [pid, e] of this.byProfile) {
+      e.messages = purgeScriptMessages(e.messages);
       if (!e.messages.length) continue;
       out[pid] = { threadKey: e.threadKey,
         messages: e.messages.slice(-MAX_MESSAGES).map(m => ({
@@ -1668,7 +1734,7 @@ class HistoryStore {
       if (!v || !Array.isArray(v.messages)) continue;
       const msgs = dedupeMessages(v.messages
         .filter(m => m && (m.role === 'user' || m.role === 'assistant')
-          && typeof m.text === 'string' && m.text.trim() && !validTimeLabel(m.text))
+          && typeof m.text === 'string' && m.text.trim() && !validTimeLabel(m.text) && !isScriptLikeText(m.text))
         .map(m => ({ role: m.role, text: m.text.slice(0, MAX_TEXT),
           at: Number.isFinite(Number(m.at)) && Number(m.at) > 0 ? Number(m.at) : null,
           atLabel: Number(m.at) > 0 ? null : validTimeLabel(m.atLabel) })))
@@ -1750,7 +1816,7 @@ function axMessages(nodes) {
   for (const n of (Array.isArray(nodes) ? nodes : [])) {
     if (!n || String(n.role || '') !== 'StaticText') continue;
     const t = String(n.name || '').replace(/\s+/g, ' ').trim();
-    if (t.length < 2 || AX_DROP.test(t) || AX_INTRO.test(t) || validTimeLabel(t)) continue;
+    if (t.length < 2 || AX_DROP.test(t) || AX_INTRO.test(t) || validTimeLabel(t) || isScriptLikeText(t)) continue;
     if (texts.length && texts[texts.length - 1] === t) continue;
     texts.push(t);
   }
@@ -1843,7 +1909,7 @@ function axFallbackAllowed(norm) {
 // validation then DIRECT loadURL navigation (main.js), real-input
 // click fallback at the element centre. Candidate hrefs stay
 // host-side only — diag carries counts/method/result/coarse path.
-const RECENT_METHODS = ['none', 'nav', 'click', 'sidebar+nav', 'sidebar+click', 'menu+nav', 'menu+click', 'more+nav', 'more+click', 'route+nav', 'route+click', 'route', 'search+nav', 'search+click', 'chat+nav', 'chat+click', 'body-text'];
+const RECENT_METHODS = ['none', 'nav', 'click', 'sidebar+nav', 'sidebar+click', 'menu+nav', 'menu+click', 'more+nav', 'more+click', 'route+nav', 'route+click', 'route', 'search+nav', 'search+click', 'chat+nav', 'chat+click'];
 const NAV_LABELS = ['chat','chats','feed','ideas','goals','library','more','menu','activity','history','search','new chat','approvals','side chats','recent','conversations','home','settings','profile','hamburger'];
 const RECENT_ROUTES = ['/chats','/chat','/history','/activity','/conversations','/threads','/side-chats'];
 function normalizeNavLabels(raw){const out=[];for(const v of (Array.isArray(raw)?raw:[])){const k=String(v||'').toLowerCase().trim();if(NAV_LABELS.includes(k)&&!out.includes(k))out.push(k);}return out.slice(0,20);}
@@ -1883,10 +1949,13 @@ function normalizeRecentDiag(raw) {
     hostClass: ['muse','muse-sub','other','blank'].includes(raw.hostClass) ? raw.hostClass : 'other',
     clickLog: (Array.isArray(raw.clickLog) ? raw.clickLog : [])
       .map(v => String(v || ''))
-      .filter(v => /^(search|chat|more|activity|hamburger|sidebar|body|home):(found|missing|clicked|links\d{1,3}|dom\d{1,6}|segs\d{1,3}|msgs\d{1,3})$/.test(v))
+      .filter(v => /^(search|chat|more|activity|hamburger|sidebar|home):(found|missing|clicked|links\d{1,3}|dom\d{1,6}|ov\d{1,3})$/.test(v))
       .slice(0, 24),
-    bodySegs: Math.max(0, Math.min(999, Number(raw.bodySegs) || 0)),
-    bodyMsgs: Math.max(0, Math.min(999, Number(raw.bodyMsgs) || 0)),
+    // v1.0.74 search-overlay DOM inspection, counts ONLY.
+    searchOverlay: (() => { const o = (raw.searchOverlay && typeof raw.searchOverlay === 'object') ? raw.searchOverlay : {};
+      const n = v => Math.max(0, Math.min(9999, Number(v) || 0));
+      return { containers: n(o.containers), inputs: n(o.inputs), options: n(o.options),
+        links: n(o.links), buttons: n(o.buttons), items: n(o.items), visible: n(o.visible) }; })(),
   };
 }
 const RECENT_BAD_SEG = /^(new|home|settings|login|signin|sign-in|auth|feed|goals|library|ideas|profile|account|help|upgrade|search|history|chats|conversations|threads|chat|conversation|thread)$/i;
@@ -1965,6 +2034,64 @@ function recentScanCore() {
     })(document, 0);
     return out;
   }
+  var NON_TEXT2 = { script: 1, style: 1, noscript: 1, template: 1, link: 1, meta: 1, title: 1, head: 1 };
+  function visibleTextLen(el) {
+    if (!el || NON_TEXT2[tagOf(el)]) return 0;
+    var kids = [];
+    try { kids = Array.prototype.slice.call(el.childNodes || el.children || []); } catch (e) {}
+    if (!kids.length) { try { return String(el.textContent || '').length; } catch (e) { return 0; } }
+    var n = 0;
+    for (var i = 0; i < kids.length; i++) {
+      var k = kids[i];
+      if (k.nodeType === 3) n += String(k.textContent || '').length;
+      else if (k.tagName && !NON_TEXT2[String(k.tagName).toLowerCase()]) n += visibleTextLen(k);
+      else if (!k.tagName && k.childNodes) n += visibleTextLen(k);
+    }
+    return n;
+  }
+  // v1.0.74 search-overlay inspection: counts ONLY (no text/labels/hrefs).
+  function textOf(el) {
+    if (!el || NON_TEXT2[tagOf(el)]) return '';
+    var kids=[]; try{kids=Array.prototype.slice.call(el.childNodes||el.children||[]);}catch(e){}
+    if(!kids.length){try{return String(el.textContent||'');}catch(e){return '';}}
+    var out=[]; if(typeof el.ownText==='string'&&el.ownText)out.push(el.ownText);
+    for(var i=0;i<kids.length;i++){var k=kids[i];
+      if(k.nodeType===3)out.push(String(k.textContent||''));
+      else if(k.tagName&&!NON_TEXT2[String(k.tagName).toLowerCase()])out.push(textOf(k));
+      else if(!k.tagName&&k.childNodes)out.push(textOf(k));}
+    return out.join(' ');
+  }
+  function overlayDiag() {
+    var els = deepAll(), containers = [];
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i], role = attr(el, 'role').toLowerCase();
+      var c = (attr(el, 'class') + ' ' + attr(el, 'data-testid')).toLowerCase();
+      if (role === 'dialog' || role === 'alertdialog' || role === 'listbox'
+          || attr(el, 'aria-modal') === 'true'
+          || /(dialog|overlay|modal|palette|search-results|search-overlay|command)/.test(c)) containers.push(el);
+    }
+    var out = { containers: containers.length, inputs: 0, options: 0, links: 0, buttons: 0, items: 0, visible: 0 };
+    function inside(el) {
+      var n = el, hops = 0;
+      while (n && hops++ < 30) { if (containers.indexOf(n) >= 0) return true;
+        n = n.parentElement || (n.parentNode && n.parentNode.host) || null; }
+      return false;
+    }
+    for (var j = 0; j < els.length; j++) {
+      var e2 = els[j];
+      if (containers.length && !inside(e2)) continue;
+      if (!containers.length) continue;
+      var tg = tagOf(e2), r2 = attr(e2, 'role').toLowerCase();
+      if (tg === 'input' || tg === 'textarea' || r2 === 'searchbox' || r2 === 'textbox' || r2 === 'combobox') out.inputs++;
+      if (r2 === 'option' || r2 === 'menuitem' || r2 === 'listitem') out.options++;
+      if (tg === 'a') out.links++;
+      if (tg === 'button' || r2 === 'button') out.buttons++;
+      var tab = attr(e2, 'tabindex');
+      if (tg === 'li' || (tab !== '' && Number(tab) >= 0) || attr(e2, 'style').toLowerCase().indexOf('pointer') >= 0) out.items++;
+      if (isVisible(e2)) out.visible++;
+    }
+    return out;
+  }
   function domDiag() {
     var els = deepAll(), btns = 0, anchors = 0, frames = 0, shadow = 0;
     for (var i = 0; i < els.length; i++) {
@@ -1975,7 +2102,7 @@ function recentScanCore() {
       try { if (els[i].shadowRoot) shadow++; } catch (e) {}
     }
     var bt = 0;
-    try { bt = String((document.body && document.body.textContent) || '').length; } catch (e) {}
+    try { bt = visibleTextLen(document.body); } catch (e) {}
     var host = '';
     try { host = String((location && location.hostname) || ''); } catch (e) {}
     return {
@@ -2057,8 +2184,10 @@ function recentScanCore() {
   }
   var CONTROL_LABEL = /^(new chat|new conversation|settings|search|home|feed|ideas|goals|library|more|menu|history|chats|conversations|sign in|log in|profile|account|upgrade|help|close|back)$/i;
   function labelOf(el) {
+    if (NON_TEXT2[tagOf(el)]) return '';
     var t = '';
-    try { t = String(el.innerText || el.textContent || ''); } catch (e) {}
+    try { t = String(el.innerText || ''); } catch (e) {}
+    if (!t.trim()) t = textOf(el);
     return t.replace(/\\s+/g, ' ').trim();
   }
   function inSidebar(el) {
@@ -2078,6 +2207,7 @@ function recentScanCore() {
     for (var i = 0; i < els.length; i++) {
       var el = els[i];
       var tg = tagOf(el);
+      if (NON_TEXT2[tg]) continue;
       var role = attr(el, 'role').toLowerCase();
       var href = hrefOf(el);
       var tab = attr(el, 'tabindex');
@@ -2195,6 +2325,7 @@ function recentScanScript() {
     sidebar: side ? { visible: !!side.visible, x: side.x, y: side.y } : null,
     nav: navDiag(),
     dom: domDiag(),
+    overlay: overlayDiag(),
   };
 })()`;
 }
@@ -2247,49 +2378,4 @@ function recentClickScript(ord) {
 }
 
 
-// v1.0.72 body-text segment fallback. Live v71: bodyTextLen=90677,
-// domTotal=405, nav labels present, links=0, blocks=0 — a huge text
-// body is rendered but no strategy/link sees it. Only LONG segments
-// (>=240 chars, at least 3) become assistant messages, so nav/sidebar
-// titles/previews/home chrome cannot become fake history.
-const BODY_CHROME = /^(chat|chats|feed|ideas|goals|library|more|menu|search|new chat|settings|profile|home|history|activity|approvals|side chats|recent|conversations|sign in|log in|upgrade|help|close|back|send|attach|copy|retry|edit|allow|deny|learn more about muse|a guided tour of muse.*)$/i;
-function bodyTextSegments(text) {
-  const raw = String(text || '').replace(/\r/g, '');
-  const paras = raw.split(/\n\s*\n/).flatMap(block => {
-    const lines = block.split('\n').map(l => l.trim()).filter(Boolean);
-    const out = []; let cur = '';
-    for (const line of lines) {
-      if (BODY_CHROME.test(line) || /^\d{1,2}:\d{2}\s*(am|pm)?$/i.test(line)) {
-        if (cur) { out.push(cur); cur = ''; }
-        continue;
-      }
-      if (line.length >= 240) { if (cur) { out.push(cur); cur = ''; } out.push(line); }
-      else cur = cur ? cur + ' ' + line : line;
-      if (cur.length >= 400) { out.push(cur); cur = ''; }
-    }
-    if (cur) out.push(cur);
-    return out;
-  });
-  const segs = [];
-  for (const p of paras) {
-    const t = p.replace(/\s+/g, ' ').trim();
-    if (t.length < 240 || BODY_CHROME.test(t)) continue;
-    if (segs.length && segs[segs.length - 1] === t) continue;
-    segs.push(t.slice(0, MAX_TEXT));
-  }
-  return segs;
-}
-function bodyTextMessages(text) {
-  const segs = bodyTextSegments(text);
-  if (segs.length < 3) return { segments: segs.length, messages: [] };
-  return { segments: segs.length,
-    messages: segs.slice(-MAX_MESSAGES).map(t => ({ role: 'assistant', text: t, at: null })) };
-}
-function bodyTextScript() {
-  return `(() => {
-    var t = '';
-    try { t = String((document.body && (document.body.innerText || document.body.textContent)) || ''); } catch (e) {}
-    return { text: t.slice(0, 200000), len: t.length };
-  })()`;
-}
-module.exports = { bodyTextSegments, bodyTextMessages, bodyTextScript, NAV_LABELS, RECENT_ROUTES, normalizeNavLabels, validateRecentRoute, recentNavScript, recentChatGuard, axFallbackAllowed, recentScanScript, recentSidebarScript, recentClickScript, validateRecentHref, normalizeRecentDiag, coarsePathClass, isConversationPath, RECENT_METHODS, RECENT_RESULTS, FetchThrottle, extractorScript, normalizeExtraction, dedupeMessages, validTimeLabel, normalizeDomShape, formatDomShape, normalizeParity, formatParity, HistoryStore, messageKey, axMessages, MAX_MESSAGES, MAX_TEXT, REASONS, STRATEGIES, DOM_TAGS, DOM_ROLES, DOM_ARIA_WORDS, DOM_CLASS_WORDS, PARITY_EXCLUDED, PARITY_HEIGHTS };
+module.exports = { isScriptLikeText, purgeScriptMessages, NAV_LABELS, RECENT_ROUTES, normalizeNavLabels, validateRecentRoute, recentNavScript, recentChatGuard, axFallbackAllowed, recentScanScript, recentSidebarScript, recentClickScript, validateRecentHref, normalizeRecentDiag, coarsePathClass, isConversationPath, RECENT_METHODS, RECENT_RESULTS, FetchThrottle, extractorScript, normalizeExtraction, dedupeMessages, validTimeLabel, normalizeDomShape, formatDomShape, normalizeParity, formatParity, HistoryStore, messageKey, axMessages, MAX_MESSAGES, MAX_TEXT, REASONS, STRATEGIES, DOM_TAGS, DOM_ROLES, DOM_ARIA_WORDS, DOM_CLASS_WORDS, PARITY_EXCLUDED, PARITY_HEIGHTS };

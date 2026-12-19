@@ -540,7 +540,7 @@ function diagHtml(a){var d=a&&a.historyDiag;if(!d)return '<div class="hint" styl
   +' container='+(d.container?'yes':'no')+' path='+escHtml(d.path||'')
   +' needsLogin='+(d.needsLogin?'yes':'no')+' signIn='+(Number(d.signInButtons)||0)
   +(d.axUsed?' ax=yes':'')+(d.recentGuard?' recentGuard='+escHtml(d.recentGuard):'')
-  +(d.recentAttempt?' recentAttempt links='+(Number(d.recentAttempt.links)||0)+' method='+escHtml(d.recentAttempt.method||'none')+' navButtons='+(Number(d.recentAttempt.navButtons)||0)+' navLabels='+escHtml((d.recentAttempt.navLabels||[]).join(','))+' routesTried='+(Number(d.recentAttempt.routesTried)||0)+(d.recentAttempt.routeHit?' routeHit='+escHtml(d.recentAttempt.routeHit):'')+' navVisible='+(Number(d.recentAttempt.navVisible)||0)+' domTotal='+(Number(d.recentAttempt.domTotal)||0)+' domButtons='+(Number(d.recentAttempt.domButtons)||0)+' domAnchors='+(Number(d.recentAttempt.domAnchors)||0)+' domFrames='+(Number(d.recentAttempt.domFrames)||0)+' domShadow='+(Number(d.recentAttempt.domShadow)||0)+' bodyTextLen='+(Number(d.recentAttempt.bodyTextLen)||0)+' readyState='+escHtml(d.recentAttempt.readyState||'')+' hostClass='+escHtml(d.recentAttempt.hostClass||'')+' clicks='+escHtml((d.recentAttempt.clickLog||[]).join(','))+' bodySegs='+(Number(d.recentAttempt.bodySegs)||0)+' bodyMsgs='+(Number(d.recentAttempt.bodyMsgs)||0):'')
+  +(d.recentAttempt?' recentAttempt links='+(Number(d.recentAttempt.links)||0)+' method='+escHtml(d.recentAttempt.method||'none')+' navButtons='+(Number(d.recentAttempt.navButtons)||0)+' navLabels='+escHtml((d.recentAttempt.navLabels||[]).join(','))+' routesTried='+(Number(d.recentAttempt.routesTried)||0)+(d.recentAttempt.routeHit?' routeHit='+escHtml(d.recentAttempt.routeHit):'')+' navVisible='+(Number(d.recentAttempt.navVisible)||0)+' domTotal='+(Number(d.recentAttempt.domTotal)||0)+' domButtons='+(Number(d.recentAttempt.domButtons)||0)+' domAnchors='+(Number(d.recentAttempt.domAnchors)||0)+' domFrames='+(Number(d.recentAttempt.domFrames)||0)+' domShadow='+(Number(d.recentAttempt.domShadow)||0)+' bodyTextLen='+(Number(d.recentAttempt.bodyTextLen)||0)+' readyState='+escHtml(d.recentAttempt.readyState||'')+' hostClass='+escHtml(d.recentAttempt.hostClass||'')+' clicks='+escHtml((d.recentAttempt.clickLog||[]).join(','))+' overlay='+(d.recentAttempt.searchOverlay?('c'+(Number(d.recentAttempt.searchOverlay.containers)||0)+'/in'+(Number(d.recentAttempt.searchOverlay.inputs)||0)+'/opt'+(Number(d.recentAttempt.searchOverlay.options)||0)+'/lnk'+(Number(d.recentAttempt.searchOverlay.links)||0)+'/btn'+(Number(d.recentAttempt.searchOverlay.buttons)||0)+'/itm'+(Number(d.recentAttempt.searchOverlay.items)||0)+'/vis'+(Number(d.recentAttempt.searchOverlay.visible)||0)):'none'):'')
   +(d.recentResult?' recentResult='+escHtml(d.recentResult.result||'')+' finalPath='+escHtml(d.recentResult.finalPath||''):'')
   +'<br>'+escHtml(counts)+'</div>';}
 function renderControls(s){var g=document.getElementById('controlsList');var html='';
@@ -936,7 +936,7 @@ function createMirror(actions, version, opts = {}) {
           // v1.0.69 counts-only recent-open diag, strict allowlists
           recentAttempt: a.historyDiag.recentAttempt && typeof a.historyDiag.recentAttempt === 'object' ? {
             links: Math.max(0, Math.min(999, Number(a.historyDiag.recentAttempt.links) || 0)),
-            method: ['none','nav','click','sidebar+nav','sidebar+click','menu+nav','menu+click','more+nav','more+click','route+nav','route+click','route','search+nav','search+click','chat+nav','chat+click','body-text']
+            method: ['none','nav','click','sidebar+nav','sidebar+click','menu+nav','menu+click','more+nav','more+click','route+nav','route+click','route','search+nav','search+click','chat+nav','chat+click']
               .includes(a.historyDiag.recentAttempt.method) ? a.historyDiag.recentAttempt.method : 'none',
             navButtons: Math.max(0, Math.min(999, Number(a.historyDiag.recentAttempt.navButtons) || 0)),
             navLabels: (Array.isArray(a.historyDiag.recentAttempt.navLabels) ? a.historyDiag.recentAttempt.navLabels : [])
@@ -955,8 +955,9 @@ function createMirror(actions, version, opts = {}) {
             clickLog: (Array.isArray(a.historyDiag.recentAttempt.clickLog) ? a.historyDiag.recentAttempt.clickLog : [])
               .map(v => String(v || ''))
               .filter(v => /^(search|chat|more|activity|hamburger|sidebar|body):(found|missing|clicked|links\d{1,3}|dom\d{1,6}|segs\d{1,3}|msgs\d{1,3})$/.test(v)).slice(0, 24),
-            bodySegs: Math.max(0, Math.min(999, Number(a.historyDiag.recentAttempt.bodySegs) || 0)),
-            bodyMsgs: Math.max(0, Math.min(999, Number(a.historyDiag.recentAttempt.bodyMsgs) || 0)),
+            searchOverlay: (() => { const o=(a.historyDiag.recentAttempt.searchOverlay&&typeof a.historyDiag.recentAttempt.searchOverlay==='object')?a.historyDiag.recentAttempt.searchOverlay:{};
+              const n=v=>Math.max(0,Math.min(9999,Number(v)||0));
+              return {containers:n(o.containers),inputs:n(o.inputs),options:n(o.options),links:n(o.links),buttons:n(o.buttons),items:n(o.items),visible:n(o.visible)}; })(),
           } : null,
           recentResult: a.historyDiag.recentResult && typeof a.historyDiag.recentResult === 'object' ? {
             result: ['navigated','still-home','no-links','error']
