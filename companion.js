@@ -540,7 +540,7 @@ function diagHtml(a){var d=a&&a.historyDiag;if(!d)return '<div class="hint" styl
   +' container='+(d.container?'yes':'no')+' path='+escHtml(d.path||'')
   +' needsLogin='+(d.needsLogin?'yes':'no')+' signIn='+(Number(d.signInButtons)||0)
   +(d.axUsed?' ax=yes':'')+(d.recentGuard?' recentGuard='+escHtml(d.recentGuard):'')
-  +(d.recentAttempt?' recentAttempt links='+(Number(d.recentAttempt.links)||0)+' method='+escHtml(d.recentAttempt.method||'none'):'')
+  +(d.recentAttempt?' recentAttempt links='+(Number(d.recentAttempt.links)||0)+' method='+escHtml(d.recentAttempt.method||'none')+' navButtons='+(Number(d.recentAttempt.navButtons)||0)+' navLabels='+escHtml((d.recentAttempt.navLabels||[]).join(','))+' routesTried='+(Number(d.recentAttempt.routesTried)||0)+(d.recentAttempt.routeHit?' routeHit='+escHtml(d.recentAttempt.routeHit):''):'')
   +(d.recentResult?' recentResult='+escHtml(d.recentResult.result||'')+' finalPath='+escHtml(d.recentResult.finalPath||''):'')
   +'<br>'+escHtml(counts)+'</div>';}
 function renderControls(s){var g=document.getElementById('controlsList');var html='';
@@ -936,8 +936,13 @@ function createMirror(actions, version, opts = {}) {
           // v1.0.69 counts-only recent-open diag, strict allowlists
           recentAttempt: a.historyDiag.recentAttempt && typeof a.historyDiag.recentAttempt === 'object' ? {
             links: Math.max(0, Math.min(999, Number(a.historyDiag.recentAttempt.links) || 0)),
-            method: ['none','nav','click','sidebar+nav','sidebar+click']
+            method: ['none','nav','click','sidebar+nav','sidebar+click','menu+nav','menu+click','more+nav','more+click','route+nav','route+click','route']
               .includes(a.historyDiag.recentAttempt.method) ? a.historyDiag.recentAttempt.method : 'none',
+            navButtons: Math.max(0, Math.min(999, Number(a.historyDiag.recentAttempt.navButtons) || 0)),
+            navLabels: (Array.isArray(a.historyDiag.recentAttempt.navLabels) ? a.historyDiag.recentAttempt.navLabels : [])
+              .map(v => String(v || '').toLowerCase()).filter(v => ['chat','chats','feed','ideas','goals','library','more','menu','activity','history','search','new chat','approvals','side chats','recent','conversations','home','settings','profile','hamburger'].includes(v)).slice(0, 20),
+            routesTried: Math.max(0, Math.min(99, Number(a.historyDiag.recentAttempt.routesTried) || 0)),
+            routeHit: ['/chats','/chat','/history','/activity','/conversations','/threads','/side-chats'].includes(a.historyDiag.recentAttempt.routeHit) ? a.historyDiag.recentAttempt.routeHit : null,
           } : null,
           recentResult: a.historyDiag.recentResult && typeof a.historyDiag.recentResult === 'object' ? {
             result: ['navigated','still-home','no-links','error']

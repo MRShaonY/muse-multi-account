@@ -1480,7 +1480,7 @@ class HistoryStore {
         extraction.recentAttempt || extraction.recentResult
           ? { ...(extraction.recentAttempt || {}), ...(extraction.recentResult || {}) }
           : null) || e.lastRecent || null)
-        ? { links: e.lastRecent.links, method: e.lastRecent.method } : null,
+        ? { links: e.lastRecent.links, method: e.lastRecent.method, navButtons: e.lastRecent.navButtons, navLabels: e.lastRecent.navLabels, routesTried: e.lastRecent.routesTried, routeHit: e.lastRecent.routeHit } : null,
       recentResult: e.lastRecent
         ? { result: e.lastRecent.result, finalPath: e.lastRecent.finalPath } : null,
       signInButtons: extraction.signInButtons || 0,
@@ -1847,7 +1847,11 @@ function axFallbackAllowed(norm) {
 // validation then DIRECT loadURL navigation (main.js), real-input
 // click fallback at the element centre. Candidate hrefs stay
 // host-side only — diag carries counts/method/result/coarse path.
-const RECENT_METHODS = ['none', 'nav', 'click', 'sidebar+nav', 'sidebar+click'];
+const RECENT_METHODS = ['none', 'nav', 'click', 'sidebar+nav', 'sidebar+click', 'menu+nav', 'menu+click', 'more+nav', 'more+click', 'route+nav', 'route+click', 'route'];
+const NAV_LABELS = ['chat','chats','feed','ideas','goals','library','more','menu','activity','history','search','new chat','approvals','side chats','recent','conversations','home','settings','profile','hamburger'];
+const RECENT_ROUTES = ['/chats','/chat','/history','/activity','/conversations','/threads','/side-chats'];
+function normalizeNavLabels(raw){const out=[];for(const v of (Array.isArray(raw)?raw:[])){const k=String(v||'').toLowerCase().trim();if(NAV_LABELS.includes(k)&&!out.includes(k))out.push(k);}return out.slice(0,20);}
+function validateRecentRoute(route,homeUrl){let home;try{home=new URL(String(homeUrl||'https://muse.ai/'));}catch{return null;}if(!RECENT_ROUTES.includes(String(route||'')))return null;const u=new URL(route,home);if(u.origin!==home.origin)return null;const mh=home.hostname==='muse.ai'||home.hostname.endsWith('.muse.ai');if(mh&&u.protocol!=='https:')return null;return u.href;}
 const RECENT_RESULTS = ['navigated', 'still-home', 'no-links', 'error'];
 function coarsePathClass(raw) {
   const p = String(raw || '');
@@ -1867,6 +1871,10 @@ function normalizeRecentDiag(raw) {
     result: RECENT_RESULTS.includes(raw.result) ? raw.result : 'error',
     finalPath: ['/', '/chat', '/login', '/other', ''].includes(raw.finalPath)
       ? raw.finalPath : coarsePathClass(raw.finalPath),
+    navButtons: Math.max(0, Math.min(999, Number(raw.navButtons) || 0)),
+    navLabels: normalizeNavLabels(raw.navLabels),
+    routesTried: Math.max(0, Math.min(99, Number(raw.routesTried) || 0)),
+    routeHit: RECENT_ROUTES.includes(raw.routeHit) ? raw.routeHit : null,
   };
 }
 const RECENT_BAD_SEG = /^(new|home|settings|login|signin|sign-in|auth|feed|goals|library|ideas|profile|account|help|upgrade|search|history|chats|conversations|threads|chat|conversation|thread)$/i;
@@ -2060,6 +2068,50 @@ function recentScanCore() {
     }
     return best;
   }
+  var NAV_ALLOW = ['chat','chats','feed','ideas','goals','library','more','menu','activity','history','search','new chat','approvals','side chats','recent','conversations','home','settings','profile','hamburger'];
+  function navLabelOf(el) {
+    var raw = (attr(el,'aria-label')+' '+attr(el,'title')+' '+labelOf(el)).replace(/\\s+/g,' ').trim().toLowerCase();
+    for (var i=0;i<NAV_ALLOW.length;i++) {
+      var k=NAV_ALLOW[i];
+      if (raw===k) return k;
+      if (new RegExp('(^|\\\\b)'+k.replace(/ /g,'\\s+')+'(\\\\b|$)').test(raw) && raw.length<=40) return k;
+    }
+    var cls=(attr(el,'class')+' '+attr(el,'data-testid')).toLowerCase();
+    if (/(hamburger|menu-button|sidebar-toggle|drawer-toggle)/.test(cls)) return 'hamburger';
+    if (/^[☰≡]$/.test(raw)) return 'hamburger';
+    return '';
+  }
+  function navButtons() {
+    var els=deepAll(), out=[];
+    for (var i=0;i<els.length;i++) {
+      var el=els[i], tg=tagOf(el), role=attr(el,'role').toLowerCase();
+      if (!(tg==='button'||tg==='a'||role==='button'||role==='link'||role==='tab'||role==='menuitem')) continue;
+      if (!isVisible(el)) continue;
+      var lab=navLabelOf(el), c=centre(el), r=rectOf(el);
+      out.push({el:el,label:lab,x:c.x,y:c.y,left:r?r.left:9999,top:r?r.top:9999,width:r?r.width:0,height:r?r.height:0,
+        expanded:attr(el,'aria-expanded'), haspopup:attr(el,'aria-haspopup')});
+    }
+    return out;
+  }
+  function navDiag() {
+    var btns=navButtons(), labels=[];
+    btns.forEach(function(b){ if(b.label&&labels.indexOf(b.label)<0)labels.push(b.label); });
+    return { buttons: btns.length, labels: labels.slice(0,20) };
+  }
+  function navOpener(kind) {
+    var btns=navButtons(), i, b;
+    if (kind==='hamburger') {
+      for(i=0;i<btns.length;i++){b=btns[i];if(b.label==='hamburger'||b.label==='menu')return b;}
+      // icon-only small button top-left (real Muse header ≡)
+      var tl=btns.filter(function(x){return !x.label&&x.left<90&&x.top<130&&x.width>0&&x.width<=70&&x.height>0&&x.height<=70;})
+        .sort(function(a,c){return (a.top-c.top)||(a.left-c.left);});
+      return tl[0]||null;
+    }
+    var want={more:['more'],chat:['chat','chats'],activity:['activity','approvals','history','chats','side chats','conversations','recent']}[kind]||[kind];
+    for(var w=0;w<want.length;w++) for(i=0;i<btns.length;i++) if(btns[i].label===want[w]) return btns[i];
+    return null;
+  }
+
   `;
 }
 function recentScanScript() {
@@ -2071,6 +2123,7 @@ function recentScanScript() {
       return { href: o.href, visible: !!o.visible, x: o.x, y: o.y, ord: o.ord };
     }),
     sidebar: side ? { visible: !!side.visible, x: side.x, y: side.y } : null,
+    nav: navDiag(),
   };
 })()`;
 }
@@ -2087,6 +2140,20 @@ function recentSidebarScript(doClick) {
     try { side.el.click(); clicked = true; } catch (e) {}
   }
   return { found: true, clicked: clicked, x: side.x, y: side.y, visible: !!side.visible };
+})()`;
+}
+function recentNavScript(kind, doClick) {
+  const k = ['hamburger','more','chat','activity'].includes(kind) ? kind : 'hamburger';
+  return `(() => { ${recentScanCore()}
+  var side = navOpener('${k}');
+  var diag = navDiag();
+  if (!side) return { found: false, clicked: false, x: null, y: null, label: '', nav: diag };
+  var clicked = false;
+  if (${doClick ? 'true' : 'false'}) {
+    try { if (side.el.scrollIntoView) side.el.scrollIntoView({ block: 'center' }); } catch (e) {}
+    try { side.el.click(); clicked = true; } catch (e) {}
+  }
+  return { found: true, clicked: clicked, x: side.x, y: side.y, label: side.label || '', nav: diag };
 })()`;
 }
 // Re-find candidate #ord (same scan/sort as recentScanScript),
@@ -2108,4 +2175,4 @@ function recentClickScript(ord) {
 })()`;
 }
 
-module.exports = { recentChatGuard, axFallbackAllowed, recentScanScript, recentSidebarScript, recentClickScript, validateRecentHref, normalizeRecentDiag, coarsePathClass, isConversationPath, RECENT_METHODS, RECENT_RESULTS, FetchThrottle, extractorScript, normalizeExtraction, dedupeMessages, validTimeLabel, normalizeDomShape, formatDomShape, normalizeParity, formatParity, HistoryStore, messageKey, axMessages, MAX_MESSAGES, MAX_TEXT, REASONS, STRATEGIES, DOM_TAGS, DOM_ROLES, DOM_ARIA_WORDS, DOM_CLASS_WORDS, PARITY_EXCLUDED, PARITY_HEIGHTS };
+module.exports = { NAV_LABELS, RECENT_ROUTES, normalizeNavLabels, validateRecentRoute, recentNavScript, recentChatGuard, axFallbackAllowed, recentScanScript, recentSidebarScript, recentClickScript, validateRecentHref, normalizeRecentDiag, coarsePathClass, isConversationPath, RECENT_METHODS, RECENT_RESULTS, FetchThrottle, extractorScript, normalizeExtraction, dedupeMessages, validTimeLabel, normalizeDomShape, formatDomShape, normalizeParity, formatParity, HistoryStore, messageKey, axMessages, MAX_MESSAGES, MAX_TEXT, REASONS, STRATEGIES, DOM_TAGS, DOM_ROLES, DOM_ARIA_WORDS, DOM_CLASS_WORDS, PARITY_EXCLUDED, PARITY_HEIGHTS };

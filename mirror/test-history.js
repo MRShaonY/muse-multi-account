@@ -1403,8 +1403,66 @@ const mainWrap = kids => el('main', {}, kids);
       diagSeg69.includes('recentAttempt links=') && diagSeg69.includes('recentResult=')
       && diagSeg69.includes('finalPath=') && !diagSeg69.includes('href'));
     ok('v69 companion server allowlists recent diag',
-      comp69.includes("['none','nav','click','sidebar+nav','sidebar+click']")
+      comp69.includes("'sidebar+click'")
       && comp69.includes("['navigated','still-home','no-links','error']"));
+  }
+
+  // v1.0.70 links=0 home: nav diag allowlist, hamburger/More/Activity
+  // openers, validated route probes.
+  {
+    const H = require('../history');
+    const runRecent = (rootChildren, script) => {
+      const document = el('html', {}, [el('body', {}, rootChildren)]);
+      const sandbox = { document, location: { pathname: '/', origin: 'https://muse.ai', href: 'https://muse.ai/' }, console, URL, setTimeout };
+      vm.createContext(sandbox);
+      return vm.runInContext(script, sandbox);
+    };
+    const vis = { 'data-rect': '10,210,10,50' };
+    // bottom nav Chat/Feed/Ideas/Goals/Library/More + icon hamburger
+    const navKids = ['Chat','Feed','Ideas','Goals','Library','More'].map((t,i)=>
+      el('button', { 'data-rect': `${10+i*60},${60+i*60},700,740` }, [], t));
+    const scan70 = runRecent([el('button',{'data-rect':'10,50,10,50'},[],''), ...navKids,
+      el('button',{'data-rect':'10,210,100,140'},[],'Canary Person secret')], H.recentScanScript());
+    ok('v70 nav diag counts + allowlisted labels only, canary dropped',
+      scan70.links.length===0 && scan70.nav.buttons>=7
+      && ['chat','feed','ideas','goals','library','more'].every(l=>scan70.nav.labels.includes(l))
+      && !JSON.stringify(scan70.nav).includes('Canary'), JSON.stringify(scan70.nav));
+    const ham = runRecent([el('button',{'data-rect':'10,50,10,50'},[],''), ...navKids], H.recentNavScript('hamburger', false));
+    ok('v70 icon-only top-left hamburger located', ham.found && ham.x===30 && ham.y===30, JSON.stringify(ham));
+    const more = runRecent(navKids, H.recentNavScript('more', false));
+    ok('v70 bottom More located', more.found && more.label==='more', JSON.stringify(more));
+    // More opens menu with Activity; activity opener finds it
+    const root70 = el('div', {}, [...navKids]);
+    const actScan = runRecent([root70, el('button',{'data-rect':'10,210,600,640'},[],'Activity'),
+      el('button',{'data-rect':'10,210,650,690'},[],'Settings')], H.recentNavScript('activity', false));
+    ok('v70 Activity entry located, Settings not chosen', actScan.found && actScan.label==='activity', JSON.stringify(actScan));
+    ok('v70 route probes allowlisted same-origin only',
+      H.validateRecentRoute('/chats','https://muse.ai/')==='https://muse.ai/chats'
+      && H.validateRecentRoute('/history','https://muse.ai/')==='https://muse.ai/history'
+      && H.validateRecentRoute('/settings','https://muse.ai/')===null
+      && H.validateRecentRoute('https://evil.example/chats','https://muse.ai/')===null
+      && H.RECENT_ROUTES.includes('/activity'));
+    const st70 = new HistoryStore();
+    const snap70 = st70.update('muse-70', { strategy:'none', counts:{}, messages:[], path:'/', threadKey:'main',
+      connected:false, reason:'history-not-loaded', hasComposer:true, hasChatContainer:true, recentGuard:'home-new-chat',
+      recentAttempt:{links:0,method:'route+nav',navButtons:9,navLabels:['chat','more','Canary Person'],routesTried:2,routeHit:'/chats'},
+      recentResult:{result:'navigated',finalPath:'/chat'} });
+    ok('v70 diag nav/routes counts-only canary dropped',
+      snap70.diag.recentAttempt.navButtons===9 && snap70.diag.recentAttempt.routesTried===2
+      && snap70.diag.recentAttempt.routeHit==='/chats'
+      && JSON.stringify(snap70.diag.recentAttempt.navLabels)==='["chat","more"]'
+      && !JSON.stringify(snap70.diag).includes('Canary'), JSON.stringify(snap70.diag.recentAttempt));
+    const main70 = require('fs').readFileSync(require('path').join(__dirname,'..','main.js'),'utf8');
+    const comp70 = require('fs').readFileSync(require('path').join(__dirname,'..','companion.js'),'utf8');
+    ok('v70 main hamburger/more/activity/route wiring',
+      main70.includes("clickOpener('hamburger')") && main70.includes("clickOpener('more')")
+      && main70.includes("clickOpener('activity')") && main70.includes('RECENT_ROUTES')
+      && main70.includes('validateRecentRoute(route, museHomeUrl())'));
+    const page70 = (await req('/mirror')).text;
+    const diagSeg70 = page70.slice(page70.indexOf('function diagHtml'), page70.indexOf('function renderControls'));
+    ok('v70 Controls renders nav diag', diagSeg70.includes('navButtons=') && diagSeg70.includes('navLabels=') && diagSeg70.includes('routesTried='));
+    ok('v70 companion allowlists nav labels/routes/methods',
+      comp70.includes("'route+nav'") && comp70.includes("'/side-chats'") && comp70.includes("'hamburger'"));
   }
   srv.close();
   console.log(`\n${pass} passed, ${fail} failed`);

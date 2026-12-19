@@ -8422,7 +8422,7 @@ async function extractHistory(id, { wake = false, source = 'timer' } = {}) {
 // messages appear. Diag is counts/method/result/coarse-path ONLY;
 // candidate hrefs never enter logs or diag.
 async function openRecentChat(id, view, norm, scoreOf) {
-  const diag = { links: 0, method: 'none', result: 'no-links', finalPath: '/' };
+  const diag = { links: 0, method: 'none', result: 'no-links', finalPath: '/', navButtons: 0, navLabels: [], routesTried: 0, routeHit: null };
   let best = norm;
   const tileInFront = () => visibleIds().includes(id) && !!win && win.isVisible() && !win.isMinimized();
   const currentPathClass = () => {
@@ -8450,6 +8450,8 @@ async function openRecentChat(id, view, norm, scoreOf) {
       }))
       .filter(l => !l.hadHref || l.href);
     diag.links = Math.max(diag.links, links.length);
+    if (raw && raw.nav) { diag.navButtons = Math.max(diag.navButtons, Number(raw.nav.buttons) || 0);
+      diag.navLabels = mirrorHistory.normalizeNavLabels([...(diag.navLabels || []), ...(raw.nav.labels || [])]); }
     return { links, sidebar: raw && raw.sidebar ? raw.sidebar : null };
   };
   const realClick = async (x, y) => {
@@ -8460,26 +8462,79 @@ async function openRecentChat(id, view, norm, scoreOf) {
   };
   try {
     let { links, sidebar } = await scan();
-    let viaSidebar = false;
-    // Closed drawer: no navigable link in DOM. Open sidebar/menu/
-    // history first (real input click preferred), then re-scan.
-    if (!links.some(l => l.href) && sidebar) {
-      if (tileInFront() || remoteLoginIds.has(id)) { diag.result = 'still-home'; }
-      else {
-        viaSidebar = true;
-        if (sidebar.x != null && sidebar.y != null) {
-          await realClick(sidebar.x, sidebar.y);
-        } else {
-          await view.webContents.executeJavaScript(mirrorHistory.recentSidebarScript(true));
-        }
+    let via = null;
+    const clickOpener = async (kind) => {
+      const loc = await view.webContents.executeJavaScript(mirrorHistory.recentNavScript(kind, false));
+      if (loc && loc.nav) { diag.navButtons = Math.max(diag.navButtons, Number(loc.nav.buttons) || 0);
+        diag.navLabels = mirrorHistory.normalizeNavLabels([...diag.navLabels, ...(loc.nav.labels || [])]); }
+      if (!loc || !loc.found) return false;
+      if (loc.x != null && loc.y != null) await realClick(loc.x, loc.y);
+      else await view.webContents.executeJavaScript(mirrorHistory.recentNavScript(kind, true));
+      await sleep(1000);
+      return true;
+    };
+    // v1.0.70 links=0 on home: sidebar opener guesses missed. Try in
+    // order: labelled sidebar, hamburger/icon-only top-left, bottom
+    // More -> Activity/Chats/History entry, bottom Chat. Re-scan
+    // after each; stop as soon as conversation links appear.
+    if (!links.some(l => l.href) && !tileInFront() && !remoteLoginIds.has(id)) {
+      if (sidebar) {
+        via = 'sidebar';
+        if (sidebar.x != null && sidebar.y != null) await realClick(sidebar.x, sidebar.y);
+        else await view.webContents.executeJavaScript(mirrorHistory.recentSidebarScript(true));
         await sleep(1000);
-        if (!views.has(id)) { diag.result = 'error'; diag.finalPath = currentPathClass(); return { norm: best, diag }; }
+        const again = await scan(); if (again.links.length) links = again.links;
+      }
+      if (!links.length && views.has(id) && await clickOpener('hamburger')) {
+        via = 'menu';
+        const again = await scan(); if (again.links.length) links = again.links;
+        if (!links.length && await clickOpener('activity')) {
+          const a2 = await scan(); if (a2.links.length) links = a2.links;
+        }
+      }
+      if (!links.length && views.has(id) && await clickOpener('more')) {
+        via = 'more';
+        if (await clickOpener('activity')) {
+          const again = await scan(); if (again.links.length) links = again.links;
+        } else {
+          const again = await scan(); if (again.links.length) links = again.links;
+        }
+      }
+      if (!links.length && views.has(id) && await clickOpener('chat')) {
+        via = via || 'menu';
+        const again = await scan(); if (again.links.length) links = again.links;
+      }
+    }
+    // Validated route probes: same-origin allowlisted list routes
+    // only. A route counts only if it yields conversation links or
+    // assistant messages; login/other/no-link routes are abandoned
+    // and the tile returns home if nothing works.
+    if (!links.length && !tileInFront() && !remoteLoginIds.has(id) && !best.needsLogin) {
+      for (const route of mirrorHistory.RECENT_ROUTES) {
+        if (!views.has(id) || tileInFront() || remoteLoginIds.has(id)) break;
+        const url = mirrorHistory.validateRecentRoute(route, museHomeUrl());
+        if (!url || !isGoodMuseUrl(url)) continue;
+        diag.routesTried++;
+        try { view.webContents.loadURL(url); } catch { continue; }
+        await sleep(2000);
+        if (!views.has(id)) break;
+        const read = await readOnce();
+        if (read.needsLogin) break;
         const again = await scan();
-        if (again.links.length) links = again.links;
+        if ((best.messages || []).some(m => m.role === 'assistant')) {
+          via = 'route'; diag.routeHit = route; diag.method = 'route'; break;
+        }
+        if (again.links.length) { links = again.links; via = 'route'; diag.routeHit = route; break; }
+      }
+      if (!links.length && !(best.messages || []).some(m => m.role === 'assistant')
+          && views.has(id) && !tileInFront()) {
+        try { view.webContents.loadURL(museHomeUrl()); await sleep(1200); } catch {}
       }
     }
     if (!links.length) {
-      diag.method = 'none'; diag.result = 'no-links'; diag.finalPath = currentPathClass();
+      diag.method = diag.method === 'route' ? 'route' : 'none';
+      diag.result = (best.messages || []).some(m => m.role === 'assistant') ? 'navigated' : 'no-links';
+      diag.finalPath = currentPathClass();
       return { norm: best, diag };
     }
     for (const cand of links.slice(0, 3)) {
@@ -8487,7 +8542,7 @@ async function openRecentChat(id, view, norm, scoreOf) {
       if (best.needsLogin) break;
       let method = null;
       if (cand.href && isGoodMuseUrl(cand.href)) {
-        method = viaSidebar ? 'sidebar+nav' : 'nav';
+        method = via ? via + '+nav' : 'nav';
         diag.method = method;
         try { view.webContents.loadURL(cand.href); } catch { method = null; }
         if (method) {
@@ -8499,7 +8554,7 @@ async function openRecentChat(id, view, norm, scoreOf) {
       }
       // Click fallback: no href, nav threw, or SPA stayed home.
       if (!settled() && views.has(id) && !tileInFront() && !remoteLoginIds.has(id)
-          && ['/', ''].includes(currentPathClass())) {
+          && currentPathClass() !== '/login') {
         try {
           // Re-scan so ord matches the current DOM (post-sidebar/nav).
           const fresh = await scan();
@@ -8511,9 +8566,9 @@ async function openRecentChat(id, view, norm, scoreOf) {
               mirrorHistory.recentClickScript(target.ord));
             if (loc && loc.found && loc.x != null && loc.y != null) {
               await realClick(loc.x, loc.y);
-              method = viaSidebar ? 'sidebar+click' : 'click';
+              method = via ? via + '+click' : 'click';
             } else if (loc && loc.domClicked) {
-              method = viaSidebar ? 'sidebar+click' : 'click';
+              method = via ? via + '+click' : 'click';
             }
             if (method && method !== diag.method) diag.method = method;
             if (method) {
@@ -8635,10 +8690,10 @@ async function extractHistoryInner(id, { wake = false, source = 'timer' } = {}) 
         // Diag counts/method/result/coarse-path only.
         const opened = await openRecentChat(id, view, norm, scoreOf);
         norm = { ...opened.norm, recentGuard: guard.reason,
-          recentAttempt: { links: opened.diag.links, method: opened.diag.method },
+          recentAttempt: { links: opened.diag.links, method: opened.diag.method, navButtons: opened.diag.navButtons, navLabels: opened.diag.navLabels, routesTried: opened.diag.routesTried, routeHit: opened.diag.routeHit },
           recentResult: { result: opened.diag.result, finalPath: opened.diag.finalPath } };
         logEvent('mirror-history', id,
-          `Muse ${id} recent-chat guard=${guard.reason} links=${opened.diag.links} method=${opened.diag.method} result=${opened.diag.result} finalPath=${opened.diag.finalPath} messages=${(norm.messages || []).length}`);
+          `Muse ${id} recent-chat guard=${guard.reason} links=${opened.diag.links} method=${opened.diag.method} result=${opened.diag.result} finalPath=${opened.diag.finalPath} navButtons=${opened.diag.navButtons} navLabels=${(opened.diag.navLabels || []).join(',')} routesTried=${opened.diag.routesTried} routeHit=${opened.diag.routeHit || 'none'} messages=${(norm.messages || []).length}`);
       } else {
         logEvent('mirror-history', id, `Muse ${id} recent-chat fallback skipped (guard=${guard.reason})`);
       }
