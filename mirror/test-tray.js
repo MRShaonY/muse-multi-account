@@ -10,7 +10,7 @@ const ok = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(`${
 (async () => {
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
-  ok('version 1.0.79', pkg.version === '1.0.79', pkg.version);
+  ok('version 1.0.80', pkg.version === '1.0.80', pkg.version);
   ok('MAX_TRAY_LIVE = 2 total in tray', main.includes('const MAX_TRAY_LIVE = 2'));
   ok('hide unloads shown immediately', main.includes('unloadShownForTray(reason')
     && main.includes('tray hide unload shown view'));

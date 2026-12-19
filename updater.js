@@ -145,11 +145,17 @@ function pickAsset(release) {
 function pickExeAsset(release) {
   const assets = (release && release.assets) || [];
   const version = String((release && release.tag_name) || '').replace(/^v/i, '');
-  return assets.find(a => a && a.name === `Muse-Multi-Setup-${version}.exe`) || null;
+  // v1.0.80: installer asset renamed Muse-Multi-Installer-<v>.exe.
+  // v1.0.77 constructs Muse-Multi-Setup-<v>.exe and tries NSIS first;
+  // that name must 404 on v1.0.80 so the old updater falls back to the
+  // zip route, bypassing the NSIS old-version uninstall that kept
+  // failing ("Failed to uninstall old application files") and looping.
+  return assets.find(a => a && a.name === `Muse-Multi-Installer-${version}.exe`)
+    || assets.find(a => a && a.name === `Muse-Multi-Setup-${version}.exe`) || null;
 }
 function assetUrls(version) {
   const zipName = `Muse-Multi-Setup-${version}.zip`;
-  const exeName = `Muse-Multi-Setup-${version}.exe`;
+  const exeName = `Muse-Multi-Installer-${version}.exe`; // v1.0.80 renamed, see pickExeAsset
   return {
     exeAsset: { name: exeName, size: 0, url: `${UPDATE_DOWNLOAD_BASE}/v${version}/${exeName}` },
     zipAsset: { name: zipName, size: 0, url: `${UPDATE_DOWNLOAD_BASE}/v${version}/${zipName}` },

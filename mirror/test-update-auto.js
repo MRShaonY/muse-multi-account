@@ -12,7 +12,7 @@ const comp = fs.readFileSync(path.join(__dirname, '..', 'companion.js'), 'utf8')
 const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
 
 (async () => {
-  await t('version 1.0.79', async () => assert.strictEqual(pkg.version, '1.0.79'));
+  await t('version 1.0.80', async () => assert.strictEqual(pkg.version, '1.0.80'));
   await t('periodic check every 5 min, env override kept', async () => {
     assert.ok(main.includes("updateEnvHook('MUSE_MULTI_UPDATE_CHECK_MS')) || 5 * 60 * 1000"), '5min interval');
     assert.ok(main.includes("'periodic 5 min'"), 'periodic reason');
@@ -182,7 +182,7 @@ const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'
     updater57.removeTreeRobustSync(dir);
   });
   await t('v1.0.58 wiring: fallback/bg/not-staged use prepareFreshDirSync, plain reason, backoff kept', async () => {
-    assert.strictEqual((main.match(/prepareFreshDirSync\(versionDir\)/g) || []).length, 3);
+    assert.strictEqual((main.match(/prepareFreshDirSync\(versionDir\)/g) || []).length, 5);
     assert.ok(!main.includes('fs.rmSync(versionDir'), 'no plain staging rmSync left');
     assert.ok(main.includes('old update files were still in use'));
     assert.ok(main.includes('scheduleUpdateAutoRetry'));

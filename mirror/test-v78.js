@@ -31,11 +31,11 @@ function craftedDiag() {
 }
 
 (async () => {
-  await t('version 1.0.79 + android 1079', async () => {
-    assert.strictEqual(require('../package.json').version, '1.0.79');
-    assert.ok(src('package.json').includes('Muse Multi v1.0.79'));
-    assert.ok(src('android/app/build.gradle').includes('versionCode 1079'));
-    assert.ok(src('android/app/build.gradle').includes("versionName '1.0.79'"));
+  await t('version 1.0.80 + android 1080', async () => {
+    assert.strictEqual(require('../package.json').version, '1.0.80');
+    assert.ok(src('package.json').includes('Muse Multi v1.0.80'));
+    assert.ok(src('android/app/build.gradle').includes('versionCode 1080'));
+    assert.ok(src('android/app/build.gradle').includes("versionName '1.0.80'"));
   });
 
   await t('normalizeHistoryDiag canary: nothing free-form survives', async () => {
@@ -169,7 +169,7 @@ function craftedDiag() {
       message: async () => ({ ok: true }), comment: async () => ({ ok: true }),
       allow: async () => true, alwaysAllow: () => {},
       alwaysAllowAll: () => ({ changed: 0, total: 1 }) };
-    const srv = start(0, 'tok', actions, '1.0.79', {});
+    const srv = start(0, 'tok', actions, '1.0.80', {});
     await new Promise(r => srv.on('listening', r));
     try {
       const base = 'http://127.0.0.1:' + srv.address().port;

@@ -16,18 +16,18 @@ async function t(n, f) { try { await f(); pass++; console.log('ok', n); } catch 
 const src = f => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
 
 (async () => {
-  await t('version 1.0.79 + android 1079', async () => {
-    assert.strictEqual(require('../package.json').version, '1.0.79');
-    assert.ok(src('package.json').includes('Muse Multi v1.0.79'));
-    assert.ok(src('android/app/build.gradle').includes('versionCode 1079'));
-    assert.ok(src('android/app/build.gradle').includes("versionName '1.0.79'"));
+  await t('version 1.0.80 + android 1080', async () => {
+    assert.strictEqual(require('../package.json').version, '1.0.80');
+    assert.ok(src('package.json').includes('Muse Multi v1.0.80'));
+    assert.ok(src('android/app/build.gradle').includes('versionCode 1080'));
+    assert.ok(src('android/app/build.gradle').includes("versionName '1.0.80'"));
   });
   await t('helper script: heartbeat, wait, kill, retry, relaunch', async () => {
     const s = updater.nsisInstallHelperScript({
       installerPath: 'C:\\stage\\Muse-Multi-Setup-1.0.79.exe',
       installDirArg: '/D=C:\\Users\\x\\AppData\\Local\\Programs\\Muse Multi',
       exePath: 'C:\\Users\\x\\AppData\\Local\\Programs\\Muse Multi\\Muse Multi.exe',
-      version: '1.0.79', heartbeatPath: 'C:\\tmp\\hb.txt', attempts: 3,
+      version: '1.0.80', heartbeatPath: 'C:\\tmp\\hb.txt', attempts: 3,
     });
     assert.ok(s.includes('heartbeat();'));
     assert.ok(s.indexOf('heartbeat();') < s.indexOf('running installer attempt'));
@@ -50,7 +50,7 @@ const src = f => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
       + `setTimeout(()=>{},2000);`);
     const res = await updater.spawnNsisInstallHelper({
       installerPath: 'C:\\stage\\Setup.exe', exePath: 'C:\\app\\Muse Multi.exe',
-      version: '1.0.79', runnerCommand: process.execPath.replace(/node$/, 'node'),
+      version: '1.0.80', runnerCommand: process.execPath.replace(/node$/, 'node'),
       waitMs: 5000,
     }).catch(e => ({ alive: false, error: e.message }));
     // runnerCommand is the exe; spawn args are cscript-style, so use
@@ -67,7 +67,7 @@ const src = f => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
       + `setTimeout(()=>{},1500);\n`, { mode: 0o755 });
     const res = await updater.spawnNsisInstallHelper({
       installerPath: '/tmp/Setup.exe', exePath: '/tmp/Muse Multi.exe',
-      version: '1.0.79', runnerCommand: wrapper, waitMs: 5000,
+      version: '1.0.80', runnerCommand: wrapper, waitMs: 5000,
     });
     assert.strictEqual(res.alive, true, JSON.stringify(res));
     assert.strictEqual(res.heartbeat, true);

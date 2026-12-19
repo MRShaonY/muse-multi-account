@@ -144,7 +144,27 @@ function decideQaEntry({ qaRequested, loggedIn, loginRecord } = {}) {
   return { enter: true, reason: 'QA flag with existing local login', message: '' };
 }
 
+// v1.0.80 update-landed auto-entry: owner rule — after an update the
+// app must reopen WITHOUT asking the password again (v1.0.77 loop:
+// install failed, old version reopened, password asked every time).
+// When the running version is strictly newer than the last entered
+// version (or a fresh just-installed marker is present) and a local
+// login record exists, enter automatically — no Cancel click, no
+// password — even if the one-time resume token expired or was lost.
+// Same-version normal launches still ask the password; fresh installs
+// (no login record) still show the create-login gate.
+function decideUpdateEntry({ loggedIn, loginRecord, lastSeenVersion, currentVersion, justInstalled } = {}) {
+  if (loggedIn) return { enter: false, reason: 'already entered (update resume)' };
+  if (!hasLoginRecord(loginRecord)) return { enter: false, reason: 'no local login record (fresh install)' };
+  if (versionChangedSinceLastRun(lastSeenVersion, currentVersion)) {
+    return { enter: true, reason: `update landed ${lastSeenVersion} -> ${currentVersion} with existing local login` };
+  }
+  if (justInstalled) return { enter: true, reason: `just-installed v${currentVersion} with existing local login` };
+  return { enter: false, reason: 'normal launch, same version as last run' };
+}
+
 module.exports = {
+  decideUpdateEntry,
   hasLoginRecord,
   isStrictlyNewer,
   JUST_INSTALLED_TTL_MS,

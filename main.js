@@ -684,7 +684,7 @@ function writeResumeToken(targetVersion) {
       username: username || null,
       targetVersion,
       createdAt: new Date().toISOString(),
-      expiresAt: Date.now() + 15 * 60 * 1000,
+      expiresAt: Date.now() + 60 * 60 * 1000, // v1.0.80: 60 min (was 15 — slow installs expired it, password asked)
       firebaseRefreshEncrypted: null,
     };
     if (firebaseSession && firebaseSession.refreshToken) {
@@ -694,7 +694,7 @@ function writeResumeToken(targetVersion) {
     fs.writeFileSync(p.token, token, { mode: 0o600 });
     fs.writeFileSync(p.meta + '.tmp', JSON.stringify(meta, null, 2), { mode: 0o600 });
     fs.renameSync(p.meta + '.tmp', p.meta);
-    logEvent('update-resume', null, `one-time resume token written for update to v${targetVersion} (expires in 15 min)`);
+    logEvent('update-resume', null, `one-time resume token written for update to v${targetVersion} (expires in 60 min)`);
     return true;
   } catch (e) {
     deleteResumeToken();
@@ -710,21 +710,31 @@ function consumeResumeToken() {
   let token = null;
   try { meta = JSON.parse(fs.readFileSync(p.meta, 'utf8')); } catch {}
   try { token = fs.readFileSync(p.token, 'utf8').trim(); } catch {}
-  deleteResumeToken();
-  if (!meta || !token) return null;
+  if (!meta || !token) { deleteResumeToken(); return null; }
   const hash = crypto.createHash('sha256').update(token).digest('hex');
   const hashOk = typeof meta.tokenHash === 'string'
     && meta.tokenHash.length === hash.length
     && crypto.timingSafeEqual(Buffer.from(meta.tokenHash), Buffer.from(hash));
-  if (!hashOk) { logEvent('update-resume', null, 'resume token invalid — normal login'); return null; }
+  if (!hashOk) { deleteResumeToken(); logEvent('update-resume', null, 'resume token invalid — normal login'); return null; }
   if (!meta.expiresAt || Date.now() > meta.expiresAt) {
+    deleteResumeToken();
     logEvent('update-resume', null, 'resume token expired — normal login');
     return null;
   }
   if (meta.targetVersion !== app.getVersion()) {
-    logEvent('update-resume', null, `resume token for v${meta.targetVersion} but running v${app.getVersion()} (apply did not land) — normal login`);
+    // v1.0.80: install did not land yet (old version reopened). Keep
+    // the token when the target is still newer, so the retry that
+    // does land reopens without the password; deleting it here was
+    // why every failed attempt asked the password again.
+    if (authEntry.isStrictlyNewer(meta.targetVersion, app.getVersion())) {
+      logEvent('update-resume', null, `resume token for v${meta.targetVersion} kept — running v${app.getVersion()} (apply did not land yet, retry will skip login)`);
+    } else {
+      deleteResumeToken();
+      logEvent('update-resume', null, `resume token for v${meta.targetVersion} but running v${app.getVersion()} — normal login`);
+    }
     return null;
   }
+  deleteResumeToken(); // one-time: consumed only on the landed version
   if (!meta.loginId) return null;
   return meta;
 }
@@ -3596,6 +3606,22 @@ function createWindow() {
   // exactly this version enters without password.
   const resumeMeta = consumeResumeToken();
   if (resumeMeta) { tryResumeAfterUpdate(resumeMeta); }
+  // v1.0.80: update landed but resume token missing/expired — still
+  // reopen WITHOUT the password (owner rule). Strictly-newer version
+  // + existing local login only; same-version launches ask normally.
+  if (!loggedIn) {
+    const updEntry = authEntry.decideUpdateEntry({
+      loggedIn, loginRecord,
+      lastSeenVersion: diagState.lastSeenVersion,
+      currentVersion: app.getVersion(),
+      justInstalled: justInstalledActive(),
+    });
+    if (updEntry.enter) {
+      logEvent('auth-entry', null,
+        `ENTRY VIA UPDATE LANDED (${updEntry.reason}): entering with existing local login, no password typed`);
+      enterWithExistingLocalLogin('update landed');
+    }
+  }
   // v1.0.45 QA hands-off entry: MUSE_MULTI_QA_ENTER=1 or --qa-enter
   // enters with the existing local login only (any version), so QA
   // needs no password typing. Fresh install (no login record) still
@@ -7862,25 +7888,31 @@ async function downloadUpdateInBackground(res) {
   let versionDir = path.join(base, `v${version}`);
   try {
     versionDir = updater.prepareFreshDirSync(versionDir); // v1.0.57 ENOTEMPTY-proof
-    // v1.0.18: NSIS installer first, spawned directly and verified
-    // alive before the app quits. Zip staging + Electron-as-Node
-    // helper (v1.0.60, no PowerShell) is the fallback.
+    // v1.0.80: ZIP FIRST, NSIS only as fallback. The NSIS route kept
+    // failing on the owner's laptop at old-version uninstall
+    // ("Failed to uninstall old application files"), reopening the
+    // old version and asking the password every time (v1.0.77 loop).
+    // The zip route (portable folder + Electron-as-Node apply helper
+    // renaming files aside) never uninstalls anything, so it bypasses
+    // that failure entirely. NSIS remains only if the zip download or
+    // staging validation fails.
     let staged = null;
-    let exeError = null;
-    if (exeAsset) {
+    let zipError = null;
+    if (zipAsset) {
       try {
-        staged = await downloadInstallerAsset(version, exeAsset, versionDir);
+        staged = await downloadZipAsset(version, zipAsset, versionDir);
       } catch (e) {
-        exeError = e;
+        zipError = e;
         recordEvent('update_download_fail');
         logEvent('update-download-auto-failed', null,
-          `installer download of v${version} failed: ${(e && e.message) || e} — falling back to zip staging`);
+          `zip download of v${version} failed: ${(e && e.message) || e} — falling back to NSIS installer`);
+        versionDir = updater.prepareFreshDirSync(versionDir);
       }
     }
-    if (!staged && zipAsset) {
-      staged = await downloadZipAsset(version, zipAsset, versionDir);
+    if (!staged && exeAsset) {
+      staged = await downloadInstallerAsset(version, exeAsset, versionDir);
     }
-    if (!staged) throw exeError || new Error('no downloadable update asset');
+    if (!staged) throw zipError || new Error('no downloadable update asset');
     stagedUpdate = staged;
     writeReadyJson(stagedUpdate);
     recordEvents(['update_downloaded_auto', 'update_download_success']);
@@ -8416,7 +8448,8 @@ async function installUpdate() {
     }
     return;
   }
-  // Not staged (auto-download off / failed): download now, EXE first.
+  // Not staged (auto-download off / failed): download now, ZIP first
+  // (v1.0.80 — bypass NSIS old-version uninstall, see above).
   const urls = updater.assetUrls(version);
   const exeAsset = updateState.exeAsset || urls.exeAsset;
   const zipAsset = updateState.zipAsset || urls.zipAsset;
@@ -8425,30 +8458,32 @@ async function installUpdate() {
   try {
     versionDir = updater.prepareFreshDirSync(versionDir); // v1.0.57 ENOTEMPTY-proof
     let staged = null;
-    let exeError = null;
-    try {
-      staged = await downloadInstallerAsset(version, exeAsset, versionDir);
-    } catch (e) {
-      exeError = e;
-      recordEvent('update_download_fail');
-      logEvent('update-download-failed', null,
-        `installer download of v${version} failed: ${(e && e.message) || e} — falling back to zip staging`);
+    let zipError = null;
+    if (guardInstallWritable(version, zipAsset, installDir)) {
+      try {
+        staged = await downloadZipAsset(version, zipAsset, versionDir);
+      } catch (e) {
+        zipError = e;
+        recordEvent('update_download_fail');
+        logEvent('update-download-failed', null,
+          `zip download of v${version} failed: ${(e && e.message) || e} — falling back to NSIS installer`);
+        versionDir = updater.prepareFreshDirSync(versionDir);
+      }
     }
     if (!staged) {
-      if (!guardInstallWritable(version, zipAsset, installDir)) return;
-      staged = await downloadZipAsset(version, zipAsset, versionDir);
+      staged = await downloadInstallerAsset(version, exeAsset, versionDir);
     }
     stagedUpdate = staged;
     recordEvent('update_download_success');
     writeReadyJson(stagedUpdate);
     lastUpdateRouteError = null;
     const startedNow = staged.kind === 'nsis'
-      ? await applyNsisUpdate(version, staged.installerPath, { deferFailure: !!exeError })
-      : await applyStagedUpdate(version, staged.stagingRoot, installDir, { deferFailure: !!exeError });
-    if (!startedNow && exeError) {
-      // v1.0.60: installer download error AND helper error both kept.
+      ? await applyNsisUpdate(version, staged.installerPath, { deferFailure: !!zipError })
+      : await applyStagedUpdate(version, staged.stagingRoot, installDir, { deferFailure: !!zipError });
+    if (!startedNow && zipError) {
+      // Both route causes kept (v1.0.60 rule).
       const combined = updater.combineRouteErrors(
-        'nsis', `installer download failed: ${(exeError && exeError.message) || exeError}`,
+        'zip', `zip download failed: ${(zipError && zipError.message) || zipError}`,
         staged.kind, lastUpdateRouteError || 'route did not start');
       noteUpdateInstallFailure(version, combined);
       setUpdateState({
