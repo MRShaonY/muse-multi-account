@@ -1515,14 +1515,17 @@ class HistoryStore {
 
   // Apply one normalised extraction. Returns the public snapshot.
   _purge(e) { // v1.0.74 drop stored script/style junk (v72 body-text leak)
-    const before = e.messages.length;
     e.messages = purgeScriptMessages(e.messages);
-    if (e.messages.length !== before) {
-      const latest = e.messages[e.messages.length - 1] || null;
-      e.preview = latest ? latest.text.replace(/\s+/g, ' ').slice(0, MAX_PREVIEW) : null;
-      e.previewAt = latest ? (latest.at || null) : null;
-      e.previewKey = latest ? messageKey(latest) : null;
-    }
+    // v1.0.75 clear stale preview: preview is ALWAYS re-derived from
+    // the latest surviving message. The old code only recomputed when
+    // purging changed the message count, so a truncated (160-char)
+    // script preview survived after its message was already gone and
+    // kept showing as the chat preview. No messages -> no preview.
+    const latest = e.messages[e.messages.length - 1] || null;
+    e.preview = latest ? latest.text.replace(/\s+/g, ' ').slice(0, MAX_PREVIEW) : null;
+    if (e.preview && isScriptLikeText(e.preview)) e.preview = null;
+    e.previewAt = latest && e.preview ? (latest.at || null) : null;
+    e.previewKey = latest && e.preview ? messageKey(latest) : null;
   }
   update(profileId, extraction, at = Date.now()) {
     const e = this._entry(profileId); this._purge(e);
@@ -1675,7 +1678,7 @@ class HistoryStore {
       // While needs-login, stored history is hidden (never served as
       // chat — intro/marketing must not show), but a transient does
       // not erase it internally (see update()).
-      preview: hideForLogin ? null : (e.everConnected ? e.preview : null),
+      preview: hideForLogin || isScriptLikeText(e.preview) ? null : (e.everConnected ? e.preview : null),
       previewAt: hideForLogin ? null : (e.everConnected ? e.previewAt : null),
       previewStale: !hideForLogin && e.everConnected && !e.connected && e.preview != null,
       unread: e.connected ? this.unreadOf(e) : null, // unavailable != 0 unread
@@ -1718,7 +1721,7 @@ class HistoryStore {
   serializeHistory() {
     const out = {};
     for (const [pid, e] of this.byProfile) {
-      e.messages = purgeScriptMessages(e.messages);
+      this._purge(e); // v1.0.75 also clears stale preview
       if (!e.messages.length) continue;
       out[pid] = { threadKey: e.threadKey,
         messages: e.messages.slice(-MAX_MESSAGES).map(m => ({
@@ -1909,7 +1912,7 @@ function axFallbackAllowed(norm) {
 // validation then DIRECT loadURL navigation (main.js), real-input
 // click fallback at the element centre. Candidate hrefs stay
 // host-side only — diag carries counts/method/result/coarse path.
-const RECENT_METHODS = ['none', 'nav', 'click', 'sidebar+nav', 'sidebar+click', 'menu+nav', 'menu+click', 'more+nav', 'more+click', 'route+nav', 'route+click', 'route', 'search+nav', 'search+click', 'chat+nav', 'chat+click'];
+const RECENT_METHODS = ['none', 'nav', 'click', 'sidebar+nav', 'sidebar+click', 'menu+nav', 'menu+click', 'more+nav', 'more+click', 'route+nav', 'route+click', 'route', 'search+nav', 'search+click', 'chat+nav', 'chat+click', 'key+nav', 'key+click'];
 const NAV_LABELS = ['chat','chats','feed','ideas','goals','library','more','menu','activity','history','search','new chat','approvals','side chats','recent','conversations','home','settings','profile','hamburger'];
 const RECENT_ROUTES = ['/chats','/chat','/history','/activity','/conversations','/threads','/side-chats'];
 function normalizeNavLabels(raw){const out=[];for(const v of (Array.isArray(raw)?raw:[])){const k=String(v||'').toLowerCase().trim();if(NAV_LABELS.includes(k)&&!out.includes(k))out.push(k);}return out.slice(0,20);}
@@ -1949,8 +1952,8 @@ function normalizeRecentDiag(raw) {
     hostClass: ['muse','muse-sub','other','blank'].includes(raw.hostClass) ? raw.hostClass : 'other',
     clickLog: (Array.isArray(raw.clickLog) ? raw.clickLog : [])
       .map(v => String(v || ''))
-      .filter(v => /^(search|chat|more|activity|hamburger|sidebar|home):(found|missing|clicked|links\d{1,3}|dom\d{1,6}|ov\d{1,3})$/.test(v))
-      .slice(0, 24),
+      .filter(v => /^(search|chat|more|activity|hamburger|sidebar|home|activate|key|focus|body):(found|missing|clicked|dom|ok|fail|ctrlk|ctrlshiftk|esc|links\d{1,3}|dom\d{1,6}|ov\d{1,3}|\d{1,7})$/.test(v))
+      .slice(0, 32),
     // v1.0.74 search-overlay DOM inspection, counts ONLY.
     searchOverlay: (() => { const o = (raw.searchOverlay && typeof raw.searchOverlay === 'object') ? raw.searchOverlay : {};
       const n = v => Math.max(0, Math.min(9999, Number(v) || 0));
@@ -2141,7 +2144,16 @@ function recentScanCore() {
   function centre(el) {
     var r = rectOf(el);
     if (!r || r.width <= 0 || r.height <= 0) return { x: null, y: null };
-    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    // v1.0.75 click coordinates: clamp the centre into the viewport.
+    // A parked/offscreen tile can report a centre outside the view
+    // (partially off-edge element); sendInputEvent there hits
+    // nothing. Only clamp when the rect intersects the viewport.
+    var vw = 0, vh = 0;
+    try { vw = window.innerWidth || 0; vh = window.innerHeight || 0; } catch (e) {}
+    var x = r.left + r.width / 2, y = r.top + r.height / 2;
+    if (vw > 0 && r.left < vw && r.left + r.width > 0) x = Math.min(Math.max(x, 2), vw - 2);
+    if (vh > 0 && r.top < vh && r.top + r.height > 0) y = Math.min(Math.max(y, 2), vh - 2);
+    return { x: Math.round(x), y: Math.round(y) };
   }
   var BAD = /^(new|home|settings|login|signin|sign-in|auth|feed|goals|library|ideas|profile|account|help|upgrade|search|history|chats|conversations|threads|chat|conversation|thread)$/i;
   function convPath(path, search) {
@@ -2349,6 +2361,9 @@ function recentNavScript(kind, doClick) {
   return `(() => { ${recentScanCore()}
   var side = navOpener('${k}');
   var diag = navDiag();
+  if (side && side.el) { try { if (side.el.scrollIntoView) side.el.scrollIntoView({ block: 'center' }); } catch (e) {}
+    try { if (side.el.focus) side.el.focus(); } catch (e) {}
+    var cc = centre(side.el); if (cc.x != null) { side.x = cc.x; side.y = cc.y; } }
   if (!side) return { found: false, clicked: false, x: null, y: null, label: '', nav: diag, dom: domDiag() };
   var clicked = false;
   if (${doClick ? 'true' : 'false'}) {
@@ -2368,7 +2383,8 @@ function recentClickScript(ord) {
   var o = cands[${n}];
   if (!o) return { found: false, x: null, y: null, domClicked: false };
   try { if (o.el.scrollIntoView) o.el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) {}
-  await new Promise(function (r) { setTimeout(r, 300); });
+  try { if (o.el.focus) o.el.focus(); } catch (e) {}
+  await new Promise(function (r) { setTimeout(r, 450); });
   var c = centre(o.el);
   if (c.x != null && c.y != null) return { found: true, x: c.x, y: c.y, domClicked: false };
   var clicked = false;
@@ -2378,4 +2394,33 @@ function recentClickScript(ord) {
 }
 
 
-module.exports = { isScriptLikeText, purgeScriptMessages, NAV_LABELS, RECENT_ROUTES, normalizeNavLabels, validateRecentRoute, recentNavScript, recentChatGuard, axFallbackAllowed, recentScanScript, recentSidebarScript, recentClickScript, validateRecentHref, normalizeRecentDiag, coarsePathClass, isConversationPath, RECENT_METHODS, RECENT_RESULTS, FetchThrottle, extractorScript, normalizeExtraction, dedupeMessages, validTimeLabel, normalizeDomShape, formatDomShape, normalizeParity, formatParity, HistoryStore, messageKey, axMessages, MAX_MESSAGES, MAX_TEXT, REASONS, STRATEGIES, DOM_TAGS, DOM_ROLES, DOM_ARIA_WORDS, DOM_CLASS_WORDS, PARITY_EXCLUDED, PARITY_HEIGHTS };
+// v1.0.75 parked-view visible emulation: a tray/offscreen tile is
+// occluded, so the SPA sees visibilityState=hidden, throttles rAF and
+// ignores opener clicks (live: bodyTextLen=93, overlay=0, clicks no
+// effect). Report visible + focused and wake render loops. Returns
+// booleans only — no text leaves the tile.
+function activateScript() {
+  return `(async () => {
+    var out = { visibility: '', focused: false, raf: false };
+    try {
+      if (document.visibilityState !== 'visible') {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, get: function () { return 'visible'; } });
+        Object.defineProperty(document, 'hidden', { configurable: true, get: function () { return false; } });
+      }
+    } catch (e) {}
+    try { document.dispatchEvent(new Event('visibilitychange')); } catch (e) {}
+    try { window.focus(); } catch (e) {}
+    try { window.dispatchEvent(new Event('focus')); } catch (e) {}
+    try { if (document.body && document.body.focus) document.body.focus(); } catch (e) {}
+    try { out.visibility = String(document.visibilityState || ''); } catch (e) {}
+    try { out.focused = !!(document.hasFocus && document.hasFocus()); } catch (e) {}
+    try {
+      out.raf = await Promise.race([
+        new Promise(function (r) { requestAnimationFrame(function () { r(true); }); }),
+        new Promise(function (r) { setTimeout(function () { r(false); }, 600); })]);
+    } catch (e) {}
+    return out;
+  })()`;
+}
+
+module.exports = { activateScript, isScriptLikeText, purgeScriptMessages, NAV_LABELS, RECENT_ROUTES, normalizeNavLabels, validateRecentRoute, recentNavScript, recentChatGuard, axFallbackAllowed, recentScanScript, recentSidebarScript, recentClickScript, validateRecentHref, normalizeRecentDiag, coarsePathClass, isConversationPath, RECENT_METHODS, RECENT_RESULTS, FetchThrottle, extractorScript, normalizeExtraction, dedupeMessages, validTimeLabel, normalizeDomShape, formatDomShape, normalizeParity, formatParity, HistoryStore, messageKey, axMessages, MAX_MESSAGES, MAX_TEXT, REASONS, STRATEGIES, DOM_TAGS, DOM_ROLES, DOM_ARIA_WORDS, DOM_CLASS_WORDS, PARITY_EXCLUDED, PARITY_HEIGHTS };

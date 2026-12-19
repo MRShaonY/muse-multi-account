@@ -1616,6 +1616,37 @@ const mainWrap = kids => el('main', {}, kids);
     const page72 = (await req('/mirror')).text;
     const diagSeg72 = page72.slice(page72.indexOf('function diagHtml'), page72.indexOf('function renderControls'));
     ok('v74 Controls renders clicks/overlay, no bodySegs', diagSeg72.includes('clicks=') && diagSeg72.includes('overlay=') && !diagSeg72.includes('bodySegs='));
+    // v1.0.75: clear stale preview, parked-view activation, keyboard
+    // shortcuts, longer waits, clamped click coordinates.
+    const st75 = new HistoryStore();
+    st75.update('muse-75', { strategy:'text-blocks', counts:{}, path:'/', threadKey:'main', connected:true, reason:null,
+      messages:[{role:'assistant',text:'real latest answer'}] });
+    const e75 = st75._entry('muse-75');
+    e75.preview = 'self.__next_f.push([1,"junk"]);function a(){var b=1;}'; e75.previewAt = 123; // stale truncated script preview
+    const snap75 = st75.snapshot('muse-75');
+    ok('v75 stale script preview cleared/re-derived', snap75.preview === 'real latest answer' && !JSON.stringify(snap75).includes('__next_f'), JSON.stringify(snap75.preview));
+    const st75b = new HistoryStore();
+    st75b.update('muse-75b', { strategy:'none', counts:{}, path:'/', threadKey:'main', connected:true, reason:null, messages:[] });
+    const e75b = st75b._entry('muse-75b'); e75b.everConnected = true;
+    e75b.preview = 'stale preview with no messages'; e75b.previewAt = 99;
+    ok('v75 preview with no messages cleared', st75b.snapshot('muse-75b').preview === null
+      && st75b.snapshot('muse-75b').previewAt === null);
+    ok('v75 activateScript exported, booleans only', typeof H.activateScript === 'function'
+      && H.activateScript().includes('visibilityState') && H.activateScript().includes('requestAnimationFrame'));
+    const diag75 = H.normalizeRecentDiag({ links:0, method:'key+click', result:'no-links', finalPath:'/',
+      clickLog:['activate:ok','body:93','search:clicked','search:dom','search:ov0','key:ctrlk','key:links0','key:ov0','Canary Person','key:evil'] });
+    ok('v75 diag key/activate tokens allowlisted, canary dropped', diag75.method === 'key+click'
+      && diag75.clickLog.includes('activate:ok') && diag75.clickLog.includes('key:ctrlk')
+      && diag75.clickLog.includes('body:93') && !JSON.stringify(diag75).includes('Canary')
+      && !diag75.clickLog.includes('key:evil'), JSON.stringify(diag75.clickLog));
+    const main75 = require('fs').readFileSync(require('path').join(__dirname,'..','main.js'),'utf8');
+    const comp75 = require('fs').readFileSync(require('path').join(__dirname,'..','companion.js'),'utf8');
+    ok('v75 main activation/focus/keyboard/wait/coords wiring',
+      main75.includes('activateParkedView') && main75.includes('setFocusEmulationEnabled')
+      && main75.includes('setWebLifecycleState') && main75.includes('HIDDEN_OFFSCREEN_BOUNDS')
+      && main75.includes("'ctrlk'") && main75.includes('ctrlshiftk')
+      && main75.includes('await sleep(2200)') && main75.includes('bw - 2')
+      && comp75.includes('key+nav') && comp75.includes('activate|key'));
   }
   srv.close();
   console.log(`\n${pass} passed, ${fail} failed`);

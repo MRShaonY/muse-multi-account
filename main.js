@@ -8421,6 +8421,42 @@ async function extractHistory(id, { wake = false, source = 'timer' } = {}) {
 // centre -> next candidate, until the path leaves home or assistant
 // messages appear. Diag is counts/method/result/coarse-path ONLY;
 // candidate hrefs never enter logs or diag.
+// v1.0.75 parked-view activation: live diag bodyTextLen=93,
+// overlay=0, opener clicks had no effect — the tray/offscreen tile
+// was occluded (visibilityState hidden, rAF throttled, SPA barely
+// rendered). Park FULL-SIZE offscreen, assert visible, disable
+// throttling, focus the view, CDP focus-emulation + lifecycle
+// active, and in-page visible/focus emulation, then let it render.
+async function activateParkedView(id, view, diag) {
+  try {
+    const inFront = visibleIds().includes(id) && !!win && win.isVisible() && !win.isMinimized();
+    if (!inFront) {
+      try { view.setBounds(HIDDEN_OFFSCREEN_BOUNDS); } catch {}
+      try { view.setVisible(true); } catch {}
+    }
+    try { view.webContents.setBackgroundThrottling(false); } catch {}
+    // OS focus only when the window is hidden/tray — never steal the
+    // owner's keyboard while they use a shown tile. CDP focus
+    // emulation below gives the page focus either way.
+    if (!win || !win.isVisible() || win.isMinimized() || inTray) {
+      try { view.webContents.focus(); } catch {}
+    }
+    try {
+      const dbg = view.webContents.debugger;
+      if (!dbg.isAttached()) dbg.attach('1.3');
+      await dbg.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+      await dbg.sendCommand('Page.setWebLifecycleState', { state: 'active' }).catch(() => {});
+    } catch {}
+    let ok = false;
+    try {
+      const r = await view.webContents.executeJavaScript(mirrorHistory.activateScript());
+      ok = !!(r && (r.visibility === 'visible' || r.focused || r.raf));
+    } catch {}
+    if (diag) diag.clickLog.push(ok ? 'activate:ok' : 'activate:fail');
+    await sleep(900); // let the SPA render after becoming visible
+    return ok;
+  } catch { if (diag) diag.clickLog.push('activate:fail'); return false; }
+}
 async function openRecentChat(id, view, norm, scoreOf) {
   const diag = { links: 0, method: 'none', result: 'no-links', finalPath: '/', navButtons: 0, navLabels: [], routesTried: 0, routeHit: null, navVisible: 0, domTotal: 0, domButtons: 0, domAnchors: 0, domFrames: 0, domShadow: 0, bodyTextLen: 0, readyState: '', hostClass: 'other', clickLog: [], searchOverlay: { containers: 0, inputs: 0, options: 0, links: 0, buttons: 0, items: 0, visible: 0 } };
   let best = norm;
@@ -8460,12 +8496,34 @@ async function openRecentChat(id, view, norm, scoreOf) {
     return { links, sidebar: raw && raw.sidebar ? raw.sidebar : null };
   };
   const realClick = async (x, y) => {
-    view.webContents.sendInputEvent({ type: 'mouseMove', x, y });
-    view.webContents.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
-    await sleep(80);
-    view.webContents.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
+    // v1.0.75 click coordinates: clamp into the parked view's own
+    // bounds (1000x750); out-of-view coords hit nothing.
+    let bw = 1000, bh = 750;
+    try { const b = view.getBounds(); if (b && b.width > 0) bw = b.width; if (b && b.height > 0) bh = b.height; } catch {}
+    const cx = Math.min(Math.max(Math.round(Number(x) || 0), 2), Math.max(2, bw - 2));
+    const cy = Math.min(Math.max(Math.round(Number(y) || 0), 2), Math.max(2, bh - 2));
+    if (!win || !win.isVisible() || win.isMinimized() || inTray) {
+      try { view.webContents.focus(); } catch {}
+    }
+    view.webContents.sendInputEvent({ type: 'mouseMove', x: cx, y: cy });
+    await sleep(150);
+    view.webContents.sendInputEvent({ type: 'mouseDown', x: cx, y: cy, button: 'left', clickCount: 1 });
+    await sleep(150);
+    view.webContents.sendInputEvent({ type: 'mouseUp', x: cx, y: cy, button: 'left', clickCount: 1 });
   };
   try {
+    // v1.0.75 activate the parked view first, then wait longer for
+    // the SPA body to actually render (live bodyTextLen=93) before
+    // scanning/clicking openers.
+    await activateParkedView(id, view, diag);
+    for (const waitMs of [0, 1800, 2800, 4200]) {
+      if (waitMs) await sleep(waitMs);
+      if (!views.has(id) || tileInFront() || remoteLoginIds.has(id)) break;
+      const probe = await scan();
+      diag.clickLog.push('body:' + Math.min(9999999, diag.bodyTextLen || 0));
+      if ((diag.bodyTextLen || 0) >= 500 || probe.links.length) break;
+      await activateParkedView(id, view, null);
+    }
     // v1.0.73 return home first: route probes/opener clicks may have
     // stranded this hidden tile on /other (guard now allows zero-
     // block tiles there). Home is where Search/Chat/sidebar openers
@@ -8489,14 +8547,25 @@ async function openRecentChat(id, view, norm, scoreOf) {
       if (loc.x != null && loc.y != null) await realClick(loc.x, loc.y);
       else await view.webContents.executeJavaScript(mirrorHistory.recentNavScript(kind, true));
       diag.clickLog.push(kind + ':clicked');
-      await sleep(1200);
+      await sleep(2200); // v1.0.75 wait longer for overlay/sidebar render
       return true;
     };
     // v1.0.72: click an opener, re-scan, log links-after (counts only).
     const tryOpener = async (kind) => {
       if (!views.has(id) || tileInFront() || remoteLoginIds.has(id)) return null;
       if (!await clickOpener(kind)) return null;
-      const again = await scan();
+      let again = await scan();
+      // v1.0.75 real click had no effect on the parked view (no
+      // links, overlay still 0): fall back to a DOM click on the
+      // same opener and re-scan.
+      if (!again.links.length && !(diag.searchOverlay.items + diag.searchOverlay.options + diag.searchOverlay.links)) {
+        try {
+          await view.webContents.executeJavaScript(mirrorHistory.recentNavScript(kind, true));
+          diag.clickLog.push(kind + ':dom');
+          await sleep(2200);
+          again = await scan();
+        } catch {}
+      }
       diag.clickLog.push(kind + ':links' + again.links.length);
       if (kind === 'search') diag.clickLog.push('search:ov' + (diag.searchOverlay.items + diag.searchOverlay.options + diag.searchOverlay.links));
       return again.links;
@@ -8520,6 +8589,27 @@ async function openRecentChat(id, view, norm, scoreOf) {
       // matches 'chat' (longest-label-first in navLabelOf).
       let got = await tryOpener('search');
       if (got && got.length) { links = got; via = 'search'; }
+      // v1.0.75 keyboard shortcuts: search click produced no overlay
+      // on the parked view — try Ctrl+K / Ctrl+Shift+K (command
+      // palette) with the view focused, Esc between attempts.
+      if (!links.length && !tileInFront() && !remoteLoginIds.has(id)) {
+        for (const [token, mods] of [['ctrlk', ['control']], ['ctrlshiftk', ['control', 'shift']]]) {
+          if (links.length || !views.has(id)) break;
+          try {
+            await activateParkedView(id, view, null);
+            view.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'K', modifiers: mods });
+            await sleep(120);
+            view.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'K', modifiers: mods });
+            diag.clickLog.push('key:' + token);
+            await sleep(2400);
+            const again = await scan();
+            diag.clickLog.push('key:links' + again.links.length);
+            diag.clickLog.push('key:ov' + (diag.searchOverlay.items + diag.searchOverlay.options + diag.searchOverlay.links));
+            if (again.links.length) { links = again.links; via = 'key'; break; }
+            await pressEsc();
+          } catch {}
+        }
+      }
       if (!links.length) {
         await pressEsc();
         got = await tryOpener('chat');
@@ -8559,7 +8649,7 @@ async function openRecentChat(id, view, norm, scoreOf) {
         if (!url || !isGoodMuseUrl(url)) continue;
         diag.routesTried++;
         try { view.webContents.loadURL(url); } catch { continue; }
-        await sleep(2000);
+        await sleep(3200); // v1.0.75 wait longer
         if (!views.has(id)) break;
         const read = await readOnce();
         if (read.needsLogin) break;
@@ -8589,10 +8679,10 @@ async function openRecentChat(id, view, norm, scoreOf) {
         diag.method = method;
         try { view.webContents.loadURL(cand.href); } catch { method = null; }
         if (method) {
-          await sleep(2200);
+          await sleep(3200);
           if (!views.has(id)) break;
           await readOnce();
-          if (!settled()) { await sleep(2500); if (views.has(id)) await readOnce(); }
+          if (!settled()) { await sleep(4000); if (views.has(id)) await readOnce(); }
         }
       }
       // Click fallback: no href, nav threw, or SPA stayed home.
@@ -8659,6 +8749,10 @@ async function extractHistoryInner(id, { wake = false, source = 'timer' } = {}) 
     const view = views.get(id);
     if (!view) return historyStore.markUnavailable(pid, 'tile-asleep');
     layoutViews({ push: false });
+    // v1.0.75 visible/focus emulation for parked tiles before reading
+    if (!visibleIds().includes(id) || !win || !win.isVisible() || win.isMinimized()) {
+      await activateParkedView(id, view, null);
+    }
     try {
       const b = view.getBounds();
       if (!b || b.width < 200 || b.height < 200) await sleep(350); // let layout/render settle

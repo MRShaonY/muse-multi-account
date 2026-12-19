@@ -936,7 +936,7 @@ function createMirror(actions, version, opts = {}) {
           // v1.0.69 counts-only recent-open diag, strict allowlists
           recentAttempt: a.historyDiag.recentAttempt && typeof a.historyDiag.recentAttempt === 'object' ? {
             links: Math.max(0, Math.min(999, Number(a.historyDiag.recentAttempt.links) || 0)),
-            method: ['none','nav','click','sidebar+nav','sidebar+click','menu+nav','menu+click','more+nav','more+click','route+nav','route+click','route','search+nav','search+click','chat+nav','chat+click']
+            method: ['none','nav','click','sidebar+nav','sidebar+click','menu+nav','menu+click','more+nav','more+click','route+nav','route+click','route','search+nav','search+click','chat+nav','chat+click','key+nav','key+click']
               .includes(a.historyDiag.recentAttempt.method) ? a.historyDiag.recentAttempt.method : 'none',
             navButtons: Math.max(0, Math.min(999, Number(a.historyDiag.recentAttempt.navButtons) || 0)),
             navLabels: (Array.isArray(a.historyDiag.recentAttempt.navLabels) ? a.historyDiag.recentAttempt.navLabels : [])
@@ -954,7 +954,7 @@ function createMirror(actions, version, opts = {}) {
             hostClass: ['muse','muse-sub','other','blank'].includes(a.historyDiag.recentAttempt.hostClass) ? a.historyDiag.recentAttempt.hostClass : 'other',
             clickLog: (Array.isArray(a.historyDiag.recentAttempt.clickLog) ? a.historyDiag.recentAttempt.clickLog : [])
               .map(v => String(v || ''))
-              .filter(v => /^(search|chat|more|activity|hamburger|sidebar|body):(found|missing|clicked|links\d{1,3}|dom\d{1,6}|segs\d{1,3}|msgs\d{1,3})$/.test(v)).slice(0, 24),
+              .filter(v => /^(search|chat|more|activity|hamburger|sidebar|home|activate|key|focus|body):(found|missing|clicked|dom|ok|fail|ctrlk|ctrlshiftk|esc|links\d{1,3}|dom\d{1,6}|ov\d{1,3}|\d{1,7})$/.test(v)).slice(0, 32),
             searchOverlay: (() => { const o=(a.historyDiag.recentAttempt.searchOverlay&&typeof a.historyDiag.recentAttempt.searchOverlay==='object')?a.historyDiag.recentAttempt.searchOverlay:{};
               const n=v=>Math.max(0,Math.min(9999,Number(v)||0));
               return {containers:n(o.containers),inputs:n(o.inputs),options:n(o.options),links:n(o.links),buttons:n(o.buttons),items:n(o.items),visible:n(o.visible)}; })(),
