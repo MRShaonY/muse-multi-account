@@ -143,6 +143,15 @@ public class MainActivity extends Activity {
                 boolean canInstall) {
             return pendingVerified && canInstall;
         }
+        // v1.0.76: a persisted pending-install name is only ever the
+        // exact asset basename for its version — no separators, no
+        // traversal, no swapped filename.
+        static boolean isSafePendingName(String name, String version) {
+            return name != null && version != null
+                && name.equals(apkAssetName(version))
+                && name.indexOf('/') < 0 && name.indexOf('\\') < 0
+                && !name.contains("..");
+        }
         // "1.0.43" -> 1043 (1000+patch); -1 when unparsable.
         static int versionCodeOf(String versionName) {
             if (versionName == null) return -1;
@@ -215,6 +224,7 @@ public class MainActivity extends Activity {
     // on resume once granted (mirrored in prefs for process death).
     private java.io.File pendingInstallApk;
     private String pendingInstallVersion;
+    private String pendingInstallSha; // v1.0.76 expected SHA, re-verified before install
     private boolean awaitingInstallPermission = false;
     private BroadcastReceiver installReceiver;
 
@@ -513,14 +523,21 @@ public class MainActivity extends Activity {
         if (pendingInstallApk == null) {
             String name = prefs.getString("pendingInstallName", "");
             String ver = prefs.getString("pendingInstallVersion", "");
-            if (!name.isEmpty()) {
-                java.io.File f = new java.io.File(
-                    new java.io.File(getFilesDir(), "updates"), name);
-                if (f.exists()) {
-                    pendingInstallApk = f;
-                    pendingInstallVersion = ver;
-                    awaitingInstallPermission = true;
-                }
+            String sha = prefs.getString("pendingInstallSha", "");
+            // v1.0.76: basename must be the exact asset name for the
+            // version and the file must canonically live in updates/.
+            if (UpdateLogic.isSafePendingName(name, ver) && !sha.isEmpty()) {
+                try {
+                    java.io.File dir = new java.io.File(getFilesDir(), "updates");
+                    java.io.File f = new java.io.File(dir, name);
+                    if (f.exists() && dir.getCanonicalPath().equals(
+                            f.getCanonicalFile().getParent())) {
+                        pendingInstallApk = f;
+                        pendingInstallVersion = ver;
+                        pendingInstallSha = sha;
+                        awaitingInstallPermission = true;
+                    }
+                } catch (Exception ignored) {}
             }
         }
         boolean canInstall = Build.VERSION.SDK_INT < 26
@@ -529,18 +546,71 @@ public class MainActivity extends Activity {
                 awaitingInstallPermission && pendingInstallApk != null
                     && pendingInstallApk.exists(), canInstall)) {
             awaitingInstallPermission = false;
-            showUpdateStatus("Verified v" + pendingInstallVersion
-                + " (SHA-256 + signer OK). Installing…"
-                + " / যাচাই ঠিক আছে। ইনস্টল হচ্ছে…");
-            installApk(pendingInstallApk, pendingInstallVersion);
+            // v1.0.76: RE-VERIFY SHA-256 + signer + package + version
+            // immediately before installing a pending APK — the file
+            // sat on disk while permission was granted and must not
+            // be trusted from the earlier check alone.
+            final java.io.File apk = pendingInstallApk;
+            final String ver = pendingInstallVersion;
+            final String sha = pendingInstallSha;
+            new Thread(() -> {
+                String refuse = verifyApkFile(apk, sha);
+                runOnUiThread(() -> {
+                    if (refuse != null) {
+                        clearPendingInstall();
+                        showUpdateStatus("Update refused (" + refuse
+                            + ") — not installed. Current v" + currentVersionName()
+                            + " / আপডেট বাতিল (" + refuse + ") — ইনস্টল হয়নি।");
+                        return;
+                    }
+                    showUpdateStatus("Verified v" + ver
+                        + " (SHA-256 + signer OK). Installing…"
+                        + " / যাচাই ঠিক আছে। ইনস্টল হচ্ছে…");
+                    installApk(apk, ver, sha);
+                });
+            }).start();
+        }
+    }
+    // SHA-256 + signer + package + monotonic versionCode, or a reason.
+    private String verifyApkFile(File dest, String expectedSha) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            try (InputStream in = new FileInputStream(dest)) {
+                byte[] buf = new byte[16384]; int n;
+                while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+            }
+            String actualSha = UpdateLogic.hex(md.digest());
+            PackageManager pm = getPackageManager();
+            int flags = Build.VERSION.SDK_INT >= 28
+                ? PackageManager.GET_SIGNING_CERTIFICATES : PackageManager.GET_SIGNATURES;
+            PackageInfo archive = pm.getPackageArchiveInfo(dest.getAbsolutePath(), flags);
+            String certSha = null; int candCode = -1; String candPkg = null;
+            if (archive != null) {
+                candPkg = archive.packageName;
+                candCode = (int) (Build.VERSION.SDK_INT >= 28
+                    ? archive.getLongVersionCode() : archive.versionCode);
+                Signature[] sigs = null;
+                if (Build.VERSION.SDK_INT >= 28 && archive.signingInfo != null) {
+                    sigs = archive.signingInfo.getApkContentsSigners();
+                } else if (archive.signatures != null) sigs = archive.signatures;
+                if (sigs != null && sigs.length > 0) {
+                    certSha = UpdateLogic.hex(MessageDigest.getInstance("SHA-256")
+                        .digest(sigs[0].toByteArray()));
+                }
+            }
+            return UpdateLogic.refuseReason(currentVersionCode(), candCode,
+                expectedSha, actualSha, certSha, candPkg, getPackageName());
+        } catch (Exception e) {
+            return "verify-failed";
         }
     }
     private void clearPendingInstall() {
         pendingInstallApk = null;
         pendingInstallVersion = null;
+        pendingInstallSha = null;
         awaitingInstallPermission = false;
         prefs.edit().remove("pendingInstallName")
-            .remove("pendingInstallVersion").apply();
+            .remove("pendingInstallVersion").remove("pendingInstallSha").apply();
     }
     // manual=true: always report result. Quiet launch/resume: only
     // surface the bar when a newer verified-candidate release exists.
@@ -643,6 +713,11 @@ public class MainActivity extends Activity {
                     return;
                 }
                 String expectedSha = UpdateLogic.parseSha256File(httpGetText(shaUrl));
+                // v1.0.76: asset name must be the exact expected basename.
+                if (!UpdateLogic.isSafePendingName(apkName, avail)) {
+                    showUpdateStatus("Refused: unexpected APK name. / বাতিল: APK-র নাম ঠিক নয়।");
+                    return;
+                }
                 File dir = new File(getFilesDir(), "updates");
                 if (!dir.exists()) dir.mkdirs();
                 File dest = new File(dir, apkName);
@@ -668,33 +743,7 @@ public class MainActivity extends Activity {
                         }
                     }
                 } finally { c.disconnect(); }
-                // Verify hash + signer + package + monotonic versionCode.
-                MessageDigest md = MessageDigest.getInstance("SHA-256");
-                try (InputStream in = new FileInputStream(dest)) {
-                    byte[] buf = new byte[16384]; int n;
-                    while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
-                }
-                String actualSha = UpdateLogic.hex(md.digest());
-                PackageManager pm = getPackageManager();
-                int flags = Build.VERSION.SDK_INT >= 28
-                    ? PackageManager.GET_SIGNING_CERTIFICATES : PackageManager.GET_SIGNATURES;
-                PackageInfo archive = pm.getPackageArchiveInfo(dest.getAbsolutePath(), flags);
-                String certSha = null; int candCode = -1; String candPkg = null;
-                if (archive != null) {
-                    candPkg = archive.packageName;
-                    candCode = (int) (Build.VERSION.SDK_INT >= 28
-                        ? archive.getLongVersionCode() : archive.versionCode);
-                    Signature[] sigs = null;
-                    if (Build.VERSION.SDK_INT >= 28 && archive.signingInfo != null) {
-                        sigs = archive.signingInfo.getApkContentsSigners();
-                    } else if (archive.signatures != null) sigs = archive.signatures;
-                    if (sigs != null && sigs.length > 0) {
-                        certSha = UpdateLogic.hex(MessageDigest.getInstance("SHA-256")
-                            .digest(sigs[0].toByteArray()));
-                    }
-                }
-                String refuse = UpdateLogic.refuseReason(currentVersionCode(), candCode,
-                    expectedSha, actualSha, certSha, candPkg, getPackageName());
+                String refuse = verifyApkFile(dest, expectedSha);
                 if (refuse != null) {
                     dest.delete(); // never leave a refused APK installable
                     showUpdateStatus("Update refused (" + refuse + ") — not installed. Current v"
@@ -703,7 +752,7 @@ public class MainActivity extends Activity {
                 }
                 showUpdateStatus("Verified v" + avail + " (SHA-256 + signer OK). Installing…"
                     + " / যাচাই ঠিক আছে। ইনস্টল হচ্ছে…");
-                runOnUiThread(() -> installApk(dest, avail));
+                runOnUiThread(() -> installApk(dest, avail, expectedSha));
             } catch (Exception e) {
                 showUpdateStatus("Update download failed. Current v" + currentVersionName()
                     + " / ডাউনলোড ব্যর্থ।");
@@ -713,16 +762,20 @@ public class MainActivity extends Activity {
             }
         }).start();
     }
-    private void installApk(File apk, String version) {
+    private void installApk(File apk, String version, String expectedSha) {
         // First-run unknown-apps guidance (plain EN/বাংলা).
         if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
             // v1.0.47: remember the verified APK; onResume auto-continues
             // once permission is granted (no retap needed).
             pendingInstallApk = apk;
             pendingInstallVersion = version;
+            pendingInstallSha = expectedSha;
             awaitingInstallPermission = true;
+            // v1.0.76: persist the expected SHA with the pending APK so
+            // the resume path can re-verify before installing.
             prefs.edit().putString("pendingInstallName", apk.getName())
-                .putString("pendingInstallVersion", version == null ? "" : version).apply();
+                .putString("pendingInstallVersion", version == null ? "" : version)
+                .putString("pendingInstallSha", expectedSha == null ? "" : expectedSha).apply();
             new AlertDialog.Builder(this)
                 .setTitle("Allow install / ইনস্টলের অনুমতি")
                 .setMessage("Android needs one permission first: allow Muse Multi Mirror to install apps."

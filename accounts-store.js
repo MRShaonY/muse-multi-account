@@ -12,6 +12,12 @@ const path = require('path');
 
 const PALETTE = ['#7c5cff', '#0ea5e9', '#22c55e', '#f59e0b', '#ef4444', '#ec4899', '#14b8a6', '#f97316', '#a855f7', '#64748b'];
 const MAX_ACCOUNTS = 100;
+// v1.0.76: only #rrggbb colors ever persist/render (CSS-injection guard);
+// anything else falls back to the palette color for that id.
+function safeColor(color, id) {
+  return /^#[0-9a-fA-F]{6}$/.test(String(color || ''))
+    ? String(color).toLowerCase() : PALETTE[((Number(id) || 1) - 1) % PALETTE.length];
+}
 
 function isGenericName(name, id) {
   return !name || String(name).trim() === `Muse ${id}`;
@@ -33,8 +39,10 @@ function normalizeAccounts(list) {
     .map(a => ({
       id: a.id,
       name: a.name || `Muse ${a.id}`,
-      partition: a.partition || `persist:muse-${a.id}`,
-      color: a.color || PALETTE[(a.id - 1) % PALETTE.length],
+      // v1.0.76: partition is FORCED — a stored/foreign partition value
+      // must never point an account at another account's login.
+      partition: `persist:muse-${a.id}`,
+      color: safeColor(a.color, a.id),
       group: a.group || 'Main',
       needsAllow: false,
       needsLogin: !!a.needsLogin,
@@ -103,8 +111,11 @@ function saveAccountsTo(file, accounts) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const data = JSON.stringify({
     accounts: (accounts || []).map(a => ({
-      autoName: a.autoName || null, color: a.color, group: a.group, id: a.id,
-      name: a.name, nameSource: a.nameSource || null, partition: a.partition,
+      autoName: a.autoName || null, color: safeColor(a.color, a.id), group: a.group, id: a.id,
+      name: a.name, nameSource: a.nameSource || null, partition: `persist:muse-${a.id}`,
+      // v1.0.76: needsLogin persists — a restart must not forget which
+      // accounts still need their Muse login (Login here surface).
+      needsLogin: !!a.needsLogin,
     })),
     note: 'Names, groups and colors only. Stored in Electron userData so updates never wipe names. No passwords, no cookies, no tokens. Partitions stay persist:muse-<id>.',
   }, null, 2);
@@ -133,7 +144,7 @@ function loadAccounts({ userDataFile, bundledFile, defaults }) {
 }
 
 module.exports = {
-  PALETTE, MAX_ACCOUNTS, isGenericName, displayNameOf, hasRealName,
+  PALETTE, MAX_ACCOUNTS, safeColor, isGenericName, displayNameOf, hasRealName,
   normalizeAccounts, readAccountsFile, mergeNonGenericNames,
   mergeProfileAccounts, saveAccountsTo, loadAccounts,
 };

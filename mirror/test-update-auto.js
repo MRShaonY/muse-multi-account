@@ -12,7 +12,7 @@ const comp = fs.readFileSync(path.join(__dirname, '..', 'companion.js'), 'utf8')
 const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
 
 (async () => {
-  await t('version 1.0.75', async () => assert.strictEqual(pkg.version, '1.0.75'));
+  await t('version 1.0.76', async () => assert.strictEqual(pkg.version, '1.0.76'));
   await t('periodic check every 5 min, env override kept', async () => {
     assert.ok(main.includes('MUSE_MULTI_UPDATE_CHECK_MS) || 5 * 60 * 1000'), '5min interval');
     assert.ok(main.includes("'periodic 5 min'"), 'periodic reason');

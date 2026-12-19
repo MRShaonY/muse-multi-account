@@ -27,7 +27,40 @@ const { dedupeMessages, validTimeLabel } = require('./history');
 
 function esc(s) { return String(s ?? '').replace(/[&<>\"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', "'": '&#39;' }[c])); }
 const sha256 = s => crypto.createHash('sha256').update(String(s)).digest('hex');
-const now = () => Date.now();
+const now = () => Date.now();function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+// v1.0.76 #rrggbb whitelist for every color that reaches a style attr.
+function safeColor(c) { return /^#[0-9a-fA-F]{6}$/.test(String(c || '')) ? String(c).toLowerCase() : '#c96f4a'; }
+// v1.0.76 Host allowlist (DNS-rebinding guard): loopback, LAN/private
+// IPs, Tailscale names, the owner's fixed tunnel host, plus any host
+// the desktop explicitly allows. Public strangers' Hosts are refused.
+function isAllowedHost(hostHeader, extra) {
+  const host = String(hostHeader || '').trim().toLowerCase()
+    .replace(/^\[(.*)\](?::\d+)?$/, '$1').replace(/:\d+$/, '');
+  if (!host) return false;
+  if (host === 'localhost' || host === '::1' || host === 'musemulti.securefine.com') return true;
+  if (host.endsWith('.ts.net') || host.endsWith('.local')) return true;
+  if ((extra || []).map(h => String(h).toLowerCase()).includes(host)) return true;
+  const m = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (m) {
+    const [a, b] = [Number(m[1]), Number(m[2])];
+    return a === 127 || a === 10 || (a === 192 && b === 168)
+      || (a === 172 && b >= 16 && b <= 31) || (a === 100 && b >= 64 && b <= 127);
+  }
+  return false;
+}
+// Rate-limit identity: behind the Cloudflare Tunnel the peer is
+// loopback for EVERY visitor, so one attacker would lock out the
+// owner. Only when the peer itself is loopback (tunnel on this PC)
+// trust cf-connecting-ip; direct LAN peers use their real address.
+function clientIpFor(req) {
+  const peer = String((req.socket && req.socket.remoteAddress) || '');
+  const loopback = peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1';
+  if (loopback) {
+    const cf = String(req.headers['cf-connecting-ip'] || '').trim();
+    if (/^[0-9a-fA-F.:]{3,45}$/.test(cf)) return 'cf:' + cf.toLowerCase();
+  }
+  return peer;
+}
 
 // ---------------------------------------------------------------- legacy page
 function pageHtml(port, token, version) {
@@ -51,10 +84,12 @@ New: <a href="/mirror" style="color:#a78bfa">Browser Mirror (pairing code login)
 <div class="card"><button onclick="aaAll(true)">Always Allow All ON</button> <button class="ghost" onclick="aaAll(false)">Always Allow All OFF</button></div>
 <script>
 let T='';
+function escHtml(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function safeColor(c){return /^#[0-9a-fA-F]{6}$/.test(String(c||''))?String(c).toLowerCase():'#c96f4a';}
 async function api(p,m,b){const r=await fetch(p,{method:m||'GET',headers:{'x-token':T,'content-type':'application/json'},body:b?JSON.stringify(b):undefined});return r.json();}
 async function load(){T=document.getElementById('tok').value.trim();const s=await api('/api/state');if(s.error){document.getElementById('conn').textContent='Wrong token';return;}document.getElementById('conn').textContent='Connected';render(s);setInterval(async()=>{const s2=await api('/api/state');if(!s2.error)render(s2);},3000);}
 async function aaAll(v){await api('/api/always-allow-all','POST',{value:v});}
-function render(s){const g=document.getElementById('grid');g.innerHTML='';s.accounts.forEach(a=>{const on=s.alwaysAllow.includes(a.id);const need=s.needsAllow.includes(a.id);const d=document.createElement('div');d.className='acc'+(need?' allow':'');d.innerHTML='<span class="dot" style="background:'+a.color+'"></span><span class="nm">'+a.name+(need?' — <b>Allow needed!</b>':'')+'</span><span class="'+(on?'on':'off')+'">'+(on?'Always Allow ON':'Always Allow OFF')+'</span>';const b1=document.createElement('button');b1.textContent='Allow';b1.onclick=async()=>{await api('/api/allow/'+a.id,'POST');load();};const b2=document.createElement('button');b2.className='ghost';b2.textContent=on?'Turn Always Allow OFF':'Turn Always Allow ON';b2.onclick=async()=>{await api('/api/always-allow/'+a.id,'POST',{value:!on});load();};d.appendChild(b1);d.appendChild(b2);g.appendChild(d);});}
+function render(s){const g=document.getElementById('grid');g.innerHTML='';s.accounts.forEach(a=>{const on=s.alwaysAllow.includes(a.id);const need=s.needsAllow.includes(a.id);const d=document.createElement('div');d.className='acc'+(need?' allow':'');d.innerHTML='<span class="dot" style="background:'+safeColor(a.color)+'"></span><span class="nm">'+escHtml(a.name)+(need?' — <b>Allow needed!</b>':'')+'</span><span class="'+(on?'on':'off')+'">'+(on?'Always Allow ON':'Always Allow OFF')+'</span>';const b1=document.createElement('button');b1.textContent='Allow';b1.onclick=async()=>{await api('/api/allow/'+a.id,'POST');load();};const b2=document.createElement('button');b2.className='ghost';b2.textContent=on?'Turn Always Allow OFF':'Turn Always Allow ON';b2.onclick=async()=>{await api('/api/always-allow/'+a.id,'POST',{value:!on});load();};d.appendChild(b1);d.appendChild(b2);g.appendChild(d);});}
 </script></body></html>`;
 }
 
@@ -183,7 +218,7 @@ body.accounts-open #listPane,body.accounts-open #rightPane{display:none}
 <div id="app" style="display:none">
  <section id="accountsPane">
   <div class="row"><b data-t="accounts"></b><span class="hint" id="accInfo"></span>
-  <button class="small" id="openSelBtn" onclick="openSelected()" data-t="openSelected"></button><button class="small" onclick="addAccountMirror(1)" data-t="addAccount"></button><button class="small ghost" onclick="addAccountMirror(10)" data-t="addTen"></button>
+  <button class="small" id="openSelBtn" onclick="openSelected()" data-t="openSelected"></button><button class="small" id="addOneBtn" onclick="addAccountMirror(1)" data-t="addAccount"></button><button class="small ghost" id="addTenBtn" onclick="addAccountMirror(10)" data-t="addTen"></button>
   <button class="small" onclick="aaAllWeb(true)" data-t="allAaOn"></button>
   <button class="small ghost" onclick="aaAllWeb(false)" data-t="allAaOff"></button></div><div class="hint" id="addMsg"></div>
   <p class="hint" data-t="accountsHint"></p>
@@ -221,7 +256,8 @@ body.accounts-open #listPane,body.accounts-open #rightPane{display:none}
  <div class="hint" id="remoteStatus" style="max-width:900px;width:100%;margin:0 auto 6px"></div>
  <img id="remoteImg" alt="Login screen from your computer" onclick="remoteTap(event)">
  <div id="remoteBar">
-  <input id="remoteText" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" onkeydown="remoteTextKey(event)">
+  <input id="remoteText" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" onkeydown="remoteTextKey(event)">
+  <button class="ghost" id="remoteShowBtn" onclick="toggleRemoteText()" data-t="showText"></button>
   <button onclick="remoteSendText()" data-t="remoteSendText"></button>
   <button class="ghost" onclick="remoteKey('Enter')">Enter</button>
   <button class="ghost" onclick="remoteKey('Tab')">Tab</button>
@@ -230,17 +266,18 @@ body.accounts-open #listPane,body.accounts-open #rightPane{display:none}
  </div>
 </section>
 <script>
-var L={en:{pairHint:'Pair this device once with the code shown in Muse Multi on your laptop. After that, reopening this link reconnects — no password here, no Muse login copied. The laptop can revoke this device any time in Settings.',userId:'Muse Multi ID',code:'Pairing code (from laptop)',pair:'Pair',chats:'Chats',controls:'Controls',controlsHint:'Auto approve toggle is on each account card and here. Comment, close this device — auto approve and everything keep running from the main engine on your computer. Priority accounts rotate at intervals; low priority wakes briefly every 10/24h (set in desktop EXE) then sleeps.',comment:'Fill comment',sendToName:'Send to ',selectAccount:'Select an account',results:'Results',unpair:'Unpair this device',allow:'Allow',allowNeeded:'Allow needed!',aaOn:'Always Allow ON',aaOff:'Always Allow OFF',turnOn:'Turn ON',turnOff:'Turn OFF',connected:'Connected to laptop',offline:'Offline — will retry',priority:'Priority',search:'Search accounts',noHistory:'Chat history not connected yet. Sending from here still runs on the laptop tile; past Muse messages are not shown until that integration exists.',testHistory:'TEST sample conversation (inert fixture — not real Muse history).',pickChat:'Pick a chat on the left.',waitingHost:'Waiting for laptop…',pending:'… pending (not confirmed by laptop yet)',hostOk:'✓ host confirmed',done:'✓✓ done on laptop',failed:'! failed',retry:'Retry',sendReasonNoComposer:'message box not found on the laptop tile yet',sendReasonLoggedOut:'this Muse is logged out on the laptop',sendReasonTile:'laptop tile did not load in time',sendReasonNotConfirmed:'send was pressed but not confirmed on the laptop',sendReasonNoButton:'no Send button found on the laptop tile',sendReasonFill:'text did not register in the laptop message box',filled:'✓ filled in laptop composer (not sent)',refresh:'Refresh',liveSync:'Live sync',updated:'updated',syncing:'syncing…',emptyChat:'No messages yet in this chat.',stalePreview:'last known preview',reasonTileAsleep:'Tile is asleep on the laptop — open the chat to wake it and load history.',reasonLoggedOut:'This Muse is logged out on the laptop — sign in there to load history.',reasonNotLoaded:'Chat history not loaded yet on the laptop tile.',reasonExtraction:'Chat history could not be read from the laptop tile yet.',updateApp:'Update app',updateChecking:'Checking for app update…',updateInAppOnly:'Open this page inside the Muse Multi Mirror app to update the app.',live:'live',sleeping:'sleeping',saved:'saved',budgetFull:'Live limit full — close another account first.',accounts:'Accounts',accountsHint:'All your Muse accounts in one place, like Clone Master. Tap Open to use one; tick 2–5 and Open selected to keep them live together. Auto approve is on each card. Logins stay on your computer.',open:'Open',openSelected:'Open selected',autoApprove:'Auto approve',maxFive:'Choose at most 5 accounts.',addAccount:'+ Add account',addTen:'+ Add 10',needsLogin:'Not logged in',allAaOn:'All Auto Approve ON',allAaOff:'All Auto Approve OFF',voice:'Voice',voiceListening:'Listening… speak now, tap mic again to stop.',voiceUnsupported:'Voice input is not supported in this browser — please type, or open this link in Chrome.',voiceError:'Voice input stopped — check microphone permission and try again.',addGuide:'Step 1 done: account created on your computer. Step 2: tap Login here on its card to sign in from this browser — the login stays on your computer.',notLoggedIn:'This account is not logged in — tap Login here to sign in from this browser; the login stays on your computer.',loginHere:'Login here',remoteTitle:'Login on your computer',remoteHint:'This is the live screen of this account on your computer. Tap the screen, then type below and tap Send text. Your password goes only into your computer — it is not stored here.',remoteType:'Type email / password / code here',remoteSendText:'Send text',remoteClose:'Close',remoteDone:'Login done — welcome back!',remoteOpening:'Opening the login screen from your computer…',remoteExpired:'Login screen closed (timeout or another device). Tap Login here to reopen.',reasonNeedsLogin:'This account is not logged in — tap Login here to sign in from this browser; the login stays on your computer.'},
-bn:{pairHint:'ল্যাপটপের Muse Multi-তে দেখানো কোড দিয়ে এই ডিভাইসটি একবার পেয়ার করুন। তারপর এই লিংক খুললেই আবার সংযুক্ত হবে — এখানে পাসওয়ার্ড লাগে না, Muse লগইন কপি হয় না। ল্যাপটপ থেকে Settings-এ যেকোনো সময় এই ডিভাইস বাতিল করা যাবে।',userId:'Muse Multi ID',code:'পেয়ারিং কোড (ল্যাপটপ থেকে)',pair:'পেয়ার করুন',chats:'চ্যাট',controls:'কন্ট্রোল',controlsHint:'Auto Allow শুধু এখানেই — চ্যাটের ভেতরে কখনো নয়। ল্যাপটপ নিশ্চিত করলেই পরিবর্তন কার্যকর হবে।',comment:'কমেন্ট বসান',sendToName:'পাঠান: ',selectAccount:'একটি অ্যাকাউন্ট বাছুন',results:'ফলাফল',unpair:'এই ডিভাইস আনপেয়ার করুন',allow:'Allow',allowNeeded:'Allow দরকার!',aaOn:'Always Allow চালু',aaOff:'Always Allow বন্ধ',turnOn:'চালু করুন',turnOff:'বন্ধ করুন',connected:'ল্যাপটপে সংযুক্ত',offline:'অফলাইন — আবার চেষ্টা হবে',priority:'Priority',search:'অ্যাকাউন্ট খুঁজুন',noHistory:'চ্যাটের পুরোনো মেসেজ এখনো সংযুক্ত হয়নি। এখান থেকে পাঠালে ল্যাপটপের টাইলেই চলবে; আগের Muse মেসেজ দেখানো হবে না যতক্ষণ না সেই সংযোগ তৈরি হয়।',testHistory:'TEST নমুনা কথোপকথন (নিষ্ক্রিয় ফিক্সচার — আসল Muse ইতিহাস নয়)।',pickChat:'বাম থেকে একটি চ্যাট বাছুন।',waitingHost:'ল্যাপটপের অপেক্ষায়…',pending:'… অপেক্ষমাণ (ল্যাপটপ এখনো নিশ্চিত করেনি)',hostOk:'✓ ল্যাপটপ নিশ্চিত করেছে',done:'✓✓ ল্যাপটপে সম্পন্ন',failed:'! ব্যর্থ',retry:'আবার চেষ্টা',sendReasonNoComposer:'ল্যাপটপের টাইলে মেসেজ বক্স এখনো পাওয়া যায়নি',sendReasonLoggedOut:'ল্যাপটপে এই Muse লগআউট',sendReasonTile:'ল্যাপটপের টাইল সময়মতো লোড হয়নি',sendReasonNotConfirmed:'Send চাপা হয়েছে কিন্তু ল্যাপটপে নিশ্চিত হয়নি',sendReasonNoButton:'ল্যাপটপের টাইলে Send বাটন পাওয়া যায়নি',sendReasonFill:'ল্যাপটপের মেসেজ বক্সে লেখা বসেনি',filled:'✓ ল্যাপটপের কম্পোজারে বসানো হয়েছে (পাঠানো হয়নি)',refresh:'রিফ্রেশ',liveSync:'লাইভ সিঙ্ক',updated:'আপডেট',syncing:'সিঙ্ক হচ্ছে…',emptyChat:'এই চ্যাটে এখনো কোনো মেসেজ নেই।',stalePreview:'সর্বশেষ জানা প্রিভিউ',reasonTileAsleep:'ল্যাপটপে টাইলটি ঘুমন্ত — চ্যাট খুললে জাগবে ও ইতিহাস আসবে।',reasonLoggedOut:'ল্যাপটপে এই Muse লগআউট — সেখানে সাইন ইন করলে ইতিহাস আসবে।',reasonNotLoaded:'ল্যাপটপের টাইলে চ্যাটের ইতিহাস এখনো লোড হয়নি।',reasonExtraction:'ল্যাপটপের টাইল থেকে চ্যাটের ইতিহাস এখনো পড়া যায়নি।',updateApp:'অ্যাপ আপডেট',updateChecking:'অ্যাপ আপডেট যাচাই হচ্ছে…',updateInAppOnly:'অ্যাপ আপডেট করতে এই পেজটি Muse Multi Mirror অ্যাপের ভেতরে খুলুন।',live:'চালু',sleeping:'ঘুমন্ত',saved:'সংরক্ষিত',budgetFull:'চালু সীমা পূর্ণ — আগে অন্য অ্যাকাউন্ট বন্ধ করুন।',accounts:'অ্যাকাউন্ট',accountsHint:'সব Muse অ্যাকাউন্ট এক জায়গায়, Clone Master-এর মতো। একটা ব্যবহার করতে Open চাপুন; ২–৫টা টিক দিয়ে Open selected চাপলে একসাথে চালু থাকবে। প্রতিটি কার্ডে Auto approve আছে। লগইন আপনার কম্পিউটারেই থাকে।',open:'খুলুন',openSelected:'নির্বাচিত খুলুন',autoApprove:'Auto approve',maxFive:'সর্বোচ্চ ৫টা অ্যাকাউন্ট বাছুন।',addAccount:'+ অ্যাকাউন্ট যোগ করুন',addTen:'+ ১০টা যোগ করুন',needsLogin:'লগইন করা নেই',allAaOn:'সব Auto Approve চালু',allAaOff:'সব Auto Approve বন্ধ',voice:'ভয়েস',voiceListening:'শুনছি… এখন বলুন, থামাতে আবার মাইক চাপুন।',voiceUnsupported:'এই ব্রাউজারে ভয়েস ইনপুট চলে না — লিখুন, অথবা Chrome-এ এই লিংক খুলুন।',voiceError:'ভয়েস ইনপুট থেমেছে — মাইক্রোফোন অনুমতি দেখে আবার চেষ্টা করুন।',addGuide:'ধাপ ১ শেষ: অ্যাকাউন্ট আপনার কম্পিউটারে তৈরি হয়েছে। ধাপ ২: কার্ডে Login here চাপ দিয়ে এই ব্রাউজার থেকেই লগইন করুন — লগইন আপনার কম্পিউটারেই থাকবে।',notLoggedIn:'এই অ্যাকাউন্টে লগইন করা নেই — Login here চাপ দিয়ে এই ব্রাউজার থেকে সাইন ইন করুন; লগইন আপনার কম্পিউটারেই থাকবে।',loginHere:'এখানে লগইন করুন',remoteTitle:'আপনার কম্পিউটারে লগইন',remoteHint:'এটা আপনার কম্পিউটারে এই অ্যাকাউন্টের লাইভ স্ক্রিন। স্ক্রিনে ট্যাপ করুন, তারপর নিচে লিখে Send text চাপুন। পাসওয়ার্ড শুধু আপনার কম্পিউটারেই যায় — এখানে সংরক্ষিত হয় না।',remoteType:'ইমেইল / পাসওয়ার্ড / কোড এখানে লিখুন',remoteSendText:'লেখা পাঠান',remoteClose:'বন্ধ করুন',remoteDone:'লগইন হয়ে গেছে!',remoteOpening:'আপনার কম্পিউটার থেকে লগইন স্ক্রিন খুলছে…',remoteExpired:'লগইন স্ক্রিন বন্ধ হয়ে গেছে (সময় শেষ বা অন্য ডিভাইস)। আবার Login here চাপুন।',reasonNeedsLogin:'এই অ্যাকাউন্টে লগইন করা নেই — Login here চাপ দিয়ে এই ব্রাউজার থেকে সাইন ইন করুন; লগইন আপনার কম্পিউটারেই থাকবে।'}};
+var L={en:{pairHint:'Pair this device once with the code shown in Muse Multi on your laptop. After that, reopening this link reconnects — no password here, no Muse login copied. The laptop can revoke this device any time in Settings.',userId:'Muse Multi ID',code:'Pairing code (from laptop)',pair:'Pair',chats:'Chats',controls:'Controls',controlsHint:'Auto approve toggle is on each account card and here. Comment, close this device — auto approve and everything keep running from the main engine on your computer. Priority accounts rotate at intervals; low priority wakes briefly every 10/24h (set in desktop EXE) then sleeps.',comment:'Fill comment',sendToName:'Send to ',selectAccount:'Select an account',results:'Results',unpair:'Unpair this device',allow:'Allow',allowNeeded:'Allow needed!',aaOn:'Always Allow ON',aaOff:'Always Allow OFF',turnOn:'Turn ON',turnOff:'Turn OFF',connected:'Connected to laptop',offline:'Offline — will retry',priority:'Priority',search:'Search accounts',noHistory:'Chat history not connected yet. Sending from here still runs on the laptop tile; past Muse messages are not shown until that integration exists.',testHistory:'TEST sample conversation (inert fixture — not real Muse history).',pickChat:'Pick a chat on the left.',waitingHost:'Waiting for laptop…',pending:'… pending (not confirmed by laptop yet)',hostOk:'✓ host confirmed',done:'✓✓ done on laptop',failed:'! failed',retry:'Retry',sendReasonNoComposer:'message box not found on the laptop tile yet',sendReasonLoggedOut:'this Muse is logged out on the laptop',sendReasonTile:'laptop tile did not load in time',sendReasonNotConfirmed:'send was pressed but not confirmed on the laptop',sendReasonNoButton:'no Send button found on the laptop tile',sendReasonFill:'text did not register in the laptop message box',filled:'✓ filled in laptop composer (not sent)',refresh:'Refresh',liveSync:'Live sync',updated:'updated',syncing:'syncing…',emptyChat:'No messages yet in this chat.',stalePreview:'last known preview',reasonTileAsleep:'Tile is asleep on the laptop — open the chat to wake it and load history.',reasonLoggedOut:'This Muse is logged out on the laptop — sign in there to load history.',reasonNotLoaded:'Chat history not loaded yet on the laptop tile.',reasonExtraction:'Chat history could not be read from the laptop tile yet.',updateApp:'Update app',updateChecking:'Checking for app update…',updateInAppOnly:'Open this page inside the Muse Multi Mirror app to update the app.',live:'live',sleeping:'sleeping',saved:'saved',budgetFull:'Live limit full — close another account first.',accounts:'Accounts',accountsHint:'All your Muse accounts in one place, like Clone Master. Tap Open to use one; tick 2–5 and Open selected to keep them live together. Auto approve is on each card. Logins stay on your computer.',open:'Open',openSelected:'Open selected',autoApprove:'Auto approve',maxFive:'Choose at most 5 accounts.',addAccount:'+ Add account',addTen:'+ Add 10',needsLogin:'Not logged in',allAaOn:'All Auto Approve ON',allAaOff:'All Auto Approve OFF',voice:'Voice',voiceListening:'Listening… speak now, tap mic again to stop.',voiceUnsupported:'Voice input is not supported in this browser — please type, or open this link in Chrome.',voiceError:'Voice input stopped — check microphone permission and try again.',addGuide:'Step 1 done: account created on your computer. Step 2: tap Login here on its card to sign in from this browser — the login stays on your computer.',notLoggedIn:'This account is not logged in — tap Login here to sign in from this browser; the login stays on your computer.',loginHere:'Login here',remoteTitle:'Login on your computer',remoteHint:'This is the live screen of this account on your computer. Tap the screen, then type below and tap Send text. Your password goes only into your computer — it is not stored here.',remoteType:'Type email / password / code here',remoteSendText:'Send text',remoteClose:'Close',remoteDone:'Login done — welcome back!',remoteOpening:'Opening the login screen from your computer…',remoteExpired:'Login screen closed (timeout or another device). Tap Login here to reopen.',reasonNeedsLogin:'This account is not logged in — tap Login here to sign in from this browser; the login stays on your computer.',noResults:'No accounts match your search.',loadingChat:'Loading chat…',chatLoadError:'Chat could not be loaded from the laptop.',listFull:'Account list is full (100 saved profiles).',remoteSendFailed:'Text was not sent — check the login screen and try again.',showText:'Show',hideText:'Hide'},
+bn:{pairHint:'ল্যাপটপের Muse Multi-তে দেখানো কোড দিয়ে এই ডিভাইসটি একবার পেয়ার করুন। তারপর এই লিংক খুললেই আবার সংযুক্ত হবে — এখানে পাসওয়ার্ড লাগে না, Muse লগইন কপি হয় না। ল্যাপটপ থেকে Settings-এ যেকোনো সময় এই ডিভাইস বাতিল করা যাবে।',userId:'Muse Multi ID',code:'পেয়ারিং কোড (ল্যাপটপ থেকে)',pair:'পেয়ার করুন',chats:'চ্যাট',controls:'কন্ট্রোল',controlsHint:'Auto Allow শুধু এখানেই — চ্যাটের ভেতরে কখনো নয়। ল্যাপটপ নিশ্চিত করলেই পরিবর্তন কার্যকর হবে।',comment:'কমেন্ট বসান',sendToName:'পাঠান: ',selectAccount:'একটি অ্যাকাউন্ট বাছুন',results:'ফলাফল',unpair:'এই ডিভাইস আনপেয়ার করুন',allow:'Allow',allowNeeded:'Allow দরকার!',aaOn:'Always Allow চালু',aaOff:'Always Allow বন্ধ',turnOn:'চালু করুন',turnOff:'বন্ধ করুন',connected:'ল্যাপটপে সংযুক্ত',offline:'অফলাইন — আবার চেষ্টা হবে',priority:'Priority',search:'অ্যাকাউন্ট খুঁজুন',noHistory:'চ্যাটের পুরোনো মেসেজ এখনো সংযুক্ত হয়নি। এখান থেকে পাঠালে ল্যাপটপের টাইলেই চলবে; আগের Muse মেসেজ দেখানো হবে না যতক্ষণ না সেই সংযোগ তৈরি হয়।',testHistory:'TEST নমুনা কথোপকথন (নিষ্ক্রিয় ফিক্সচার — আসল Muse ইতিহাস নয়)।',pickChat:'বাম থেকে একটি চ্যাট বাছুন।',waitingHost:'ল্যাপটপের অপেক্ষায়…',pending:'… অপেক্ষমাণ (ল্যাপটপ এখনো নিশ্চিত করেনি)',hostOk:'✓ ল্যাপটপ নিশ্চিত করেছে',done:'✓✓ ল্যাপটপে সম্পন্ন',failed:'! ব্যর্থ',retry:'আবার চেষ্টা',sendReasonNoComposer:'ল্যাপটপের টাইলে মেসেজ বক্স এখনো পাওয়া যায়নি',sendReasonLoggedOut:'ল্যাপটপে এই Muse লগআউট',sendReasonTile:'ল্যাপটপের টাইল সময়মতো লোড হয়নি',sendReasonNotConfirmed:'Send চাপা হয়েছে কিন্তু ল্যাপটপে নিশ্চিত হয়নি',sendReasonNoButton:'ল্যাপটপের টাইলে Send বাটন পাওয়া যায়নি',sendReasonFill:'ল্যাপটপের মেসেজ বক্সে লেখা বসেনি',filled:'✓ ল্যাপটপের কম্পোজারে বসানো হয়েছে (পাঠানো হয়নি)',refresh:'রিফ্রেশ',liveSync:'লাইভ সিঙ্ক',updated:'আপডেট',syncing:'সিঙ্ক হচ্ছে…',emptyChat:'এই চ্যাটে এখনো কোনো মেসেজ নেই।',stalePreview:'সর্বশেষ জানা প্রিভিউ',reasonTileAsleep:'ল্যাপটপে টাইলটি ঘুমন্ত — চ্যাট খুললে জাগবে ও ইতিহাস আসবে।',reasonLoggedOut:'ল্যাপটপে এই Muse লগআউট — সেখানে সাইন ইন করলে ইতিহাস আসবে।',reasonNotLoaded:'ল্যাপটপের টাইলে চ্যাটের ইতিহাস এখনো লোড হয়নি।',reasonExtraction:'ল্যাপটপের টাইল থেকে চ্যাটের ইতিহাস এখনো পড়া যায়নি।',updateApp:'অ্যাপ আপডেট',updateChecking:'অ্যাপ আপডেট যাচাই হচ্ছে…',updateInAppOnly:'অ্যাপ আপডেট করতে এই পেজটি Muse Multi Mirror অ্যাপের ভেতরে খুলুন।',live:'চালু',sleeping:'ঘুমন্ত',saved:'সংরক্ষিত',budgetFull:'চালু সীমা পূর্ণ — আগে অন্য অ্যাকাউন্ট বন্ধ করুন।',accounts:'অ্যাকাউন্ট',accountsHint:'সব Muse অ্যাকাউন্ট এক জায়গায়, Clone Master-এর মতো। একটা ব্যবহার করতে Open চাপুন; ২–৫টা টিক দিয়ে Open selected চাপলে একসাথে চালু থাকবে। প্রতিটি কার্ডে Auto approve আছে। লগইন আপনার কম্পিউটারেই থাকে।',open:'খুলুন',openSelected:'নির্বাচিত খুলুন',autoApprove:'Auto approve',maxFive:'সর্বোচ্চ ৫টা অ্যাকাউন্ট বাছুন।',addAccount:'+ অ্যাকাউন্ট যোগ করুন',addTen:'+ ১০টা যোগ করুন',needsLogin:'লগইন করা নেই',allAaOn:'সব Auto Approve চালু',allAaOff:'সব Auto Approve বন্ধ',voice:'ভয়েস',voiceListening:'শুনছি… এখন বলুন, থামাতে আবার মাইক চাপুন।',voiceUnsupported:'এই ব্রাউজারে ভয়েস ইনপুট চলে না — লিখুন, অথবা Chrome-এ এই লিংক খুলুন।',voiceError:'ভয়েস ইনপুট থেমেছে — মাইক্রোফোন অনুমতি দেখে আবার চেষ্টা করুন।',addGuide:'ধাপ ১ শেষ: অ্যাকাউন্ট আপনার কম্পিউটারে তৈরি হয়েছে। ধাপ ২: কার্ডে Login here চাপ দিয়ে এই ব্রাউজার থেকেই লগইন করুন — লগইন আপনার কম্পিউটারেই থাকবে।',notLoggedIn:'এই অ্যাকাউন্টে লগইন করা নেই — Login here চাপ দিয়ে এই ব্রাউজার থেকে সাইন ইন করুন; লগইন আপনার কম্পিউটারেই থাকবে।',loginHere:'এখানে লগইন করুন',remoteTitle:'আপনার কম্পিউটারে লগইন',remoteHint:'এটা আপনার কম্পিউটারে এই অ্যাকাউন্টের লাইভ স্ক্রিন। স্ক্রিনে ট্যাপ করুন, তারপর নিচে লিখে Send text চাপুন। পাসওয়ার্ড শুধু আপনার কম্পিউটারেই যায় — এখানে সংরক্ষিত হয় না।',remoteType:'ইমেইল / পাসওয়ার্ড / কোড এখানে লিখুন',remoteSendText:'লেখা পাঠান',remoteClose:'বন্ধ করুন',remoteDone:'লগইন হয়ে গেছে!',remoteOpening:'আপনার কম্পিউটার থেকে লগইন স্ক্রিন খুলছে…',remoteExpired:'লগইন স্ক্রিন বন্ধ হয়ে গেছে (সময় শেষ বা অন্য ডিভাইস)। আবার Login here চাপুন।',reasonNeedsLogin:'এই অ্যাকাউন্টে লগইন করা নেই — Login here চাপ দিয়ে এই ব্রাউজার থেকে সাইন ইন করুন; লগইন আপনার কম্পিউটারেই থাকবে।',noResults:'খোঁজার সাথে কোনো অ্যাকাউন্ট মিলল না।',loadingChat:'চ্যাট লোড হচ্ছে…',chatLoadError:'ল্যাপটপ থেকে চ্যাট লোড করা যায়নি।',listFull:'অ্যাকাউন্ট তালিকা পূর্ণ (১০০টি সংরক্ষিত প্রোফাইল)।',remoteSendFailed:'লেখা পাঠানো যায়নি — লগইন স্ক্রিন দেখে আবার চেষ্টা করুন।',showText:'দেখুন',hideText:'লুকান'}};
 var lang=localStorage.getItem('mm-lang')||'en';
 function t(k){return (L[lang]&&L[lang][k])||L.en[k]||k;}
 function escHtml(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function safeColor(c){return /^#[0-9a-fA-F]{6}$/.test(String(c||''))?String(c).toLowerCase():'#c96f4a';}
 function setLang(x){lang=x;localStorage.setItem('mm-lang',x);
  document.querySelectorAll('[data-t]').forEach(function(e){e.textContent=t(e.getAttribute('data-t'));});
  var sb=document.getElementById('searchBox');if(sb)sb.placeholder=t('search');
  if(lastState)render(lastState);}
 var S=sessionStorage.getItem('mm-session')||'',lastState=null,pollTimer=null,stateHash='';
-var threadTimer=null,threadHash={},threadSyncedAt={},threadSyncing=false; // v1.0.55 live sync
+var threadTimer=null,threadHash={},threadSyncedAt={},threadSyncing=false,threadError={}; // v1.0.55 live sync
 var activeTab='chats',searchQuery='',threadCache={},pendingControls={};
 var openLeaseProfile='',inventoryInfo=null;var openSet=[];try{openSet=JSON.parse(localStorage.getItem('mm-open-set')||'[]').slice(0,5);}catch(e){openSet=[];} // v1.0.49 real client lease (Android WebView + Chrome share this page)
 // Recipient/thread = STABLE profileId, persisted across reorder, layout
@@ -254,7 +291,8 @@ function dismissKeyboard(){try{if(document.activeElement&&document.activeElement
 function profileIdOf(a){return a.profileId||('muse-'+a.id);}
 function selectedAccount(){if(!lastState||!selectedProfile)return null;
  return (lastState.accounts||[]).find(function(a){return profileIdOf(a)===selectedProfile;})||null;}
-function selectProfile(pid,openChat){selectedProfile=pid||'';
+function selectProfile(pid,openChat){if(voiceOn&&voiceProfile&&voiceProfile!==(pid||''))stopVoice();
+ selectedProfile=pid||'';
  if(selectedProfile)localStorage.setItem('mm-target-profile',selectedProfile);else localStorage.removeItem('mm-target-profile');
  if(openChat&&selectedProfile){document.body.classList.add('chat-open');showTab('chats',true);
   if(openSet.indexOf(selectedProfile)<0)openSet=[selectedProfile];
@@ -281,18 +319,31 @@ function closeLease(){var pids=openSet.length?openSet.slice():(openLeaseProfile?
 function toggleOpenSet(pid,on){if(on){if(openSet.indexOf(pid)<0){if(openSet.length>=5){alert(t('maxFive'));renderAccounts(lastState);return;}openSet.push(pid);}}
  else openSet=openSet.filter(function(x){return x!==pid;});
  localStorage.setItem('mm-open-set',JSON.stringify(openSet));if(lastState)renderAccounts(lastState);}
-function addAccountMirror(count){var name='';
- if(count===1){name=prompt(t('addAccount'),'');if(name===null)return;}
+var addBusy=false;
+function addAccountMirror(count){if(addBusy)return;var name='';
+ if(count===1){name=prompt(t('addAccount'),'');if(name===null)return;name=String(name).trim().slice(0,40);}
+ addBusy=true;
+ ['addOneBtn','addTenBtn'].forEach(function(id){var b=document.getElementById(id);if(b)b.disabled=true;});
  document.getElementById('addMsg').textContent=t('waitingHost');
  api('/api/mirror/add-account','POST',{name:name,count:count}).then(function(j){
-  document.getElementById('addMsg').textContent=j.error?j.error:((j.added?j.added.length:count)+' × '+t('needsLogin')+' — '+t('addGuide'));
-  stateHash='';loadInventory();refresh();}).catch(showOffline);}
+  var addedN=j.added?j.added.length:0;
+  // v1.0.76 partial add: show BOTH how many were added and that the
+  // list is now full (never a bare error hiding the added accounts).
+  document.getElementById('addMsg').textContent=addedN
+   ?(addedN+' × '+t('needsLogin')+' — '+t('addGuide')+(j.full?' '+t('listFull'):'' ))
+   :(j.error||t('listFull'));
+  stateHash='';loadInventory();refresh();}).catch(showOffline)
+ .finally(function(){addBusy=false;
+  ['addOneBtn','addTenBtn'].forEach(function(id){var b=document.getElementById(id);if(b)b.disabled=false;});});}
 function openSelected(){if(!openSet.length)return;var first=openSet[0];
  Promise.all(openSet.map(function(pid){return api('/api/mirror/open','POST',{profileId:pid}).catch(function(){});}))
  .then(function(rs){var full=rs.some(function(j){return j&&j._status===429;});
   if(full)document.getElementById('conn').textContent=t('budgetFull');
   openLeaseProfile=first;selectProfile(first,true);stateHash='';loadInventory();refresh();});}
 window.addEventListener('beforeunload',function(){if(S){
+ if(remotePid){try{fetch('/api/mirror/remote-login/close',{method:'POST',keepalive:true,
+  headers:{'x-mirror-session':S,'content-type':'application/json'},
+  body:JSON.stringify({profileId:remotePid})});}catch(e){}}
  (openSet.length?openSet:[openLeaseProfile]).filter(Boolean).forEach(function(pid){
   try{fetch('/api/mirror/close',{method:'POST',keepalive:true,
    headers:{'x-mirror-session':S,'content-type':'application/json'},
@@ -318,7 +369,7 @@ function msgKey(e){if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&e.keyCode!==
  if(b&&!b.disabled&&document.getElementById('msg').value.trim())sendCmd('message');}}
 // v1.0.59 voice: Web Speech API speech-to-text into the composer.
 // Language cycles Auto -> বাংলা (bn-BD) -> EN (en-US), remembered.
-var voiceRec=null,voiceOn=false;
+var voiceRec=null,voiceOn=false,voiceProfile='';
 var voiceLangMode=localStorage.getItem('mm-voice-lang')||'auto';
 function voiceLang(){return voiceLangMode==='bn'?'bn-BD':voiceLangMode==='en'?'en-US'
  :(lang==='bn'||String(navigator.language||'').toLowerCase().indexOf('bn')===0)?'bn-BD':'en-US';}
@@ -327,21 +378,28 @@ function renderVoiceLang(){var b=document.getElementById('voiceLangBtn');if(!b)r
 function cycleVoiceLang(){voiceLangMode=voiceLangMode==='auto'?'bn':voiceLangMode==='bn'?'en':'auto';
  localStorage.setItem('mm-voice-lang',voiceLangMode);renderVoiceLang();}
 function voiceNoteMsg(m){var n=document.getElementById('voiceNote');if(n)n.textContent=m||'';}
+function stopVoice(){if(voiceRec){try{voiceRec.stop();}catch(e){}}
+ voiceOn=false;voiceProfile='';
+ var b=document.getElementById('micBtn');if(b){b.classList.remove('recording');b.textContent='🎙';}}
 function toggleVoice(){
- if(voiceOn&&voiceRec){try{voiceRec.stop();}catch(e){}return;}
+ if(voiceOn&&voiceRec){stopVoice();return;}
+ var msgEl=document.getElementById('msg');
+ if(!selectedProfile||(msgEl&&msgEl.disabled))return; // mic follows composer state
  var SR=window.SpeechRecognition||window.webkitSpeechRecognition;
  if(!SR){voiceNoteMsg(t('voiceUnsupported'));return;}
  var rec;try{rec=new SR();}catch(e){voiceNoteMsg(t('voiceUnsupported'));return;}
- voiceRec=rec;rec.lang=voiceLang();rec.interimResults=true;rec.continuous=true;
+ voiceRec=rec;voiceProfile=selectedProfile; // bound: switching account stops it
+ rec.lang=voiceLang();rec.interimResults=true;rec.continuous=true;
  var base=document.getElementById('msg').value;
- rec.onresult=function(ev){var finalTxt='',interim='';
+ rec.onresult=function(ev){if(voiceProfile!==selectedProfile){stopVoice();return;}
+  var finalTxt='',interim='';
   for(var i=ev.resultIndex;i<ev.results.length;i++){
    if(ev.results[i].isFinal)finalTxt+=ev.results[i][0].transcript;
    else interim+=ev.results[i][0].transcript;}
   if(finalTxt)base=(base&&!/\s$/.test(base)?base+' ':'')+finalTxt.trim()+' ';
   var el=document.getElementById('msg');el.value=base+interim;onDraftInput();};
  rec.onerror=function(ev){if(ev&&ev.error==='not-allowed'||ev&&ev.error==='service-not-allowed'||ev&&ev.error==='audio-capture')voiceNoteMsg(t('voiceError'));};
- rec.onend=function(){voiceOn=false;voiceRec=null;
+ rec.onend=function(){voiceOn=false;voiceRec=null;voiceProfile='';
   var b=document.getElementById('micBtn');if(b){b.classList.remove('recording');b.textContent='🎙';}
   var el=document.getElementById('msg');el.value=base.trim()?base:el.value;onDraftInput();el.focus();};
  try{rec.start();}catch(e){voiceNoteMsg(t('voiceError'));return;}
@@ -354,8 +412,14 @@ function fmtTime(ts){if(!ts)return '';var d=new Date(ts),nowD=new Date();
 function fmtClock(ts){if(!ts)return '';return new Date(ts).toLocaleTimeString([],{hour:'numeric',minute:'2-digit',second:'2-digit'});}
 function api(p,m,b,extraHeaders){var h={'x-mirror-session':S,'content-type':'application/json'};
  if(extraHeaders)for(var k in extraHeaders)h[k]=extraHeaders[k];
- return fetch(p,{method:m||'GET',headers:h,body:b?JSON.stringify(b):undefined})
- .then(function(r){return r.json().then(function(j){j._status=r.status;return j;});});}
+ // v1.0.76: bounded fetch — a hung laptop/tunnel must surface as
+ // offline, never spin a poll/frame forever. 30s covers host sends.
+ var ctrl=(typeof AbortController!=='undefined')?new AbortController():null;
+ var timer=ctrl?setTimeout(function(){try{ctrl.abort();}catch(e){}},30000):null;
+ return fetch(p,{method:m||'GET',headers:h,body:b?JSON.stringify(b):undefined,
+   signal:ctrl?ctrl.signal:undefined})
+ .then(function(r){return r.json().then(function(j){j._status=r.status;return j;});})
+ .finally(function(){if(timer)clearTimeout(timer);});}
 function loginPwGo(){var pw=document.getElementById('loginPw').value;
  fetch('/api/mirror/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:pw})})
  .then(function(r){return r.json().then(function(j){return{st:r.status,j:j};});})
@@ -368,7 +432,19 @@ function pair(){dismissKeyboard();document.getElementById('pairBox').scrollIntoV
  .then(function(r){return r.json();}).then(function(j){if(j.error){document.getElementById('pairErr').textContent=j.error;return;}
   S=j.sessionToken;sessionStorage.setItem('mm-session',S);document.getElementById('pairErr').textContent='';start();})
  .catch(function(){document.getElementById('pairErr').textContent=t('offline');showOffline();});}
-function unpair(){closeLease();api('/api/mirror/revoke','POST',{}).finally(function(){S='';sessionStorage.removeItem('mm-session');location.href='/';});}
+// v1.0.76 session teardown: close the remote-login pane and wipe this
+// browser's drafts/outbox/open-set so nothing account-bound survives
+// expiry or unpair on a shared device.
+function teardownSessionState(skipRemoteApi){stopVoice();
+ if(remotePid)closeRemoteLogin(!!skipRemoteApi);
+ drafts={};outbox=[];threadCache={};threadHash={};
+ try{localStorage.removeItem('mm-drafts');localStorage.removeItem('mm-outbox');
+  localStorage.removeItem('mm-open-set');localStorage.removeItem('mm-target-profile');}catch(e){}
+ openSet=[];openLeaseProfile='';selectedProfile='';}
+function unpair(){var done=function(){teardownSessionState(true);
+  S='';sessionStorage.removeItem('mm-session');location.href='/';};
+ if(remotePid)closeRemoteLogin(false);
+ closeLease();api('/api/mirror/revoke','POST',{}).then(done).catch(done);}
 function start(){document.getElementById('pairBox').style.display='none';
  document.getElementById('tabs').style.display='';document.getElementById('app').style.display='';
  showTab('chats');resendPending();loadInventory();refresh(); // v1.0.63: refresh/poll must run (v1.0.62 comment swallowed them, grid empty)if(pollTimer)clearInterval(pollTimer);pollTimer=setInterval(refresh,3000);
@@ -378,7 +454,8 @@ function start(){document.getElementById('pairBox').style.display='none';
  if(threadTimer)clearInterval(threadTimer);
  threadTimer=setInterval(function(){if(activeTab==='chats'&&selectedProfile&&!document.hidden)loadThread(selectedProfile,false,true);},6000);
  if(document.addEventListener)document.addEventListener('visibilitychange',function(){if(!document.hidden&&activeTab==='chats'&&selectedProfile)loadThread(selectedProfile,false,true);});}
-function showLoginAgain(msg){S='';sessionStorage.removeItem('mm-session');stateHash='';lastState=null;
+function showLoginAgain(msg){teardownSessionState(true);
+ S='';sessionStorage.removeItem('mm-session');stateHash='';lastState=null;
  if(pollTimer)clearInterval(pollTimer);if(threadTimer)clearInterval(threadTimer);
  document.getElementById('tabs').style.display='none';document.getElementById('app').style.display='none';
  document.getElementById('pairBox').style.display='';
@@ -405,14 +482,18 @@ function reasonText(a){var r=(a&&a.historyReason)||'history-not-loaded';
 function loadThread(pid,markSeen,silent){if(silent&&threadSyncing)return;threadSyncing=true;
  if(lastState&&pid===selectedProfile)renderChat(lastState);
  api('/api/mirror/thread?profileId='+encodeURIComponent(pid))
- .then(function(j){threadSyncing=false;if(j.error)return;
+ .then(function(j){threadSyncing=false;
+  if(j.error){threadError[pid]=j.error;
+   if(lastState&&pid===selectedProfile)renderChat(lastState);return;}
+  delete threadError[pid];
   var h=JSON.stringify(j.messages||[])+'|'+j.historyConnected+'|'+(j.historyReason||'');
   var changed=threadHash[pid]!==h;threadHash[pid]=h;
   threadSyncedAt[pid]=j.syncedAt||Date.now();threadCache[pid]=j;
   if(lastState&&(changed||pid===selectedProfile))renderChat(lastState);
   if(markSeen)api('/api/mirror/seen','POST',{profileId:pid})
    .then(function(ack){if(ack&&ack.ok){stateHash='';refresh();}}).catch(function(){});
- }).catch(function(){threadSyncing=false;});}
+ }).catch(function(){threadSyncing=false;threadError[pid]='offline';
+  if(lastState&&pid===selectedProfile)renderChat(lastState);});}
 function refreshThread(){if(selectedProfile)loadThread(selectedProfile,true);}
 // v1.0.43 Android self-update: bridge exists only inside the APK.
 function checkAppUpdate(){var n=document.getElementById('updateNote');
@@ -430,7 +511,7 @@ function renderAccounts(s){if(!s)return;var g=document.getElementById('accGrid')
  var html='';
  (s.accounts||[]).forEach(function(a){var pid=profileIdOf(a);var pend=!!pendingControls[pid];
   html+='<div class="accCard'+(openSet.indexOf(pid)>=0?' sel':'')+'">'
-   +'<div class="avatar" style="background:'+escHtml(a.color||'#c96f4a')+'">'+escHtml((a.name||'?').slice(0,1).toUpperCase())+'</div>'
+   +'<div class="avatar" style="background:'+safeColor(a.color)+'">'+escHtml((a.name||'?').slice(0,1).toUpperCase())+'</div>'
    +'<div class="nm">'+escHtml(a.name)+'</div>'
    +'<div class="st">'+(a.viewStatus==='live'?'\u25cf '+escHtml(t('live')):'\u25cb '+escHtml(t('sleeping')))
    +(a.needsAllow?' \u00b7 '+escHtml(t('allowNeeded')):'')+(a.needsLogin?' \u00b7 <b>'+escHtml(t('needsLogin'))+'</b>':'')+'</div>'
@@ -457,7 +538,7 @@ function renderAccounts(s){if(!s)return;var g=document.getElementById('accGrid')
     +escHtml(a?a.name:pid)+'</button>';}).join('');
   strip.querySelectorAll('[data-strip]').forEach(function(el){el.onclick=function(){
    selectProfile(el.getAttribute('data-strip'),true);};});}}
-function renderList(s){var g=document.getElementById('chatList');var html='';
+function renderList(s){var g=document.getElementById('chatList');var html='';var matched=0;
  var inv=inventoryInfo,eng=s.engine||{};
  var saved=inv?inv.saved:(eng.saved||(s.accounts||[]).length);
  var live=inv?inv.live:(eng.live||0),sleeping=inv?inv.sleeping:(eng.sleeping||0);
@@ -465,15 +546,17 @@ function renderList(s){var g=document.getElementById('chatList');var html='';
  if(ii)ii.textContent=saved+' '+t('saved')+' · '+live+' '+t('live')+' · '+sleeping+' '+t('sleeping');
  (s.accounts||[]).forEach(function(a){var pid=profileIdOf(a);
   if(searchQuery&&a.name.toLowerCase().indexOf(searchQuery)<0)return;
+  matched++;
   var pv=a.preview!=null?a.preview+(a.previewStale?' ('+t('stalePreview')+')':'')
    :(a.historyConnected?t('emptyChat'):reasonText(a));
   html+='<button class="chatRow'+(pid===selectedProfile?' sel':'')+'" data-pid="'+escHtml(pid)+'">'
-   +'<span class="avatar" style="background:'+escHtml(a.color||'#c96f4a')+'">'+escHtml((a.name||'?').slice(0,1).toUpperCase())+'</span>'
+   +'<span class="avatar" style="background:'+safeColor(a.color)+'">'+escHtml((a.name||'?').slice(0,1).toUpperCase())+'</span>'
    +'<span class="mid"><span class="nm">'+escHtml(a.name)+'</span>'
    +(a.needsAllow?' <span class="allowDot">● '+escHtml(t('allowNeeded'))+'</span>':'')
    +'<div class="pv">'+(a.viewStatus==='live'?'● '+escHtml(t('live'))+(a.openClients>1?' ('+a.openClients+')':''):'○ '+escHtml(t('sleeping')))+' · '+escHtml(pv)+'</div></span>'
    +'<span class="side"><div class="tm">'+escHtml(fmtTime(a.previewAt))+'</div>'
    +(a.unread?'<span class="badge">'+escHtml(a.unread)+'</span>':'')+'</span></button>';});
+ if(!matched)html='<div class="sysNote" style="margin:12px">'+escHtml(searchQuery?t('noResults'):t('emptyChat'))+'</div>';
  g.innerHTML=html;
  g.querySelectorAll('.chatRow').forEach(function(el){el.onclick=function(){selectProfile(el.getAttribute('data-pid'),true);};});}
 function sendReasonText(o){var r=o&&o.reason;
@@ -490,9 +573,10 @@ function renderChat(s){var a=selectedAccount();var title=document.getElementById
  if(!a){title.textContent=t('selectAccount');sub.textContent='';if(av){av.textContent='?';av.style.background='#c96f4a';}
   box.innerHTML='<div class="sysNote">'+escHtml(t('pickChat'))+'</div>';
   msgEl.disabled=true;document.getElementById('commentBtn').disabled=true;
+  var mic0=document.getElementById('micBtn');if(mic0)mic0.disabled=true;
   var b0=document.getElementById('sendBtn');b0.disabled=true;b0.textContent=t('selectAccount');return;}
  title.textContent=a.name;
- if(av){av.textContent=(a.name||'?').slice(0,1).toUpperCase();av.style.background=a.color||'#c96f4a';}
+ if(av){av.textContent=(a.name||'?').slice(0,1).toUpperCase();av.style.background=safeColor(a.color);}
  var syncTxt=threadSyncing?t('syncing'):(threadSyncedAt[selectedProfile]?t('liveSync')+' · '+t('updated')+' '+fmtClock(threadSyncedAt[selectedProfile]):t('liveSync'));
  sub.textContent=(s.testMode?'TEST · ':'')+(a.viewStatus==='live'?t('live'):t('sleeping'))+(a.openClients>1?' ('+a.openClients+')':'')+' · '+syncTxt;
  var html='';var th=threadCache[selectedProfile];
@@ -503,14 +587,20 @@ function renderChat(s){var a=selectedAccount();var title=document.getElementById
   html+='<div class="sysNote">'+escHtml(th.historyConnected?t('emptyChat'):reasonText(th))+'</div>';
  else if(th&&!th.historyConnected&&(th.messages||[]).length)
   html+='<div class="sysNote">'+escHtml(reasonText(th))+'</div>'; // v1.0.64 stale stored chat while sleeping/syncing
+ else if(threadError[selectedProfile]&&!(th&&(th.messages||[]).length))
+  html+='<div class="sysNote">'+escHtml(t('chatLoadError'))+'<br><button class="small" data-retry-thread="1" style="margin-top:8px">'+escHtml(t('retry'))+'</button></div>';
+ else if(!th&&threadSyncing)html+='<div class="sysNote">'+escHtml(t('loadingChat'))+'</div>';
+ else if(!th&&a.historyConnected)html+='<div class="sysNote">'+escHtml(t('emptyChat'))+'</div>';
  else if(!th&&!a.historyConnected)html+='<div class="sysNote">'+escHtml(reasonText(a))+'</div>';
  if(th&&th.messages)th.messages.forEach(function(m){
   var mt=m.atLabel||fmtTime(m.at);
   html+='<div class="msg '+((m.from==='me'||m.role==='user')?'me':'them')+'">'+escHtml(m.text)
    +(mt?'<span class="st">'+escHtml(mt)+'</span>':'')+'</div>';});
- var threadTexts={};if(th&&th.messages)th.messages.forEach(function(m){if(m.from==='me')threadTexts[m.text]=1;});
+ // Occurrence-count dedupe: sending "hi" twice shows both until the
+ // thread itself contains two "hi" user messages.
+ var threadTexts={};if(th&&th.messages)th.messages.forEach(function(m){if(m.from==='me')threadTexts[m.text]=(threadTexts[m.text]||0)+1;});
  outbox.filter(function(o){return o.profileId===selectedProfile;})
-  .filter(function(o){return !(o.status==='done'&&threadTexts[o.text]);})
+  .filter(function(o){if(o.status==='done'&&threadTexts[o.text]>0){threadTexts[o.text]--;return false;}return true;})
   .forEach(function(o){
   html+='<div class="msg me">'+escHtml(o.text)+'<span class="st">'
    +escHtml(fmtTime(o.doneAt||o.at))+' · '+escHtml(deliveryLabel(o))+'</span>'
@@ -520,12 +610,16 @@ function renderChat(s){var a=selectedAccount();var title=document.getElementById
  var prevTop=box.scrollTop;box.innerHTML=html;
  box.querySelectorAll('[data-retry-outbox]').forEach(function(el){el.onclick=function(){retryOutbox(el.getAttribute('data-retry-outbox'));};});
  box.querySelectorAll('[data-remote-login-chat]').forEach(function(el){el.onclick=function(){openRemoteLogin(selectedProfile);};});
+ box.querySelectorAll('[data-retry-thread]').forEach(function(el){el.onclick=function(){refreshThread();};});
  box.scrollTop=nearBottom?box.scrollHeight:prevTop;
  /* Draft + recipient survive layout/reorder/restart; never overwrite a
     draft the user is typing in another thread. */
  if(document.activeElement!==msgEl)msgEl.value=drafts[selectedProfile]||'';
  msgEl.disabled=needsLogin;document.getElementById('commentBtn').disabled=needsLogin;
- var b=document.getElementById('sendBtn');b.disabled=needsLogin;
+ var mic=document.getElementById('micBtn');if(mic)mic.disabled=needsLogin;
+ if(needsLogin&&voiceOn)stopVoice();
+ // Needs-login: the button IS the Login-here action — never disabled-dead.
+ var b=document.getElementById('sendBtn');b.disabled=false;
  b.textContent=needsLogin?t('loginHere'):t('sendToName')+a.name;
  if(needsLogin)b.onclick=function(){openRemoteLogin(selectedProfile);};else b.onclick=function(){sendCmd('message');};}
 /* v1.0.67 history diagnostics in Controls: counts/flags ONLY
@@ -555,7 +649,7 @@ function renderControls(s){var g=document.getElementById('controlsList');var htm
   +'<button class="ghost small" data-aa-all="0">'+escHtml(t('allAaOff'))+'</button></div></div>';
  (s.accounts||[]).forEach(function(a){var pid=profileIdOf(a);var pend=!!pendingControls[pid];
   html+='<div class="ctrlRow'+(a.needsAllow?' allow':'')+'"><div class="row">'
-   +'<span class="dot" style="background:'+escHtml(a.color||'#c96f4a')+'"></span>'
+   +'<span class="dot" style="background:'+safeColor(a.color)+'"></span>'
    +'<span class="nm">'+escHtml(a.name)+(a.needsAllow?' — '+escHtml(t('allowNeeded')):'')+'</span>'
    +'<span class="hint">'+escHtml(t('priority'))+' '+(a.priority+1)+'</span></div>'
    +'<div class="row" style="margin-top:8px"><span class="'+(a.alwaysAllow?'on':'off')+'">'
@@ -626,7 +720,7 @@ function resendPending(){outbox.filter(function(o){return o.status==='pending';}
  try{var legacy=JSON.parse(localStorage.getItem('mm-pending')||'null');
   if(legacy&&legacy.id){localStorage.removeItem('mm-pending');
    api('/api/mirror/command','POST',legacy).catch(function(){});}}catch(e){}}
-function sendCmd(type){dismissKeyboard();var a=selectedAccount();
+function sendCmd(type){stopVoice();dismissKeyboard();var a=selectedAccount();
  var text=document.getElementById('msg').value.trim();if(!a||!text)return;
  var o={id:uuid(),type:type,profileId:selectedProfile,accountId:a.id,
   threadId:a.threadId||(selectedProfile+':main'),text:text,status:'pending',
@@ -665,18 +759,30 @@ function remoteTap(ev){var img=document.getElementById('remoteImg');var r=img.ge
  if(!r.width||!r.height)return;
  var x=(ev.clientX-r.left)/r.width,y=(ev.clientY-r.top)/r.height;
  api('/api/mirror/remote-login/input','POST',{profileId:remotePid,type:'click',xRatio:x,yRatio:y})
-  .then(function(){setTimeout(remoteFrame,350);}).catch(function(){});}
+  .then(function(j){if(j.error)remoteStatus(j._status===409?t('remoteExpired'):j.error);
+   setTimeout(remoteFrame,350);}).catch(function(){remoteStatus(t('offline'));});}
+function toggleRemoteText(){var el=document.getElementById('remoteText');
+ var show=el.type==='password';el.type=show?'text':'password';
+ var b=document.getElementById('remoteShowBtn');if(b)b.textContent=show?t('hideText'):t('showText');
+ el.focus();}
 function remoteSendText(){var el=document.getElementById('remoteText');var text=el.value;
- el.value='';if(!text)return;
+ if(!text)return;
+ // Clear ONLY after the host confirms — a failed send keeps the typed
+ // email/password/code so the owner does not retype it.
  api('/api/mirror/remote-login/input','POST',{profileId:remotePid,type:'text',text:text})
-  .then(function(){setTimeout(remoteFrame,350);}).catch(function(){});}
+  .then(function(j){if(j.error||j.ok===false){remoteStatus(j._status===409?t('remoteExpired'):(j.error||t('remoteSendFailed')));return;}
+   el.value='';el.type='password';
+   var b=document.getElementById('remoteShowBtn');if(b)b.textContent=t('showText');
+   remoteStatus('');setTimeout(remoteFrame,350);})
+  .catch(function(){remoteStatus(t('remoteSendFailed'));});}
 function remoteTextKey(e){if(e.key==='Enter'){e.preventDefault();remoteSendText();}}
 function remoteKey(k){api('/api/mirror/remote-login/input','POST',{profileId:remotePid,type:'key',key:k})
- .then(function(){setTimeout(remoteFrame,350);}).catch(function(){});}
+ .then(function(j){if(j.error)remoteStatus(j._status===409?t('remoteExpired'):j.error);
+  setTimeout(remoteFrame,350);}).catch(function(){remoteStatus(t('offline'));});}
 function closeRemoteLogin(skipApi){var pid=remotePid;remotePid='';
  if(remoteTimer)clearInterval(remoteTimer);remoteTimer=null;
  document.getElementById('remotePane').classList.remove('open');
- document.getElementById('remoteText').value='';
+ var rt=document.getElementById('remoteText');rt.value='';rt.type='password';
  document.getElementById('remoteImg').removeAttribute('src');
  if(pid&&!skipApi)api('/api/mirror/remote-login/close','POST',{profileId:pid}).catch(function(){});}
 setLang(lang);renderVoiceLang();if(S)start();
@@ -773,6 +879,39 @@ function createMirror(actions, version, opts = {}) {
   // bounded active-view budget; last close draft-safe-sleeps via host.
   const activeViewBudget = Math.max(1, Math.min(10, Number(opts.activeViewBudget) || 4));
   const leases = new Map(); // profileId -> Set<sessionHash> (reserved synchronously, before any await)
+  const leaseSeenAt = new Map(); // profileId -> Map<sessionHash, ms>
+  const leaseTtlMs = opts.leaseTtlMs ?? 5 * 60 * 1000;
+  function touchLease(pid, hash) {
+    if (!hash) return;
+    if (!leaseSeenAt.has(pid)) leaseSeenAt.set(pid, new Map());
+    leaseSeenAt.get(pid).set(hash, now());
+  }
+  function touchAllLeases(hash) {
+    for (const [pid, set] of leases) if (set.has(hash)) touchLease(pid, hash);
+  }
+  // Independent sweep: expiry must happen even if nobody polls again.
+  const leaseSweepTimer = setInterval(() => { try { expireStaleLeases(); } catch {} },
+    Math.max(50, Math.min(60000, leaseTtlMs)));
+  if (leaseSweepTimer.unref) leaseSweepTimer.unref();
+  function expireStaleLeases() {
+    const t = now();
+    for (const [pid, set] of [...leases]) {
+      const seen = leaseSeenAt.get(pid);
+      for (const hash of [...set]) {
+        if (t - ((seen && seen.get(hash)) || 0) > leaseTtlMs) {
+          set.delete(hash); if (seen) seen.delete(hash);
+        }
+      }
+      if (!set.size) {
+        leases.delete(pid); leaseSeenAt.delete(pid);
+        const acc = findShared(pid);
+        if (testMode) simulatedLive.delete(pid);
+        else if (acc && typeof actions.closeAccount === 'function') {
+          Promise.resolve(actions.closeAccount(acc.id)).catch(() => {});
+        }
+      }
+    }
+  }
   const pendingOpens = new Map(); // profileId -> Promise<boolean> in-flight wake (shared)
   // v1.0.62 remote interactive login: ONE session per account, owner
   // session only, 10-min auto-close. Screenshots go only to that
@@ -831,11 +970,13 @@ function createMirror(actions, version, opts = {}) {
   const loginAttempts = new Map();
   async function login(body, ip) {
     const t = now();
+    const pw = String((body && body.password) || '');
+    // v1.0.76: an empty password is a form error, not a guess — it
+    // must never burn the rate-limit budget (owner lockout).
+    if (!pw) return { status: 400, body: { error: 'password required' } };
     const list = (loginAttempts.get(ip) || []).filter(x => t - x < pairWindowMs);
     if (list.length >= maxPairAttempts) return { status: 429, body: { error: 'too many attempts — wait and try again' } };
     list.push(t); loginAttempts.set(ip, list);
-    const pw = String((body && body.password) || '');
-    if (!pw) return { status: 400, body: { error: 'password required' } };
     let ok = false;
     if (testMode) ok = pw === 'test-password';
     else if (typeof actions.verifyLoginPassword === 'function') {
@@ -854,8 +995,8 @@ function createMirror(actions, version, opts = {}) {
     const list = (pairAttempts.get(ip) || []).filter(x => t - x < pairWindowMs);
     if (list.length >= maxPairAttempts) return { status: 429, body: { error: 'too many pairing attempts — wait and try again' } };
     list.push(t); pairAttempts.set(ip, list);
-    const userId = String(body.userId || '').trim();
-    const code = String(body.code || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+    const userId = String((body && body.userId) || '').trim();
+    const code = String((body && body.code) || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
     if (!userId || !code) return { status: 400, body: { error: 'Muse Multi ID and pairing code are required' } };
     const expected = expectedUserId();
     if (expected && userId.toLowerCase() !== expected) return { status: 401, body: { error: 'that Muse Multi ID does not match this laptop' } };
@@ -866,7 +1007,7 @@ function createMirror(actions, version, opts = {}) {
     pairing = null;                 // one-time: consumed
     currentCode = newPairingCode(); // fresh code for the next device
     const token = crypto.randomBytes(32).toString('hex');
-    const sess = { userId, laptopId, deviceName: String(body.deviceName || '').slice(0, 80), createdAt: t, expiresAt: t + sessionTtlMs };
+    const sess = { userId, laptopId, deviceName: String((body && body.deviceName) || '').slice(0, 80), createdAt: t, expiresAt: t + sessionTtlMs };
     sessions.set(sha256(token), sess); persistSessions(); // only the hash is kept
     const ack = { ackId: 'ack-' + crypto.randomBytes(6).toString('hex'), hostAckAt: t, testMode };
     try { if (typeof actions.onPaired === 'function') actions.onPaired({ deviceName: sess.deviceName, userId, ...ack }); } catch {}
@@ -876,13 +1017,24 @@ function createMirror(actions, version, opts = {}) {
   function auth(req) {
     const raw = String(req.headers['x-mirror-session'] || (req.headers.authorization || '').replace(/^Bearer\s+/i, '') || '');
     if (!raw) return null;
-    const sess = sessions.get(sha256(raw));
+    // v1.0.76: identity comes from the PRESENTED credential (header or
+    // Bearer alike). Callers must use sess.sessHash — recomputing from
+    // x-mirror-session alone gave every Bearer client sha256(''),
+    // leaking remote-login frames/input across devices and making
+    // revoke a no-op for them.
+    const sessHash = sha256(raw);
+    const sess = sessions.get(sessHash);
     if (!sess || sess.laptopId !== laptopId) return null; // scoped to THIS laptop
-    if (now() > sess.expiresAt) { sessions.delete(sha256(raw)); persistSessions(); return null; }
-    return sess;
+    if (now() > sess.expiresAt) { sessions.delete(sessHash); persistSessions(); return null; }
+    return { ...sess, sessHash };
   }
 
   function sanitizedState(sess) {
+    // v1.0.76 lease TTL: a state poll refreshes this client's leases;
+    // leases nobody polls for leaseTtlMs expire and sleep (a phone
+    // that died without close must not pin views live forever).
+    if (sess && sess.sessHash) touchAllLeases(sess.sessHash);
+    expireStaleLeases();
     const s = testMode ? sample : (actions.getState() || {});
     const aa = new Set(s.alwaysAllow || []);
     const need = new Set(s.needsAllow || []);
@@ -897,7 +1049,7 @@ function createMirror(actions, version, opts = {}) {
       const profileId = String(a.profileId || ('muse-' + a.id));
       return {
         id: a.id, profileId, threadId: String(a.threadId || (profileId + ':main')),
-        name: String(a.name || ('Muse ' + a.id)), color: String(a.color || '#c96f4a'),
+        name: String(a.name || ('Muse ' + a.id)), color: safeColor(a.color),
         alwaysAllow: aa.has(a.id), needsAllow: need.has(a.id), needsLogin: (!!a.needsLogin || a.historyReason === 'needs-login' || a.historyReason === 'logged-out') && !a.historyConnected, mirrorShare: shared,
         tier: ['auto', 'active', 'low'].includes(a.tier) ? a.tier : (aa.has(a.id) ? 'auto' : 'active'),
         priority: order.indexOf(a.id) >= 0 ? order.indexOf(a.id) : 999,
@@ -931,7 +1083,7 @@ function createMirror(actions, version, opts = {}) {
           extracted: Math.max(0, Math.min(99999, Number(a.historyDiag.extracted) || 0)),
           assistant: Math.max(0, Math.min(99999, Number(a.historyDiag.assistant) || 0)),
           axUsed: !!a.historyDiag.axUsed,
-          recentGuard: ['home-new-chat','needs-login','assistant-present','conversation-visible','conversation-open','user-thread','tile-visible','busy','other-surface','other-zero-blocks']
+          recentGuard: ['home-new-chat','needs-login','assistant-present','conversation-visible','conversation-open','user-thread','tile-visible','busy','other-surface','other-zero-blocks','background-no-fallback','recent-negative-cache']
             .includes(a.historyDiag.recentGuard) ? a.historyDiag.recentGuard : null,
           // v1.0.69 counts-only recent-open diag, strict allowlists
           recentAttempt: a.historyDiag.recentAttempt && typeof a.historyDiag.recentAttempt === 'object' ? {
@@ -1065,6 +1217,8 @@ function createMirror(actions, version, opts = {}) {
   }
 
   async function command(body, sess, sessHash) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return { status: 400, body: { error: 'JSON object body required' } };
+    if (sessHash) touchAllLeases(sessHash);
     const id = String(body.id || '');
     if (!/^[A-Za-z0-9-]{8,80}$/.test(id)) return { status: 400, body: { error: 'command id (idempotency key) required' } };
     if (!COMMAND_TYPES.has(body.type)) return { status: 400, body: { error: 'unknown command type' } };
@@ -1110,25 +1264,40 @@ function createMirror(actions, version, opts = {}) {
 
   async function addAccount(sess, body) {
     const count = Math.max(1, Math.min(10, Number(body && body.count) || 1));
-    const name = String((body && body.name) || '').slice(0, 40);
+    const name = String((body && body.name) || '').trim().slice(0, 40);
     const added = [];
     for (let i = 0; i < count; i++) {
       let acc = null;
       if (testMode) {
-        const n = sample.accounts.length + 1;
-        acc = { id: 9000 + n, profileId: 'sample-' + n, name: name || ('Sample ' + n + ' (TEST)'), needsLogin: true };
-        sample.accounts.push({ ...acc, color: '#c96f4a', tier: 'low', preview: null, previewAt: null, unread: null, historyConnected: false });
-        sample.priorityOrder.push(acc.id);
+        // v1.0.76: test mode obeys the same 100-profile cap.
+        if (sample.accounts.length >= 100) acc = null;
+        else {
+          const n = sample.accounts.length + 1;
+          acc = { id: 9000 + n, profileId: 'sample-' + n,
+            name: (count === 1 && name) || ('Sample ' + n + ' (TEST)'),
+            nameSource: count === 1 && name ? 'manual' : null, needsLogin: true };
+          sample.accounts.push({ ...acc, color: '#c96f4a', tier: 'low', preview: null, previewAt: null, unread: null, historyConnected: false });
+          sample.priorityOrder.push(acc.id);
+        }
       } else {
         if (typeof actions.addAccount !== 'function') return { status: 501, body: { error: 'add-account not wired in desktop yet' } };
         acc = await actions.addAccount(count > 1 ? '' : name);
-        if (!acc) return { status: 409, body: { error: 'account list is full (100 saved profiles) or host refused', added } };
+      }
+      if (!acc) {
+        // v1.0.76 partial add: accounts already created are real —
+        // report added + full together, never a bare 409 that hides
+        // them. 409 only when nothing was added at all.
+        const full = true;
+        const error = 'account list is full (100 saved profiles) or host refused';
+        return added.length
+          ? { status: 200, body: { ok: true, added, full, needsLogin: true, error } }
+          : { status: 409, body: { error, added, full } };
       }
       added.push({ id: acc.id, profileId: String(acc.profileId || ('muse-' + acc.id)),
         name: String(acc.name || ('Muse ' + acc.id)), needsLogin: true,
-        guide: 'Complete the Muse login on the computer (main EXE tile now open). This account then appears here automatically — no login on this device.' });
+        guide: 'Tap Login here on its card to sign in from this browser — the login stays on your computer.' });
     }
-    return { status: 200, body: { ok: true, added, needsLogin: true } };
+    return { status: 200, body: { ok: true, added, full: false, needsLogin: true } };
   }
   function sanitizeThreadMessages(raw) {
     return dedupeMessages((Array.isArray(raw) ? raw : []).slice(-50)
@@ -1142,6 +1311,7 @@ function createMirror(actions, version, opts = {}) {
       }).filter(m => m.text && !validTimeLabel(m.text)));
   }
   async function thread(sess, profileId, sessHash) {
+    if (sessHash) touchAllLeases(sessHash);
     const pid = String(profileId || '');
     const s = testMode ? sample : (actions.getState() || {});
     const acc = (s.accounts || []).find(a => String(a.profileId || ('muse-' + a.id)) === pid);
@@ -1237,6 +1407,7 @@ function createMirror(actions, version, opts = {}) {
       activeViewBudget, accounts: st.accounts, serverTime: now() } };
   }
   async function openAccount(sess, profileId, sessHash) {
+    expireStaleLeases();
     const acc = findShared(profileId);
     if (!acc) return { status: 404, body: { error: 'unknown profileId for this laptop' } };
     const pid = String(acc.profileId || ('muse-' + acc.id));
@@ -1262,7 +1433,7 @@ function createMirror(actions, version, opts = {}) {
       pendingOpens.set(pid, wake);
       wake.then(() => { if (pendingOpens.get(pid) === wake) pendingOpens.delete(pid); });
     }
-    set.add(sessHash);
+    set.add(sessHash); touchLease(pid, sessHash);
     const pending = pendingOpens.get(pid);
     const ok = pending ? await pending : true;
     if (!ok) {
@@ -1286,7 +1457,9 @@ function createMirror(actions, version, opts = {}) {
     if (!acc) return { status: 404, body: { error: 'unknown profileId for this laptop' } };
     const pid = String(acc.profileId || ('muse-' + acc.id));
     const set = leases.get(pid);
-    if (set) { set.delete(sessHash); if (!set.size) {
+    if (set) { set.delete(sessHash);
+      const seen = leaseSeenAt.get(pid); if (seen) seen.delete(sessHash);
+      if (!set.size) {
       const pending = pendingOpens.get(pid);
       if (pending) await pending; // a simultaneous open may rejoin meanwhile
       if (!set.size && leases.get(pid) === set) {
@@ -1309,10 +1482,20 @@ function createMirror(actions, version, opts = {}) {
     return sanitizedState(sess);
   }
 
+  // v1.0.76: (re-)arm the idle timer — active input and restart
+  // extend the session; only true idle times it out. (Before, input
+  // extended expiresAt but the original timer still fired.)
+  function armRemoteTimer(pid, rs) {
+    if (rs.timer) clearTimeout(rs.timer);
+    rs.expiresAt = now() + remoteLoginTtlMs;
+    rs.timer = setTimeout(() => { closeRemoteLogin(pid, 'timeout').catch(() => {}); }, remoteLoginTtlMs);
+    if (rs.timer.unref) rs.timer.unref();
+  }
   async function closeRemoteLogin(profileId, why) {
     const pid = String(profileId || '');
     const rs = remoteSessions.get(pid);
     if (!rs) return { status: 200, body: { ok: true, closed: false } };
+    rs.cancelled = true; // a start still in flight must roll back
     remoteSessions.delete(pid);
     if (rs.timer) clearTimeout(rs.timer);
     const acc = findShared(pid);
@@ -1336,25 +1519,52 @@ function createMirror(actions, version, opts = {}) {
     const pid = String(acc.profileId || ('muse-' + acc.id));
     const existing = liveRemote(pid, sessHash);
     if (existing === 'other') return { status: 409, body: { error: 'remote login already open for this account on another device' } };
-    if (existing) { existing.expiresAt = now() + remoteLoginTtlMs; return { status: 200, body: { ok: true, profileId: pid, expiresAt: existing.expiresAt } }; }
+    if (existing) {
+      // Same device re-start (or a concurrent start still opening):
+      // wait for the in-flight open, then extend — never double-open.
+      if (existing.pending && existing.ready) {
+        const ok = await existing.ready;
+        if (!ok || remoteSessions.get(pid) !== existing) {
+          return { status: 503, body: { error: 'host could not open this account for login' } };
+        }
+      }
+      armRemoteTimer(pid, existing);
+      return { status: 200, body: { ok: true, profileId: pid, expiresAt: existing.expiresAt } };
+    }
+    // v1.0.76 RACE FIX: reserve the session SYNCHRONOUSLY, before any
+    // await. Two simultaneous starts (two devices, double-tap) used
+    // to both pass the check and both open; the second overwrote the
+    // first, leaking its frame/input ownership. Roll back on failure.
     const wasLeased = !!(leases.get(pid) && leases.get(pid).has(sessHash));
-    const o = await openAccount(sess, pid, sessHash); // budget-enforced shared wake
-    if (o.status !== 200) return o;
-    let host = { ok: true };
-    if (!testMode && typeof actions.remoteLoginStart === 'function') {
-      try { host = (await actions.remoteLoginStart(acc.id)) || { ok: false }; }
-      catch { host = { ok: false }; }
-    }
-    if (!host.ok) {
-      if (!wasLeased) { try { await closeAccount(sess, pid, sessHash); } catch {} }
-      return { status: 503, body: { error: 'host could not open this account for login' } };
-    }
     const rs = { sessHash, expiresAt: now() + remoteLoginTtlMs, wasLeased,
-      lastFrameAt: 0, inputAt: [], timer: null };
-    rs.timer = setTimeout(() => { closeRemoteLogin(pid, 'timeout').catch(() => {}); }, remoteLoginTtlMs);
-    if (rs.timer.unref) rs.timer.unref();
+      lastFrameAt: 0, inputAt: [], timer: null, pending: true, cancelled: false, ready: null };
     remoteSessions.set(pid, rs);
-    return { status: 200, body: { ok: true, profileId: pid, expiresAt: rs.expiresAt } };
+    armRemoteTimer(pid, rs);
+    rs.ready = (async () => {
+      const rollback = async () => {
+        if (remoteSessions.get(pid) === rs) remoteSessions.delete(pid);
+        if (rs.timer) clearTimeout(rs.timer);
+        if (!wasLeased) { try { await closeAccount(sess, pid, sessHash); } catch {} }
+      };
+      const o = await openAccount(sess, pid, sessHash); // budget-enforced shared wake
+      if (o.status !== 200) { await rollback(); return o; }
+      let host = { ok: true };
+      if (!testMode && typeof actions.remoteLoginStart === 'function') {
+        try { host = (await actions.remoteLoginStart(acc.id)) || { ok: false }; }
+        catch { host = { ok: false }; }
+      }
+      if (!host.ok || rs.cancelled || remoteSessions.get(pid) !== rs) {
+        if (host.ok && !testMode && typeof actions.remoteLoginStop === 'function') {
+          try { await actions.remoteLoginStop(acc.id, { releaseLease: !wasLeased, why: 'cancelled' }); } catch {}
+        }
+        await rollback();
+        return { status: 503, body: { error: 'host could not open this account for login' } };
+      }
+      rs.pending = false;
+      armRemoteTimer(pid, rs);
+      return { status: 200, body: { ok: true, profileId: pid, expiresAt: rs.expiresAt } };
+    })();
+    return rs.ready;
   }
   async function remoteLoginFrame(sess, profileId, sessHash) {
     const acc = findShared(profileId);
@@ -1363,6 +1573,7 @@ function createMirror(actions, version, opts = {}) {
     const rs = liveRemote(pid, sessHash);
     if (!rs) return { status: 409, body: { error: 'remote login not open — tap Login here again' } };
     if (rs === 'other') return { status: 409, body: { error: 'remote login already open for this account on another device' } };
+    if (rs.pending) return { status: 409, body: { error: 'remote login is opening — retry in a moment' } };
     const t = now();
     if (t - rs.lastFrameAt < 350) return { status: 429, body: { error: 'frame rate limited' } };
     rs.lastFrameAt = t;
@@ -1386,14 +1597,14 @@ function createMirror(actions, version, opts = {}) {
     if (!acc) return { status: 404, body: { error: 'unknown profileId for this laptop' } };
     const pid = String(acc.profileId || ('muse-' + acc.id));
     const rs = liveRemote(pid, sessHash);
-    if (!rs || rs === 'other') return { status: 409, body: { error: 'remote login not open for this device' } };
+    if (!rs || rs === 'other' || rs.pending) return { status: 409, body: { error: 'remote login not open for this device' } };
     const input = validateRemoteInput(rawBody);
     if (!input) return { status: 400, body: { error: 'invalid remote input' } };
     const t = now();
     rs.inputAt = rs.inputAt.filter(x => t - x < 60000);
     if (rs.inputAt.length >= 180) return { status: 429, body: { error: 'input rate limited — wait a moment' } };
     rs.inputAt.push(t);
-    rs.expiresAt = t + remoteLoginTtlMs; // active use extends, idle times out
+    armRemoteTimer(pid, rs); // v1.0.76 active use re-arms the idle timer
     if (testMode) return { status: 200, body: { ok: true, testMode: true } }; // never echoes input
     if (typeof actions.remoteLoginInput !== 'function') {
       return { status: 501, body: { error: 'remote login not wired in desktop yet' } };
@@ -1410,6 +1621,13 @@ function createMirror(actions, version, opts = {}) {
     newPairingCode: () => { currentCode = newPairingCode(); return currentCode; },
     // v1.0.50: revoking a device releases its leases AND sleeps any
     // view left with no client (host hook), never leaks a live view.
+    revokeHash: h => {
+      for (const [pid, rs] of [...remoteSessions]) if (rs.sessHash === h) closeRemoteLogin(pid, 'revoked').catch(() => {});
+      for (const [pid, set] of [...leases]) { if (set.delete(h) && !set.size) { leases.delete(pid); leaseSeenAt.delete(pid);
+        const acc = findShared(pid);
+        if (testMode) simulatedLive.delete(pid);
+        else if (acc && typeof actions.closeAccount === 'function') Promise.resolve(actions.closeAccount(acc.id)).catch(() => {}); } }
+      const had = sessions.delete(h); persistSessions(); return had; },
     revoke: token => { const h = sha256(token);
       for (const [pid, rs] of [...remoteSessions]) if (rs.sessHash === h) closeRemoteLogin(pid, 'revoked').catch(() => {});
       for (const [pid, set] of [...leases]) { if (set.delete(h) && !set.size) { leases.delete(pid);
@@ -1453,45 +1671,75 @@ function start(port, token, actions, version, opts = {}) {
   const emitEvent = (type, id) => {
     try { if (actions && typeof actions.onEvent === 'function') actions.onEvent(type, id); } catch {}
   };
-  const json = (res, status, obj) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
+  // v1.0.76: API JSON is never cacheable and never sniffed; HTML
+  // pages cannot be framed (clickjacking on the password gate).
+  const json = (res, status, obj) => {
+    res.writeHead(status, { 'content-type': 'application/json',
+      'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
+    res.end(JSON.stringify(obj));
+  };
+  const html = (res, body) => {
+    res.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY',
+      'content-security-policy': "frame-ancestors 'none'" });
+    res.end(body);
+  };
 
   const server = http.createServer(async (req, res) => {
     pokeUpdateCheck(); // v1.0.53 throttled, fire-and-forget
     const url = new URL(req.url, 'http://localhost');
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Headers', 'x-token, x-mirror-session, authorization, content-type');
-    if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
-    if (url.pathname === '/') {
-      res.writeHead(200, { 'content-type': 'text/html' });
-      return res.end(landingHtml(version));
+    // v1.0.76: no CORS wildcard (this server is same-origin only) +
+    // Host allowlist + same-origin Origin check.
+    if (!isAllowedHost(req.headers.host, opts.allowedHosts)) {
+      return json(res, 403, { error: 'host not allowed' });
     }
-    if (url.pathname === '/companion') {
-      res.writeHead(200, { 'content-type': 'text/html' });
-      return res.end(pageHtml(port, token, version));
+    if (req.headers.origin) {
+      let originHost = '';
+      try { originHost = new URL(req.headers.origin).host; } catch {}
+      if (!originHost || originHost.toLowerCase() !== String(req.headers.host || '').toLowerCase()) {
+        return json(res, 403, { error: 'cross-origin request refused' });
+      }
     }
+    if (req.method === 'OPTIONS') { res.writeHead(405, { 'x-content-type-options': 'nosniff' }); return res.end(); }
+    if (url.pathname === '/') return html(res, landingHtml(version));
+    if (url.pathname === '/companion') return html(res, pageHtml(port, token, version));
     if (url.pathname === '/api/mirror/health' && req.method === 'GET') {
       return json(res, 200, { ok: true, version: version || null, testMode: mirror.testMode, serverTime: now() });
     }
-    if (url.pathname === '/mirror') {
-      res.writeHead(200, { 'content-type': 'text/html' });
-      return res.end(mirrorHtml(version));
-    }
+    if (url.pathname === '/mirror') return html(res, mirrorHtml(version));
+    // v1.0.76: hard size cap + body must be a JSON OBJECT. Oversize,
+    // malformed, null/array/primitive bodies resolve null -> 400,
+    // never a 500 from handler property access.
     const readBody = () => new Promise(resolve => {
-      let data = '';
-      req.on('data', c => { if (data.length < 65536) data += c; });
-      req.on('end', () => { try { resolve(JSON.parse(data || '{}')); } catch { resolve({}); } });
+      let data = '', tooBig = false;
+      req.on('data', c => {
+        if (data.length + c.length > 65536) { tooBig = true; return; }
+        data += c;
+      });
+      req.on('end', () => {
+        if (tooBig) return resolve(null);
+        if (!data.trim()) return resolve({});
+        try {
+          const parsed = JSON.parse(data);
+          resolve(parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null);
+        } catch { resolve(null); }
+      });
+      req.on('error', () => resolve(null));
     });
+    const badBody = () => json(res, 400, { error: 'JSON object body required (max 64KB)' });
 
     // ---- mirror API (pairing + scoped session; legacy token not involved)
     if (url.pathname.startsWith('/api/mirror/')) {
       try {
         if (url.pathname === '/api/mirror/login' && req.method === 'POST') {
-          const r = await mirror.login(await readBody(), req.socket.remoteAddress || '');
+          const body = await readBody(); if (body === null) return badBody();
+          const r = await mirror.login(body, clientIpFor(req));
           if (r.status === 200) emitEvent('connect', null);
           return json(res, r.status, r.body);
         }
         if (url.pathname === '/api/mirror/pair' && req.method === 'POST') {
-          const r = mirror.pair(await readBody(), req.socket.remoteAddress || '');
+          const body = await readBody(); if (body === null) return badBody();
+          const r = mirror.pair(body, clientIpFor(req));
           if (r.status === 200) emitEvent('connect', null);
           return json(res, r.status, r.body);
         }
@@ -1505,31 +1753,32 @@ function start(port, token, actions, version, opts = {}) {
           return json(res, 200, st);
         }
         if (url.pathname === '/api/mirror/add-account' && req.method === 'POST') {
-          const r = await mirror.addAccount(sess, await readBody()); return json(res, r.status, r.body);
+          const body = await readBody(); if (body === null) return badBody();
+          const r = await mirror.addAccount(sess, body); return json(res, r.status, r.body);
         }
         if (url.pathname === '/api/mirror/inventory' && req.method === 'GET') {
           const r = mirror.inventory(sess); return json(res, r.status, r.body);
         }
         if ((url.pathname === '/api/mirror/open' || url.pathname === '/api/mirror/close') && req.method === 'POST') {
-          const body = await readBody();
-          const h = sha256(String(req.headers['x-mirror-session'] || ''));
+          const body = await readBody(); if (body === null) return badBody();
+          const h = sess.sessHash;
           const r = url.pathname.endsWith('/open')
             ? await mirror.openAccount(sess, body.profileId, h)
             : await mirror.closeAccount(sess, body.profileId, h);
           return json(res, r.status, r.body);
         }
         if (url.pathname === '/api/mirror/thread' && req.method === 'GET') {
-          const r = await mirror.thread(sess, url.searchParams.get('profileId'), sha256(String(req.headers['x-mirror-session'] || '')));
+          const r = await mirror.thread(sess, url.searchParams.get('profileId'), sess.sessHash);
           return json(res, r.status, r.body);
         }
         if (url.pathname === '/api/mirror/seen' && req.method === 'POST') {
-          const body = await readBody();
+          const body = await readBody(); if (body === null) return badBody();
           const r = await mirror.markSeen(sess, body.profileId);
           return json(res, r.status, r.body);
         }
         if (url.pathname === '/api/mirror/command' && req.method === 'POST') {
-          const body = await readBody();
-          const r = await mirror.command(body, sess, sha256(String(req.headers['x-mirror-session'] || '')));
+          const body = await readBody(); if (body === null) return badBody();
+          const r = await mirror.command(body, sess, sess.sessHash);
           if (!r.body.deduped) emitEvent(body.type === 'approve' ? 'allow' : body.type === 'always-allow' ? 'always_allow' : body.type, Number(body.accountId) || null);
           return json(res, r.status, r.body);
         }
@@ -1539,8 +1788,8 @@ function start(port, token, actions, version, opts = {}) {
           return found ? json(res, 200, found) : json(res, 404, { error: 'unknown command id' });
         }
         if (url.pathname.startsWith('/api/mirror/remote-login/') && req.method === 'POST') {
-          const body = await readBody();
-          const h = sha256(String(req.headers['x-mirror-session'] || ''));
+          const body = await readBody(); if (body === null) return badBody();
+          const h = sess.sessHash;
           const action = url.pathname.slice('/api/mirror/remote-login/'.length);
           let r;
           if (action === 'start') r = await mirror.remoteLoginStart(sess, body.profileId, h);
@@ -1555,7 +1804,8 @@ function start(port, token, actions, version, opts = {}) {
           return json(res, r.status, r.body);
         }
         if (url.pathname === '/api/mirror/revoke' && req.method === 'POST') {
-          mirror.revoke(String(req.headers['x-mirror-session'] || ''));
+          await readBody();
+          mirror.revokeHash(sess.sessHash);
           return json(res, 200, { ok: true });
         }
         return json(res, 404, { error: 'not found' });
@@ -1567,6 +1817,7 @@ function start(port, token, actions, version, opts = {}) {
       return json(res, 401, { error: 'unauthorized — paste the token from the Muse Multi app' });
     }
     const body = await readBody();
+    if (body === null) return badBody();
     try {
       if (url.pathname === '/api/state' && req.method === 'GET') {
         const clientKey = `${req.socket && req.socket.remoteAddress || ''}|${req.headers['user-agent'] || ''}`;
@@ -1607,4 +1858,4 @@ function start(port, token, actions, version, opts = {}) {
   return server;
 }
 
-module.exports = { start, createMirror, mirrorHtml, landingHtml, clampRatio, validateRemoteInput, staggerPlan, REMOTE_KEYS };
+module.exports = { start, createMirror, mirrorHtml, landingHtml, pageHtml, clampRatio, validateRemoteInput, staggerPlan, REMOTE_KEYS, safeColor, isAllowedHost, clientIpFor };

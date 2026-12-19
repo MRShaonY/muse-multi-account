@@ -88,10 +88,12 @@ function extractorScript() {
     // scans always did; history did not — a conversation rendered
     // inside a shadow root / iframe was invisible (zero extraction,
     // 'No messages yet' on live v1.0.65 while chat was on screen).
-    var out = [], seen = [];
+    var out = [], seen = typeof Set !== 'undefined' ? new Set() : null, seenArr = [];
     function add(list) {
       for (var i = 0; i < list.length; i++) {
-        if (seen.indexOf(list[i]) < 0) { seen.push(list[i]); out.push(list[i]); }
+        // v1.0.76 Set dedupe (indexOf was O(n^2) on huge DOMs)
+        if (seen) { if (!seen.has(list[i])) { seen.add(list[i]); out.push(list[i]); } }
+        else if (seenArr.indexOf(list[i]) < 0) { seenArr.push(list[i]); out.push(list[i]); }
       }
     }
     function scan(r, depth) {
@@ -1996,14 +1998,16 @@ function validateRecentHref(href, homeUrl) {
 function recentScanCore() {
   return `
   function deepAll() {
-    var out = [], seen = [];
+    var out = [], seenSet = typeof Set !== 'undefined' ? new Set() : null, seen = [];
+    function seenHas(el) { return seenSet ? seenSet.has(el) : seen.indexOf(el) >= 0; }
+    function seenAdd(el) { if (seenSet) seenSet.add(el); else seen.push(el); }
     function scan(r, depth) {
       if (!r || depth > 6 || !r.querySelectorAll) return;
       var els = [];
       try { els = Array.prototype.slice.call(r.querySelectorAll('*')); } catch (e) {}
       for (var i = 0; i < els.length; i++) {
         var el = els[i];
-        if (seen.indexOf(el) < 0) { seen.push(el); out.push(el); }
+        if (!seenHas(el)) { seenAdd(el); out.push(el); }
         try { if (el.shadowRoot) scan(el.shadowRoot, depth + 1); } catch (e) {}
         try {
           if (String(el.tagName || '').toLowerCase() === 'iframe' && el.contentDocument) {
@@ -2026,7 +2030,7 @@ function recentScanCore() {
       for (var i = 0; i < kids.length; i++) {
         var el = kids[i];
         if (el && el.tagName) {
-          if (seen.indexOf(el) < 0) { seen.push(el); out.push(el); }
+          if (!seenHas(el)) { seenAdd(el); out.push(el); }
           try { if (el.shadowRoot) walk(el.shadowRoot, depth + 1); } catch (e) {}
           try {
             if (String(el.tagName).toLowerCase() === 'iframe' && el.contentDocument) walk(el.contentDocument, depth + 1);

@@ -253,6 +253,7 @@ let loginRecord = null; // { id, salt, hash, algo, createdAt } or null = no logi
 let loggedIn = false;
 let loginId = null; // the profile identity, set on successful login
 let authFailures = 0; // consecutive failed login attempts (growing wait)
+let authInFlight = false; // v1.0.76 shared create-login/login mutex
 let authCooldownUntil = 0; // timestamp; login attempts before this are refused
 // Firebase (v1.0.5): when a valid firebase-config.json is present, the ONE
 // login is verified against Firebase Authentication (email + password) and
@@ -444,6 +445,7 @@ let autoInstallTimer = null;
 let autoInstallCountdownEndsAt = 0;
 let autoInstallDeferredSince = 0;
 let autoInstallPostponedVersion = null; // Cancel pressed for this version
+let autoInstallPostponedUntil = 0; // v1.0.76 postpone deadline (in-memory: next launch retries)
 const autoInstallAttempted = new Set(); // versions auto-attempted this launch
 const AUTO_INSTALL_DELAY_MS = Number(process.env.MUSE_MULTI_AUTO_INSTALL_DELAY_MS) || 10000; // test hook
 // v1.0.13 failure honesty: set on launch when a pending update did NOT
@@ -605,6 +607,14 @@ function cacheLocalCredential(id, password) {
 }
 function localCredentialMatches(id, password) {
   return !!loginRecord && loginRecord.id === id && verifyPassword(password, loginRecord);
+}
+// v1.0.76: once a local login record exists, ONLY that identity may
+// log in. A different Firebase identity must never overwrite the
+// local credential (account takeover / lockout of the owner).
+function loginIdentityAllowed(email) {
+  if (!loginRecord) return true;
+  return String(email || '').trim().toLowerCase()
+    === String(loginRecord.id || '').trim().toLowerCase();
 }
 
 // v1.0.15 local username->email alias cache (userData). Written after a
@@ -1696,9 +1706,12 @@ function liteStats() {
   };
 }
 function accountBusy(id) {
+  // v1.0.76: history extraction is busy too — sleep/rotation/update
+  // must never destroy a view mid-extraction.
   return remoteLoginIds.has(id) || pendingCountdowns.has(id) || allowClickInProgress.has(id)
     || huntInProgress.has(id) || sweepInProgress.has(id)
-    || returnInProgress.has(id) || sendInProgress.has(id);
+    || returnInProgress.has(id) || sendInProgress.has(id)
+    || historyExtractIds.has(id);
 }
 // Sleep one account: destroy its view, keep the partition/login on
 // disk. Never sleeps a shown tile, a busy account, or one with a
@@ -1853,6 +1866,19 @@ async function wakeHiddenAccount(id, reason) {
       await sweepApproval(id, 'hidden-rotation');
     } else {
       await sleep(Math.min(3000, LITE_WAKE_SETTLE_MS)); // let direct detection fire
+    }
+    // v1.0.76: rotation wake also READS HISTORY before sleeping.
+    // Auto-tier accounts are excluded from the tier scheduler, so
+    // without this a sleeping Always-Allow account (AiSolution) was
+    // approval-checked forever but its chat was never read. Background
+    // read only: recentFallback off (no navigation/clicking), and
+    // never while a countdown/hunt/send is busy on this tile.
+    if (loggedIn && views.has(id) && isHiddenAccount(id)
+        && viewLoadState(id).status === 'loaded'
+        && !pendingCountdowns.has(id) && !allowClickInProgress.has(id)
+        && !huntInProgress.has(id) && !sweepInProgress.has(id)
+        && !sendInProgress.has(id) && !remoteLoginIds.has(id)) {
+      try { await extractHistory(id, { wake: false, source: 'rotation', recentFallback: false }); } catch {}
     }
     // Settle: never sleep mid-countdown/click/hunt/return. A pending
     // flag with nothing running (no-button verdict) does not block
@@ -2998,6 +3024,11 @@ async function hideToTray(reason) {
 }
 function setAutoApprovePaused(value, source) {
   autoApprovePaused = !!value;
+  // v1.0.76: pausing cancels in-flight countdowns at once — a card
+  // counted down before the pause must not still click after it.
+  if (autoApprovePaused) {
+    for (const id of [...pendingCountdowns.keys()]) cancelCountdown(id, true);
+  }
   logEvent('engine', null, autoApprovePaused
     ? `auto approve PAUSED (${source || 'settings'}) — approvals wait, nothing auto-clicks`
     : `auto approve RESUMED (${source || 'settings'})`);
@@ -3664,14 +3695,29 @@ function friendlyAuthError(e) {
   }
 }
 async function handleCreateLogin(d) {
+  // v1.0.76 shared mutex + cooldown with login (create-login was a
+  // cooldown-free guessing/overwrite path).
+  if (authInFlight) { sendAuthResult({ ok: false, error: 'Login already in progress. Wait a moment.', cooldownSec: 0 }); return; }
+  const waitMs = authCooldownUntil - Date.now();
+  if (waitMs > 0) {
+    sendAuthResult({ ok: false, error: `Too many wrong attempts. Wait ${Math.ceil(waitMs / 1000)}s and try again.`, cooldownSec: Math.ceil(waitMs / 1000) });
+    return;
+  }
+  authInFlight = true;
+  try { await handleCreateLoginInner(d); } finally { authInFlight = false; }
+}
+async function handleCreateLoginInner(d) {
   if (loggedIn) return;
   const id = String((d && d.id) || '').trim();
   const password = String((d && d.password) || '');
   const confirm = String((d && d.confirm) || '');
   const invalid = validateNewLogin(id, password, confirm);
   if (invalid) { sendAuthResult({ ok: false, error: invalid, cooldownSec: 0 }); return; }
+  // v1.0.76: create-login is refused whenever a record exists —
+  // Firebase mode included (it used to sign up/in as a DIFFERENT
+  // identity and overwrite the owner's local credential).
+  if (loginRecord) { sendAuthResult({ ok: false, error: 'A login already exists on this PC. Log in with it.', cooldownSec: 0 }); return; }
   if (!firebaseConfig) {
-    if (loginRecord) { sendAuthResult({ ok: false, error: 'A login already exists on this PC. Log in with it.', cooldownSec: 0 }); return; }
     cacheLocalCredential(id, password);
     await completeLogin(id, null);
     return;
@@ -3700,6 +3746,11 @@ async function handleCreateLogin(d) {
   }
 }
 async function handleLogin(d) {
+  if (authInFlight) { sendAuthResult({ ok: false, error: 'Login already in progress. Wait a moment.', cooldownSec: 0 }); return; }
+  authInFlight = true;
+  try { await handleLoginInner(d); } finally { authInFlight = false; }
+}
+async function handleLoginInner(d) {
   if (loggedIn && !cloudRelogin) return; // v1.0.25 cloud re-login allowed
   const id = String((d && d.id) || '').trim();
   const password = String((d && d.password) || '');
@@ -3742,6 +3793,11 @@ async function handleLogin(d) {
       logEvent('auth-failed', null, 'Login by User ID attempted but no alias saved on this PC');
       return;
     }
+  }
+  if (!loginIdentityAllowed(email)) {
+    authFailed('That email does not match the login saved on this PC. Log in with the saved login.');
+    logEvent('auth-failed', null, 'Login refused: different identity than the saved local login (credential not overwritten)');
+    return;
   }
   try {
     const session = await firebase.signIn(firebaseConfig, email, password);
@@ -3911,6 +3967,14 @@ function handleSaveCloudConfig(text) {
   // the app folder, config beside the old portable exe was lost, and
   // the auth-screen paste was unreachable after local login.
   if (firebaseConfig) { reply({ ok: false, error: 'Cloud login is already set up in this copy.' }); return; }
+  // v1.0.76: pre-login paste only when NO login record exists —
+  // otherwise a stranger at the gate could point this PC at their
+  // Firebase project and then log in as themselves. Logged-in
+  // Settings paste (owner already authenticated) stays allowed.
+  if (!loggedIn && loginRecord) {
+    reply({ ok: false, error: 'A login already exists on this PC. Log in first, then set up cloud login from Settings.' });
+    return;
+  }
   const cfg = parseCloudConfig(text);
   if (!cfg) {
     logEvent('cloud-config', null, 'cloud config saved via paste: no (could not parse)');
@@ -3961,10 +4025,15 @@ function addAccount(name) {
   }
   const id = nextAccountId();
   nextAccountIdFloor = id + 1; // never reuse this id/partition later
+  // v1.0.76: a web/desktop-chosen name is a MANUAL name (auto detection
+  // must never overwrite it), capped like rename (40 chars).
+  const chosen = name ? String(name).trim().slice(0, 40) : '';
   const acc = {
     color: PALETTE[(id - 1) % PALETTE.length], group: 'Main', id,
-    name: (name && String(name).trim()) || `Muse ${id}`,
-    needsAllow: false, partition: `persist:muse-${id}`,
+    name: chosen || `Muse ${id}`,
+    nameSource: chosen && chosen !== `Muse ${id}` ? 'manual' : null,
+    autoName: null,
+    needsAllow: false, needsLogin: true, partition: `persist:muse-${id}`,
   };
   ACCOUNTS.push(acc);
   priorityOrder.push(id);
@@ -4010,7 +4079,9 @@ function renameAccount(id, name, color, group) {
     acc.nameSource = acc.name === `Muse ${acc.id}` ? (acc.autoName ? 'auto' : null) : 'manual';
     scheduleProfileUpload();
   }
-  if (color) acc.color = color;
+  // v1.0.76: #rrggbb whitelist — a color value must never inject CSS
+  // into the sidebar/tile/companion style attributes.
+  if (color && /^#[0-9a-fA-F]{6}$/.test(String(color))) acc.color = String(color).toLowerCase();
   if (group) acc.group = String(group).trim().slice(0, 24);
   saveAccounts();
   layoutViews();
@@ -4524,8 +4595,8 @@ async function clickControl(id, kind) {
         let node = el;
         for (let depth = 0; depth < 10 && node; depth++, node = node.parentElement) {
           const t = ((node.innerText || node.textContent || '') + '').replace(/\s+/g, ' ').trim().toLowerCase();
-          if (/decline|deny|permission|needs review|needs approval|approval|requesting|wants to/.test(t.slice(0, 2000))) return true;
-          if (t.length > 2000) break;
+          if (/decline|deny|permission|needs review|needs approval|approval|requesting|wants to/.test(t.length > 4000 ? t.slice(0, 2000) + ' ' + t.slice(-2000) : t)) return true; // v1.0.76 long card: head+tail
+          if (t.length > 4000) break;
         }
         return false;
       }
@@ -4647,8 +4718,8 @@ async function clickApproval(id) {
         let node = el;
         for (let depth = 0; depth < 10 && node; depth++, node = node.parentElement) {
           const t = ((node.innerText || node.textContent || '') + '').replace(/\s+/g, ' ').trim().toLowerCase();
-          if (/decline|deny|permission|needs review|needs approval|approval|requesting|wants to/.test(t.slice(0, 2000))) return true;
-          if (t.length > 2000) break;
+          if (/decline|deny|permission|needs review|needs approval|approval|requesting|wants to/.test(t.length > 4000 ? t.slice(0, 2000) + ' ' + t.slice(-2000) : t)) return true; // v1.0.76 long card: head+tail
+          if (t.length > 4000) break;
         }
         return false;
       }
@@ -4868,8 +4939,8 @@ async function probeApprovalCard(id, scroll) {
         let node = el;
         for (let depth = 0; depth < 10 && node; depth++, node = node.parentElement) {
           const t = ((node.innerText || node.textContent || '') + '').replace(/\s+/g, ' ').trim().toLowerCase();
-          if (/decline|deny|permission|needs review|needs approval|approval|requesting|wants to/.test(t.slice(0, 2000))) return true;
-          if (t.length > 2000) break;
+          if (/decline|deny|permission|needs review|needs approval|approval|requesting|wants to/.test(t.length > 4000 ? t.slice(0, 2000) + ' ' + t.slice(-2000) : t)) return true; // v1.0.76 long card: head+tail
+          if (t.length > 4000) break;
         }
         return false;
       }
@@ -7098,6 +7169,16 @@ function cancelCountdown(id, silent) {
   return true;
 }
 async function finishAutoAllow(id, delaySec) {
+  // v1.0.76: recheck at click time — OFF/pause during the countdown
+  // (any path, incl. mirror toggle) means NO click, card stays flagged.
+  if (!alwaysAllow.has(id) || autoApprovePaused) {
+    const acc0 = ACCOUNTS.find(a => a.id === id);
+    if (acc0) acc0.needsAllow = true;
+    if (!queue.some(q => q.id === id)) queue.push({ at: new Date().toISOString(), id, snoozedUntil: null });
+    logEvent('allow-ignored', id, `${acc0 ? acc0.name : 'Muse ' + id}: countdown finished but Always Allow is ${alwaysAllow.has(id) ? 'paused' : 'OFF'} — not clicking`);
+    layoutViews();
+    return;
+  }
   allowClickInProgress.add(id);
   try {
   let res = await tryAutoAllow(id);
@@ -7433,7 +7514,8 @@ function maybeScheduleAutoInstall() {
   const version = stagedUpdate.version;
   if (updateState.status !== 'ready' || updateState.version !== version) return;
   if (autoInstallTimer) return; // countdown already running
-  if (autoInstallPostponedVersion === version) return; // Cancel pressed
+  if (autoInstallPostponedVersion === version && Date.now() < autoInstallPostponedUntil) return; // Cancel pressed, still postponed
+  if (autoInstallPostponedVersion === version) { autoInstallPostponedVersion = null; autoInstallPostponedUntil = 0; }
   // v1.0.54: a previous failure delays, never permanently blocks.
   if (updateInstallFailure && updateInstallFailure.version === version) {
     const failedAt = Date.parse(updateInstallFailure.at || '') || 0;
@@ -7498,12 +7580,16 @@ function cancelAutoInstall() {
   const version = stagedUpdate.version;
   clearAutoInstallTimer();
   autoInstallPostponedVersion = version;
+  // v1.0.76: postpone until a timestamp (6h) or next launch —
+  // companion-request checks every minute must not clear it and
+  // restart the countdown the owner just cancelled.
+  autoInstallPostponedUntil = Date.now() + 6 * 3600 * 1000;
   setUpdateState({
     countdownSec: null,
-    message: `Update ready: v${version}. Automatic install postponed — it will install on the next check, or click Restart to update now.`,
+    message: `Update ready: v${version}. Automatic install postponed — it will install later or on next launch, or click Restart to update now.`,
     progress: null, status: 'ready', version,
   });
-  logEvent('update-auto-install', null, `v${version}: automatic install cancelled by user — postponed to next check cycle / next launch`);
+  logEvent('update-auto-install', null, `v${version}: automatic install cancelled by user — postponed 6h / next launch`);
 }
 function updateStagingBase() {
   return path.join(app.getPath('userData'), 'update-staging');
@@ -7693,9 +7779,11 @@ async function checkUpdatesInner(manual, reason) {
   lastUpdateCheckStartedAt = Date.now(); // v1.0.17 focus debounce
   checkUiUpdate(reason || (manual ? 'manual click' : 'timer')); // v1.0.22, fire-and-forget
   logEvent('update-check-trigger', null, `check triggered by ${reason || (manual ? 'manual click' : 'timer')}`);
-  // A Cancel postpones automatic install to the NEXT check cycle: this
-  // check is that cycle, so the postponement expires here.
-  if (autoInstallPostponedVersion) autoInstallPostponedVersion = null;
+  // v1.0.76: a check (companion-triggered or periodic) does NOT clear
+  // a Cancel postponement; only its timestamp / next launch does.
+  if (autoInstallPostponedVersion && Date.now() >= autoInstallPostponedUntil) {
+    autoInstallPostponedVersion = null; autoInstallPostponedUntil = 0;
+  }
   recordEvent('update_check');
   const hadReady = (['ready', 'install-failed', 'install-blocked'].includes(updateState.status)) && stagedUpdate;
   if (!hadReady) setUpdateState({ status: 'checking' });
@@ -8026,7 +8114,7 @@ async function installUpdate() {
   const version = ready ? stagedUpdate.version : updateState.version;
   const asset = ready ? stagedUpdate.asset : updateState.asset;
   autoInstallAttempted.delete(version);
-  if (autoInstallPostponedVersion === version) autoInstallPostponedVersion = null;
+  if (autoInstallPostponedVersion === version) { autoInstallPostponedVersion = null; autoInstallPostponedUntil = 0; }
   if (updateRetryTimer) { clearTimeout(updateRetryTimer); updateRetryTimer = null; }
   const installDir = currentInstallDir();
   if (!app.isPackaged && !process.env.MUSE_MULTI_INSTALL_DIR) {
@@ -8390,7 +8478,41 @@ async function sendMessageInTileInner(id, text) {
 // muse.ai. Unavailable (asleep/logged-out/not-loaded/nothing found)
 // is reported plainly; messages are never faked.
 function mirrorProfileId(id) { return 'muse-' + id; }
-async function extractHistory(id, { wake = false, source = 'timer' } = {}) {
+// v1.0.76: bounded executeJavaScript for history extract/scan — a
+// wedged renderer must not hang extraction (and its busy lease)
+// forever. 8s cap; callers treat rejection as a failed read.
+function execJsTimeout(view, script, ms) {
+  const cap = ms || 8000;
+  let timer = null;
+  return Promise.race([
+    view.webContents.executeJavaScript(script),
+    new Promise((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('executeJavaScript timeout ' + cap + 'ms')), cap);
+      if (timer.unref) timer.unref();
+    }),
+  ]).finally(() => { if (timer) clearTimeout(timer); });
+}
+// v1.0.76 open-recent-chat budget: negative cache 5min/profile after
+// a no-links/error attempt (live-sync polls must not re-run the long
+// opener/route hunt every 6s), max 6 attempts/hour/profile, and one
+// hunt at a time across profiles.
+const recentFallbackFailAt = {}; // id -> ms
+const recentFallbackAttempts = {}; // id -> [ms]
+let recentFallbackRunning = 0;
+function recentFallbackBudget(id) {
+  const t = Date.now();
+  if (recentFallbackRunning >= 1) return 'busy';
+  if (t - (recentFallbackFailAt[id] || 0) < 5 * 60 * 1000) return 'recent-negative-cache';
+  const recent = (recentFallbackAttempts[id] || []).filter(x => t - x < 3600000);
+  recentFallbackAttempts[id] = recent;
+  if (recent.length >= 6) return 'recent-negative-cache';
+  return null;
+}
+async function extractHistory(id, { wake = false, source = 'timer', recentFallback } = {}) {
+  // v1.0.76: the open-recent-chat fallback (navigation/clicks) runs
+  // ONLY for explicit thread opens; background rotation/timer/state
+  // reads never navigate a tile.
+  if (recentFallback == null) recentFallback = source === 'thread';
   // Coalesce concurrent extractions for the same profile; sequential
   // fetches each re-extract (v1.0.43: never serve cached empty).
   // v1.0.64: a wake/thread open must not ride an in-flight state/timer
@@ -8399,11 +8521,11 @@ async function extractHistory(id, { wake = false, source = 'timer' } = {}) {
   const existing = mirrorHistoryInFlight.get(id);
   if (existing) {
     if ((wake || source === 'thread') && !existing.wake && existing.source !== 'thread') {
-      return existing.promise.catch(() => {}).then(() => extractHistory(id, { wake, source }));
+      return existing.promise.catch(() => {}).then(() => extractHistory(id, { wake, source, recentFallback }));
     }
     return existing.promise;
   }
-  const run = extractHistoryInner(id, { wake, source });
+  const run = extractHistoryInner(id, { wake, source, recentFallback });
   const entry = { promise: run, wake, source };
   mirrorHistoryInFlight.set(id, entry);
   try { return await run; } finally {
@@ -8449,7 +8571,7 @@ async function activateParkedView(id, view, diag) {
     } catch {}
     let ok = false;
     try {
-      const r = await view.webContents.executeJavaScript(mirrorHistory.activateScript());
+      const r = await execJsTimeout(view, mirrorHistory.activateScript());
       ok = !!(r && (r.visibility === 'visible' || r.focused || r.raf));
     } catch {}
     if (diag) diag.clickLog.push(ok ? 'activate:ok' : 'activate:fail');
@@ -8458,6 +8580,11 @@ async function activateParkedView(id, view, diag) {
   } catch { if (diag) diag.clickLog.push('activate:fail'); return false; }
 }
 async function openRecentChat(id, view, norm, scoreOf) {
+  // v1.0.76: never hunt while approval/send work owns this tile, and
+  // never navigate away from a composer the owner is typing in.
+  const busySkip = () => pendingCountdowns.has(id) || allowClickInProgress.has(id)
+    || huntInProgress.has(id) || sweepInProgress.has(id)
+    || returnInProgress.has(id) || sendInProgress.has(id) || remoteLoginIds.has(id);
   const diag = { links: 0, method: 'none', result: 'no-links', finalPath: '/', navButtons: 0, navLabels: [], routesTried: 0, routeHit: null, navVisible: 0, domTotal: 0, domButtons: 0, domAnchors: 0, domFrames: 0, domShadow: 0, bodyTextLen: 0, readyState: '', hostClass: 'other', clickLog: [], searchOverlay: { containers: 0, inputs: 0, options: 0, links: 0, buttons: 0, items: 0, visible: 0 } };
   let best = norm;
   const tileInFront = () => visibleIds().includes(id) && !!win && win.isVisible() && !win.isMinimized();
@@ -8466,7 +8593,7 @@ async function openRecentChat(id, view, norm, scoreOf) {
     catch { return best.path || '/'; }
   };
   const readOnce = async () => {
-    const raw = await view.webContents.executeJavaScript(mirrorHistory.extractorScript());
+    const raw = await execJsTimeout(view, mirrorHistory.extractorScript());
     const read = mirrorHistory.normalizeExtraction(raw);
     if (scoreOf(read) > scoreOf(best)) best = read;
     return read;
@@ -8474,7 +8601,7 @@ async function openRecentChat(id, view, norm, scoreOf) {
   const settled = () => (best.messages || []).some(m => m.role === 'assistant')
     || !['/', ''].includes(currentPathClass());
   const scan = async () => {
-    const raw = await view.webContents.executeJavaScript(mirrorHistory.recentScanScript());
+    const raw = await execJsTimeout(view, mirrorHistory.recentScanScript());
     const links = (raw && Array.isArray(raw.links) ? raw.links : [])
       .map((l, i) => ({
         ord: Number.isInteger(l && l.ord) ? l.ord : i,
@@ -8512,18 +8639,36 @@ async function openRecentChat(id, view, norm, scoreOf) {
     view.webContents.sendInputEvent({ type: 'mouseUp', x: cx, y: cy, button: 'left', clickCount: 1 });
   };
   try {
+    if (busySkip()) { diag.result = 'error'; diag.clickLog.push('activate:fail'); return { norm: best, diag }; }
+    try { const st = await pageState(id); if (st && st.typing) { diag.result = 'error'; return { norm: best, diag }; } } catch {}
     // v1.0.75 activate the parked view first, then wait longer for
     // the SPA body to actually render (live bodyTextLen=93) before
     // scanning/clicking openers.
-    await activateParkedView(id, view, diag);
+    const activated = await activateParkedView(id, view, diag);
     for (const waitMs of [0, 1800, 2800, 4200]) {
       if (waitMs) await sleep(waitMs);
-      if (!views.has(id) || tileInFront() || remoteLoginIds.has(id)) break;
+      if (!views.has(id) || tileInFront() || remoteLoginIds.has(id) || busySkip()) break;
       const probe = await scan();
       diag.clickLog.push('body:' + Math.min(9999999, diag.bodyTextLen || 0));
       if ((diag.bodyTextLen || 0) >= 500 || probe.links.length) break;
       await activateParkedView(id, view, null);
     }
+    // v1.0.76: activation failed AND the DOM reads empty — the parked
+    // view is wedged/blank. Reload home ONCE and re-probe; if still
+    // empty, abort (opener/route clicks on a blank view only strand
+    // the tile and burn the budget).
+    if (!activated && !(diag.domTotal > 0) && views.has(id)
+        && !tileInFront() && !remoteLoginIds.has(id) && !busySkip()) {
+      diag.clickLog.push('home:clicked');
+      try { view.webContents.loadURL(museHomeUrl()); await sleep(3000); } catch {}
+      if (views.has(id)) { await activateParkedView(id, view, null); await scan(); }
+      if (!(diag.domTotal > 0)) {
+        diag.result = 'error'; diag.method = 'none';
+        diag.finalPath = currentPathClass();
+        return { norm: best, diag };
+      }
+    }
+    if (busySkip()) { diag.result = 'error'; diag.finalPath = currentPathClass(); return { norm: best, diag }; }
     // v1.0.73 return home first: route probes/opener clicks may have
     // stranded this hidden tile on /other (guard now allows zero-
     // block tiles there). Home is where Search/Chat/sidebar openers
@@ -8538,14 +8683,14 @@ async function openRecentChat(id, view, norm, scoreOf) {
     let { links, sidebar } = await scan();
     let via = null;
     const clickOpener = async (kind) => {
-      const loc = await view.webContents.executeJavaScript(mirrorHistory.recentNavScript(kind, false));
+      const loc = await execJsTimeout(view, mirrorHistory.recentNavScript(kind, false));
       if (loc && loc.nav) { diag.navButtons = Math.max(diag.navButtons, Number(loc.nav.buttons) || 0);
         diag.navLabels = mirrorHistory.normalizeNavLabels([...diag.navLabels, ...(loc.nav.labels || [])]); diag.navVisible = Math.max(diag.navVisible, Number(loc.nav.visible) || 0); }
       if (loc && loc.dom) { for (const k of ['domTotal','domButtons','domAnchors','domFrames','domShadow','bodyTextLen']) diag[k] = Math.max(diag[k], Number(loc.dom[k]) || 0); if (loc.dom.readyState) diag.readyState = loc.dom.readyState; if (loc.dom.hostClass) diag.hostClass = loc.dom.hostClass; }
       if (!loc || !loc.found) { diag.clickLog.push(kind + ':missing'); return false; }
       diag.clickLog.push(kind + ':found');
       if (loc.x != null && loc.y != null) await realClick(loc.x, loc.y);
-      else await view.webContents.executeJavaScript(mirrorHistory.recentNavScript(kind, true));
+      else await execJsTimeout(view, mirrorHistory.recentNavScript(kind, true));
       diag.clickLog.push(kind + ':clicked');
       await sleep(2200); // v1.0.75 wait longer for overlay/sidebar render
       return true;
@@ -8560,7 +8705,7 @@ async function openRecentChat(id, view, norm, scoreOf) {
       // same opener and re-scan.
       if (!again.links.length && !(diag.searchOverlay.items + diag.searchOverlay.options + diag.searchOverlay.links)) {
         try {
-          await view.webContents.executeJavaScript(mirrorHistory.recentNavScript(kind, true));
+          await execJsTimeout(view, mirrorHistory.recentNavScript(kind, true));
           diag.clickLog.push(kind + ':dom');
           await sleep(2200);
           again = await scan();
@@ -8630,7 +8775,7 @@ async function openRecentChat(id, view, norm, scoreOf) {
       if (!links.length && sidebar) {
         diag.clickLog.push('sidebar:found');
         if (sidebar.x != null && sidebar.y != null) await realClick(sidebar.x, sidebar.y);
-        else await view.webContents.executeJavaScript(mirrorHistory.recentSidebarScript(true));
+        else await execJsTimeout(view, mirrorHistory.recentSidebarScript(true));
         diag.clickLog.push('sidebar:clicked');
         await sleep(1200);
         const again = await scan();
@@ -8695,7 +8840,7 @@ async function openRecentChat(id, view, norm, scoreOf) {
             ? fresh.links.find(l => l.href === cand.href)
             : fresh.links.find(l => !l.href)) || fresh.links[0];
           if (target) {
-            const loc = await view.webContents.executeJavaScript(
+            const loc = await execJsTimeout(view,
               mirrorHistory.recentClickScript(target.ord));
             if (loc && loc.found && loc.x != null && loc.y != null) {
               await realClick(loc.x, loc.y);
@@ -8728,7 +8873,7 @@ async function openRecentChat(id, view, norm, scoreOf) {
     return { norm: best, diag };
   }
 }
-async function extractHistoryInner(id, { wake = false, source = 'timer' } = {}) {
+async function extractHistoryInner(id, { wake = false, source = 'timer', recentFallback = false } = {}) {
   mirrorHistoryFetchGate.stamp(id);
   const pid = mirrorProfileId(id);
   const wasHidden = !visibleIds().includes(id);
@@ -8777,7 +8922,7 @@ async function extractHistoryInner(id, { wake = false, source = 'timer' } = {}) 
       + ((n.messages || []).some(m => m.role === 'assistant') ? 100 : 0);
     for (let attempt = 0; ; attempt++) {
       attempts = attempt + 1;
-      const raw = await view.webContents.executeJavaScript(mirrorHistory.extractorScript());
+      const raw = await execJsTimeout(view, mirrorHistory.extractorScript());
       const read = mirrorHistory.normalizeExtraction(raw);
       if (!norm || scoreOf(read) >= scoreOf(norm)) norm = read;
       const hasAssistant = (norm.messages || []).some(m => m.role === 'assistant');
@@ -8793,7 +8938,7 @@ async function extractHistoryInner(id, { wake = false, source = 'timer' } = {}) 
       // (never yank a tile the owner is looking at).
       if (!visibleIds().includes(id) || !win || !win.isVisible() || win.isMinimized()) {
         try {
-          await view.webContents.executeJavaScript(`(() => {
+          await execJsTimeout(view, `(() => {
             const els = [...document.querySelectorAll('*')].filter(e =>
               e.scrollHeight > e.clientHeight + 100 && e.clientHeight > 100);
             els.sort((a, b) => b.scrollHeight - a.scrollHeight);
@@ -8815,24 +8960,39 @@ async function extractHistoryInner(id, { wake = false, source = 'timer' } = {}) 
     // intro guarded. Guard verdict is counts-only in historyDiag.
     if (!(norm.messages || []).some(m => m.role === 'assistant')) {
       const storedSnap = historyStore.snapshot(pid);
+      const budgetReason = recentFallback ? recentFallbackBudget(id) : 'background-no-fallback';
       const guard = mirrorHistory.recentChatGuard(norm, {
         userThreadKey: storedSnap.threadKey,
         tileVisible: visibleIds().includes(id) && !!win && win.isVisible() && !win.isMinimized(),
-        busy: remoteLoginIds.has(id),
+        // v1.0.76: sweep/hunt/countdown/send/return all block the hunt
+        busy: remoteLoginIds.has(id) || pendingCountdowns.has(id)
+          || allowClickInProgress.has(id) || huntInProgress.has(id)
+          || sweepInProgress.has(id) || returnInProgress.has(id)
+          || sendInProgress.has(id),
       });
-      norm = { ...norm, recentGuard: guard.reason };
-      if (guard.allow) {
+      norm = { ...norm, recentGuard: guard.allow && budgetReason ? budgetReason : guard.reason };
+      if (guard.allow && !budgetReason) {
+        recentFallbackAttempts[id] = [...(recentFallbackAttempts[id] || []), Date.now()];
+        recentFallbackRunning += 1;
         // v1.0.69: deep scan + sidebar opener + direct navigation /
         // real-input click, multiple candidates (openRecentChat).
         // Diag counts/method/result/coarse-path only.
-        const opened = await openRecentChat(id, view, norm, scoreOf);
+        let opened;
+        try { opened = await openRecentChat(id, view, norm, scoreOf); }
+        finally { recentFallbackRunning = Math.max(0, recentFallbackRunning - 1); }
+        if (opened.diag.result === 'navigated'
+            || (opened.norm.messages || []).some(m => m.role === 'assistant')) {
+          delete recentFallbackFailAt[id];
+        } else {
+          recentFallbackFailAt[id] = Date.now(); // 5min negative cache
+        }
         norm = { ...opened.norm, recentGuard: guard.reason,
           recentAttempt: { links: opened.diag.links, method: opened.diag.method, navButtons: opened.diag.navButtons, navLabels: opened.diag.navLabels, routesTried: opened.diag.routesTried, routeHit: opened.diag.routeHit, navVisible: opened.diag.navVisible, domTotal: opened.diag.domTotal, domButtons: opened.diag.domButtons, domAnchors: opened.diag.domAnchors, domFrames: opened.diag.domFrames, domShadow: opened.diag.domShadow, bodyTextLen: opened.diag.bodyTextLen, readyState: opened.diag.readyState, hostClass: opened.diag.hostClass, clickLog: opened.diag.clickLog, searchOverlay: opened.diag.searchOverlay },
           recentResult: { result: opened.diag.result, finalPath: opened.diag.finalPath } };
         logEvent('mirror-history', id,
           `Muse ${id} recent-chat guard=${guard.reason} links=${opened.diag.links} method=${opened.diag.method} result=${opened.diag.result} finalPath=${opened.diag.finalPath} navButtons=${opened.diag.navButtons} navLabels=${(opened.diag.navLabels || []).join(',')} routesTried=${opened.diag.routesTried} routeHit=${opened.diag.routeHit || 'none'} navVisible=${opened.diag.navVisible} domTotal=${opened.diag.domTotal} domButtons=${opened.diag.domButtons} domAnchors=${opened.diag.domAnchors} domFrames=${opened.diag.domFrames} domShadow=${opened.diag.domShadow} bodyTextLen=${opened.diag.bodyTextLen} readyState=${opened.diag.readyState || 'none'} hostClass=${opened.diag.hostClass} clicks=${(opened.diag.clickLog || []).join(',')} overlay=${JSON.stringify(opened.diag.searchOverlay)} messages=${(norm.messages || []).length}`);
       } else {
-        logEvent('mirror-history', id, `Muse ${id} recent-chat fallback skipped (guard=${guard.reason})`);
+        logEvent('mirror-history', id, `Muse ${id} recent-chat fallback skipped (guard=${norm.recentGuard})`);
       }
     }
     if (mirrorHistory.axFallbackAllowed(norm)) {
@@ -8987,6 +9147,9 @@ function mirrorStatePayload() {
 function stopCompanion(reason) {
   if (companionServer) {
     try { companionServer.close(); } catch {}
+    // v1.0.76: drop live sockets too — close() alone waits for
+    // keep-alive clients, leaving the port/session reachable.
+    try { if (companionServer.closeAllConnections) companionServer.closeAllConnections(); } catch {}
     companionServer = null;
   }
   companionStatus = { ...companionStatus, listening: false, error: reason || '' };
@@ -9141,11 +9304,12 @@ function startCompanion(portTry) {
         const acc = addAccount(name);
         if (!acc) return null;
         acc.needsLogin = true; saveAccounts();
-        focusedId = acc.id;
-        layoutViews(); pushState(); // v1.0.55: no desktop pop-up; open from tray to complete login
-        ensureViewLoaded(acc.id, 'mirror add-account login').catch(() => {});
-        logEvent('mirror', acc.id, `${acc.name} added from phone/browser — complete Muse login on this computer tile`);
-        notify('Muse Multi', `New account ${acc.name}: open Muse Multi from the tray to complete its Muse login.`);
+        // v1.0.76: web add (incl. Add 10) must NOT wake/focus tiles —
+        // waking 10 at once bypassed the live-view budget and stole
+        // desktop focus. The account sleeps until the owner taps
+        // Login here / Open (budget-enforced lease) or shows it.
+        pushState();
+        logEvent('mirror', acc.id, `${acc.name} added from phone/browser — tap Login here to sign in; login stays on this computer`);
         return { id: acc.id, name: acc.name, profileId: mirrorProfileId(acc.id), needsLogin: true };
       },
       message: async (id, text) => sendMessageInTile(id, text),
@@ -9724,6 +9888,11 @@ onApp('mirror-new-pairing-code', () => {
 onApp('allow-detected', (e, d) => {
   for (const [id, view] of views) {
     if (view.webContents === e.sender) {
+      // v1.0.76: OFF accounts get no approval checks in the
+      // background. A hidden OFF tile live only for tier sync / web
+      // lease / history must not flag, front, or queue from preload
+      // scans. A SHOWN OFF tile still flags for manual Allow.
+      if (!alwaysAllow.has(id) && isHiddenAccount(id)) break;
       // Diagnostic: record which button text the page scan matched (and
       // whether it was a Review link or an Allow/Approve button), so a
       // later failure can be compared against what was detected.

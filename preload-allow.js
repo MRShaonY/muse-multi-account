@@ -109,8 +109,9 @@ function hasApprovalContext(el) {
   let node = el;
   for (let depth = 0; depth < 10 && node; depth++, node = node.parentElement) {
     const t = ((node.innerText || node.textContent || '') + '').replace(/\s+/g, ' ').trim().toLowerCase();
-    if (/decline|deny|permission|needs review|needs approval|approval|requesting|wants to/.test(t.slice(0, 2000))) return true;
-    if (t.length > 2000) break;
+    // v1.0.76 long card: context words may sit at the tail.
+    if (/decline|deny|permission|needs review|needs approval|approval|requesting|wants to/.test(t.length > 4000 ? t.slice(0, 2000) + ' ' + t.slice(-2000) : t)) return true;
+    if (t.length > 4000) break;
   }
   return false;
 }
@@ -137,13 +138,23 @@ function matchesKind(el, kind) {
 // inside the 30s window). The loop must be: request -> approve ->
 // return to chat -> next request -> approve -> return.
 function fingerprintOf(el, label) {
-  let best = '';
+  let best = '', bestRawLen = 0, longBest = '', longRawLen = 0;
   let node = el;
   for (let depth = 0; depth < 7 && node; depth++, node = node.parentElement) {
     const t = ((node.innerText || node.textContent || '') + '').replace(/\s+/g, ' ').trim();
-    if (t.length >= 30 && t.length <= 500) best = t;
-    if (t.length > 500) break;
+    // v1.0.76 long card: hash head+tail+length instead of discarding
+    // cards over 500 chars (every long card hashed the bare label,
+    // so distinct requests looked like the same approved one).
+    // Prefer the largest card-sized ancestor (<=2000); only when
+    // every ancestor is longer use the smallest long one's head+tail.
+    if (t.length >= 30 && t.length <= 2000 && t.length > bestRawLen) {
+      best = t; bestRawLen = t.length;
+    } else if (t.length > 2000 && (!longBest || t.length < longRawLen)) {
+      longBest = t.slice(0, 1000) + ' ' + t.slice(-1000); longRawLen = t.length;
+    }
+    if (t.length > 4000) break;
   }
+  if (!best && longBest) { best = longBest; bestRawLen = longRawLen; }
   const core = (best || label || '')
     .toLowerCase()
     .replace(/allowed|declined|review|approve|decline|allow|just now|\d+\s*(m|min|h|hr|s|sec)\s*ago|a task needs/g, ' ')
@@ -152,7 +163,7 @@ function fingerprintOf(el, label) {
     .trim();
   let h = 5381;
   for (let i = 0; i < core.length; i++) h = (((h << 5) + h) + core.charCodeAt(i)) >>> 0;
-  return h.toString(36) + ':' + core.length;
+  return h.toString(36) + ':' + core.length + ':' + bestRawLen;
 }
 
 // Scan one root (document, shadow root or iframe document) for a matching

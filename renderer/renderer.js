@@ -144,7 +144,11 @@ const listEl = $('accountList'), gridEl = $('grid'), statusEl = $('status'),
 
 function nameFor(id) { const a = state.accounts.find(x => x.id === id); return a ? a.name : `Muse ${id}`; }
 function baseNameFor(id) { const a = state.accounts.find(x => x.id === id); return (a && a.baseName) || `Muse ${id}`; }
-function colorForId(id) { const a = state.accounts.find(x => x.id === id); return a ? a.color : colorFor(id); }
+function colorForId(id) { const a = state.accounts.find(x => x.id === id); return safeColor(a ? a.color : null, id); }
+// v1.0.76: account names/colors reach innerHTML — escape names and
+// whitelist #rrggbb colors so neither can inject markup/CSS.
+function escHtml(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+function safeColor(color, id) { return /^#[0-9a-fA-F]{6}$/.test(String(color || '')) ? String(color).toLowerCase() : colorFor(id || 1); }
 function visibleIds() { const n = Math.min(5, Math.max(1, state.layout || 4)); return n === 1 ? [state.focusedId] : state.priorityOrder.slice(0, n); } // v1.0.50 owner chooses 1-5 shown
 function colsFor(n) { return n === 1 ? 'cols-1' : n === 2 ? 'cols-2x1' : n === 3 ? 'cols-3x1' : n === 4 ? 'cols-2' : 'cols-3'; }
 function aaCount() { return state.alwaysAllow.length; }
@@ -225,8 +229,8 @@ function renderSidebar() {
     d.className = 'acc' + (id === state.focusedId ? ' active' : '') + (need ? ' needs-allow' : '') + (hiddenAa ? ' hidden-aa' : '') + (compact ? ' compact' : '');
     d.dataset.accountId = String(id);
     d.draggable = true;
-    d.innerHTML = `<div class="acc-line1"><span class="dot" style="background:${a.color}"></span>
-      <span class="nm">${a.name}${a.name !== baseNameFor(id) ? ` <small class="base-name">${baseNameFor(id)}</small>` : ''}${state.starred.includes(id) ? ' ★' : ''}</span>
+    d.innerHTML = `<div class="acc-line1"><span class="dot" style="background:${safeColor(a.color, id)}"></span>
+      <span class="nm">${escHtml(a.name)}${a.name !== baseNameFor(id) ? ` <small class="base-name">${escHtml(baseNameFor(id))}</small>` : ''}${state.starred.includes(id) ? ' ★' : ''}</span>
       <span class="st">${need ? 'Allow!' : hiddenAa ? 'Hidden · auto-checks' : shownIds.includes(id) ? 'Shown' : aa ? 'Always Allow ON' : 'Sleeping'}</span></div>
       <div class="acc-line2">
       <label class="aa-wrap" title="Always Allow — auto-click Allow after delay"><input type="checkbox" class="aa-check" ${aa ? 'checked' : ''} /><span class="aa-label">${compact ? '' : 'Always Allow'}</span></label>
@@ -306,7 +310,7 @@ function renderGrid() {
     const tEl = document.createElement('div');
     tEl.className = 'tile' + (need ? ' needs-allow' : '');
     tEl.dataset.tileId = String(id);
-    tEl.innerHTML = `<div class="tile-head"><span class="dot" style="background:${colorForId(id)}"></span><b>${nameFor(id)}${nameFor(id) !== baseNameFor(id) ? ` <small class="base-name">${baseNameFor(id)}</small>` : ''}</b>
+    tEl.innerHTML = `<div class="tile-head"><span class="dot" style="background:${colorForId(id)}"></span><b>${escHtml(nameFor(id))}${nameFor(id) !== baseNameFor(id) ? ` <small class="base-name">${escHtml(baseNameFor(id))}</small>` : ''}</b>
       <span class="tile-status ${vl.status}" title="${vl.status === 'failed' ? (vl.error || '').replace(/"/g, '&quot;') : ''}">${tileStatusText(vl)}</span>
       <span>${cd !== undefined ? `Auto-allow in ${cd}s… ` : state.noButton && state.noButton[id] ? (state.noButton[id].message || 'No Allow button found — reply in the chat') : need ? 'Allow needed — approve it' : 'muse.ai — separate login'}</span>
       ${cd !== undefined ? '<button data-act="cancel">Cancel auto-allow</button>' : need ? '<button data-act="approve" class="approve">Approve</button>' : ''}

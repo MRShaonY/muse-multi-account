@@ -68,6 +68,54 @@ function sanitizeLogLines(lines, secrets) {
     .filter((l) => l.trim().length > 0);
 }
 
+
+// v1.0.76 STRUCTURED-ONLY upload: raw log lines are free-form (names,
+// labels, paths, error text) and this doc is readable without login,
+// so free-form text must never ride along. A line survives only as:
+// timestamp + [tag] + Muse N + allowlisted key=value tokens whose
+// values are short enum/number/coarse-path shaped. Everything else
+// (quoted labels, names, URLs, prose) is dropped, not redacted.
+const STRUCTURED_KEYS = new Set([
+  'strategy','messages','connected','reason','thread','fetch','attempts',
+  'composer','container','blocks','stored','guard','links','method','result',
+  'finalPath','navButtons','navVisible','routesTried','routeHit','domTotal',
+  'domButtons','domAnchors','domFrames','domShadow','bodyTextLen','readyState',
+  'hostClass','profile','durationMs','nextDue','tier','live','sleeping','saved',
+  'shown','hidden','version','status','count','total','ok','value','top',
+  'demoted','changed','extracted','assistant','signIn','ax','pathClass',
+  'overlay','clicks','place','delay','left','code','kind','source','why',
+]);
+function structuredLogLine(line) {
+  const s = String(line == null ? '' : line);
+  const m = s.match(/^(\d{4}-\d{2}-\d{2}T[0-9:.]+Z)\s+\[([a-z0-9-]{2,32})\](?:\s+Muse (\d+):)?\s*(.*)$/);
+  if (!m) return null;
+  const [, at, tag, claudeId, rest] = m;
+  const tokens = [];
+  for (const tok of String(rest || '').split(/\s+/)) {
+    const kv = tok.match(/^([A-Za-z][A-Za-z0-9]*)=(.+)$/);
+    if (!kv || !STRUCTURED_KEYS.has(kv[1])) continue;
+    let v = kv[2].replace(/[,;]+$/, '');
+    if (v.length > 120) continue;
+    // enum/number/coarse-path/JSON-counts shapes only; no @, no quotes
+    // with words, no free text.
+    if (!/^[A-Za-z0-9._:\/+{}[\],-]+$/.test(v)) continue;
+    if (/@/.test(v)) continue;
+    tokens.push(kv[1] + '=' + v);
+    if (tokens.length >= 24) break;
+  }
+  return at + ' [' + tag + ']' + (claudeId ? ' Muse ' + claudeId + ':' : '')
+    + (tokens.length ? ' ' + tokens.join(' ') : '');
+}
+function structuredLogLines(lines) {
+  return (Array.isArray(lines) ? lines : []).slice(-MAX_LINES)
+    .map(structuredLogLine).filter(Boolean);
+}
+function structuredLabel(label, id) {
+  const s = String(label || '');
+  if (/^Muse \d+$/.test(s)) return s;
+  return id ? 'Muse ' + id : '';
+}
+
 // Change-only uploads: hash of exactly what would be sent (lines +
 // version + event summary when supplied), so an unchanged document is
 // never re-written, while new event counters still flush on the
@@ -93,29 +141,53 @@ function sanitizeRecentEvents(entries, secrets) {
     if (!at || !type) return null;
     return {
       at,
-      account: e.account == null ? null
-        : sanitizeLogLine(String(e.account).slice(0, 60), secrets),
+      // v1.0.76: account label only as Muse N; detail only when it is
+      // a short enum/number token (no free-form text).
+      account: e.account == null ? null : structuredLabel(e.account, null) || null,
       type,
-      detail: sanitizeLogLine(String(e.detail || '').slice(0, 40), secrets),
+      detail: /^[A-Za-z0-9._:\/ -]{0,40}$/.test(String(e.detail || ''))
+        && !/@/.test(String(e.detail || '')) ? String(e.detail || '') : '',
     };
   }).filter(Boolean);
 }
 
+
+// Event summary: counts are fixed-shape already, but per-account keys
+// are the owner's tile labels (free-form names). Re-key to Muse N.
+function structuredEventSummary(summary) {
+  if (!summary || typeof summary !== 'object') return null;
+  const out = { ...summary };
+  if (summary.accounts && typeof summary.accounts === 'object') {
+    const accounts = {};
+    let i = 0;
+    for (const [key, account] of Object.entries(summary.accounts)) {
+      i += 1;
+      const idMatch = String(key).match(/#(\d+)\)?$/);
+      const label = structuredLabel(account && account.label, idMatch && idMatch[1])
+        || ('Muse ' + i);
+      accounts[label] = account && typeof account === 'object'
+        ? { ...account, label } : account;
+    }
+    out.accounts = accounts;
+  }
+  return out;
+}
+
 function buildDiagnosticsDoc({ version, uiVersion, platform, lines, eventSummaryToday, recentEvents, ram, tileViews, secrets, now }) {
-  const cleanLines = sanitizeLogLines(lines, secrets);
+  const cleanLines = structuredLogLines(lines); // v1.0.76 no raw lines
   return {
     version: String(version || ''),
     uiVersion: String(uiVersion || ''),
     updatedAt: (now instanceof Date ? now : new Date()).toISOString(),
     platform: String(platform || ''),
     lines: cleanLines,
-    eventSummaryToday: eventSummaryToday || null,
+    eventSummaryToday: structuredEventSummary(eventSummaryToday),
     recentEvents: sanitizeRecentEvents(recentEvents, secrets),
     // v1.0.28 shown-tile native-view state: bounds/visible/attached/
     // crashed + URL host/path only (query/fragment stripped here too).
     tileViews: Array.isArray(tileViews) ? tileViews.slice(0, 8).map(t => ({
       id: Number(t && t.id) || null,
-      label: sanitizeLogLine(String((t && t.label) || '').slice(0, 24), secrets),
+      label: structuredLabel(t && t.label, t && t.id),
       status: ['loaded', 'loading', 'failed', 'sleeping'].includes(t && t.status) ? t.status : 'sleeping',
       bounds: t && t.bounds ? {
         x: Number(t.bounds.x) || 0, y: Number(t.bounds.y) || 0,
@@ -124,7 +196,8 @@ function buildDiagnosticsDoc({ version, uiVersion, platform, lines, eventSummary
       visible: !!(t && t.visible),
       attached: !!(t && t.attached),
       crashed: !!(t && t.crashed),
-      url: sanitizeLogLine(String((t && t.url) || '').split(/[?#]/)[0].slice(0, 120), secrets),
+      // coarse only: scheme+host, never a chat path/id
+      url: (() => { try { const u = new URL(String((t && t.url) || '')); return u.protocol + '//' + u.host + '/'; } catch { return ''; } })(),
       placeholderMs: Math.max(0, Number(t && t.placeholderMs) || 0),
       childIndex: Number.isFinite(t && t.childIndex) ? t.childIndex : -1,
       childrenCount: Math.max(0, Number(t && t.childrenCount) || 0),
@@ -151,7 +224,7 @@ function buildDiagnosticsDoc({ version, uiVersion, platform, lines, eventSummary
       } : null,
       tiles: ram.tiles.slice(0, 12).map(t => ({
         id: Number(t.id) || null,
-        label: sanitizeLogLine(String(t.label || '').slice(0, 24), secrets),
+        label: structuredLabel(t.label, t.id),
         state: ['shown', 'hidden', 'parked'].includes(t.state) ? t.state : 'parked',
         ramMB: Number.isFinite(t.ramMB) ? t.ramMB : null,
         cpu: Number.isFinite(t.cpu) ? t.cpu : null,
@@ -172,6 +245,7 @@ function isImportantLogLine(line) {
 }
 
 module.exports = {
+  structuredLogLine, structuredLogLines, structuredLabel, structuredEventSummary,
   MAX_LINES,
   MAX_RECENT_EVENTS,
   sanitizeRecentEvents,

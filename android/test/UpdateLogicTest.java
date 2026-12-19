@@ -84,6 +84,20 @@ public class UpdateLogicTest {
             && !MainActivity.UpdateLogic.shouldAutoContinueInstall(false, true)
             && !MainActivity.UpdateLogic.shouldAutoContinueInstall(false, false));
 
+        // v1.0.76 pending-install basename guard.
+        ok("pending name exact asset ok",
+            MainActivity.UpdateLogic.isSafePendingName(
+                "Muse-Multi-Mirror-1.0.76-qa.apk", "1.0.76"));
+        ok("pending name traversal refused",
+            !MainActivity.UpdateLogic.isSafePendingName("../evil.apk", "1.0.76")
+            && !MainActivity.UpdateLogic.isSafePendingName(
+                "updates/Muse-Multi-Mirror-1.0.76-qa.apk", "1.0.76")
+            && !MainActivity.UpdateLogic.isSafePendingName(
+                "Muse-Multi-Mirror-1.0.75-qa.apk", "1.0.76")
+            && !MainActivity.UpdateLogic.isSafePendingName(null, "1.0.76"));
+        ok("versionCode 1.0.76 -> 1076",
+            MainActivity.UpdateLogic.versionCodeOf("1.0.76") == 1076);
+
         System.out.println("\n" + pass + " passed, " + fail + " failed");
         if (fail > 0) System.exit(1);
     }
