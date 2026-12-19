@@ -540,7 +540,7 @@ function diagHtml(a){var d=a&&a.historyDiag;if(!d)return '<div class="hint" styl
   +' container='+(d.container?'yes':'no')+' path='+escHtml(d.path||'')
   +' needsLogin='+(d.needsLogin?'yes':'no')+' signIn='+(Number(d.signInButtons)||0)
   +(d.axUsed?' ax=yes':'')+(d.recentGuard?' recentGuard='+escHtml(d.recentGuard):'')
-  +(d.recentAttempt?' recentAttempt links='+(Number(d.recentAttempt.links)||0)+' method='+escHtml(d.recentAttempt.method||'none')+' navButtons='+(Number(d.recentAttempt.navButtons)||0)+' navLabels='+escHtml((d.recentAttempt.navLabels||[]).join(','))+' routesTried='+(Number(d.recentAttempt.routesTried)||0)+(d.recentAttempt.routeHit?' routeHit='+escHtml(d.recentAttempt.routeHit):''):'')
+  +(d.recentAttempt?' recentAttempt links='+(Number(d.recentAttempt.links)||0)+' method='+escHtml(d.recentAttempt.method||'none')+' navButtons='+(Number(d.recentAttempt.navButtons)||0)+' navLabels='+escHtml((d.recentAttempt.navLabels||[]).join(','))+' routesTried='+(Number(d.recentAttempt.routesTried)||0)+(d.recentAttempt.routeHit?' routeHit='+escHtml(d.recentAttempt.routeHit):'')+' navVisible='+(Number(d.recentAttempt.navVisible)||0)+' domTotal='+(Number(d.recentAttempt.domTotal)||0)+' domButtons='+(Number(d.recentAttempt.domButtons)||0)+' domAnchors='+(Number(d.recentAttempt.domAnchors)||0)+' domFrames='+(Number(d.recentAttempt.domFrames)||0)+' domShadow='+(Number(d.recentAttempt.domShadow)||0)+' bodyTextLen='+(Number(d.recentAttempt.bodyTextLen)||0)+' readyState='+escHtml(d.recentAttempt.readyState||'')+' hostClass='+escHtml(d.recentAttempt.hostClass||''):'')
   +(d.recentResult?' recentResult='+escHtml(d.recentResult.result||'')+' finalPath='+escHtml(d.recentResult.finalPath||''):'')
   +'<br>'+escHtml(counts)+'</div>';}
 function renderControls(s){var g=document.getElementById('controlsList');var html='';
@@ -943,6 +943,15 @@ function createMirror(actions, version, opts = {}) {
               .map(v => String(v || '').toLowerCase()).filter(v => ['chat','chats','feed','ideas','goals','library','more','menu','activity','history','search','new chat','approvals','side chats','recent','conversations','home','settings','profile','hamburger'].includes(v)).slice(0, 20),
             routesTried: Math.max(0, Math.min(99, Number(a.historyDiag.recentAttempt.routesTried) || 0)),
             routeHit: ['/chats','/chat','/history','/activity','/conversations','/threads','/side-chats'].includes(a.historyDiag.recentAttempt.routeHit) ? a.historyDiag.recentAttempt.routeHit : null,
+            navVisible: Math.max(0, Math.min(999, Number(a.historyDiag.recentAttempt.navVisible) || 0)),
+            domTotal: Math.max(0, Math.min(999999, Number(a.historyDiag.recentAttempt.domTotal) || 0)),
+            domButtons: Math.max(0, Math.min(9999, Number(a.historyDiag.recentAttempt.domButtons) || 0)),
+            domAnchors: Math.max(0, Math.min(9999, Number(a.historyDiag.recentAttempt.domAnchors) || 0)),
+            domFrames: Math.max(0, Math.min(999, Number(a.historyDiag.recentAttempt.domFrames) || 0)),
+            domShadow: Math.max(0, Math.min(9999, Number(a.historyDiag.recentAttempt.domShadow) || 0)),
+            bodyTextLen: Math.max(0, Math.min(9999999, Number(a.historyDiag.recentAttempt.bodyTextLen) || 0)),
+            readyState: ['loading','interactive','complete',''].includes(a.historyDiag.recentAttempt.readyState) ? a.historyDiag.recentAttempt.readyState : '',
+            hostClass: ['muse','muse-sub','other','blank'].includes(a.historyDiag.recentAttempt.hostClass) ? a.historyDiag.recentAttempt.hostClass : 'other',
           } : null,
           recentResult: a.historyDiag.recentResult && typeof a.historyDiag.recentResult === 'object' ? {
             result: ['navigated','still-home','no-links','error']

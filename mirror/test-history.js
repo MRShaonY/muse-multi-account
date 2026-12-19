@@ -1464,6 +1464,55 @@ const mainWrap = kids => el('main', {}, kids);
     ok('v70 companion allowlists nav labels/routes/methods',
       comp70.includes("'route+nav'") && comp70.includes("'/side-chats'") && comp70.includes("'hamburger'"));
   }
+
+  // v1.0.71 navButtons0 links0 composer yes path=/: visibility filter
+  // dropped every button in parked tile; scan-root + dom diag.
+  {
+    const H = require('../history');
+    const run71 = (rootChildren, script) => {
+      const body = el('body', {}, rootChildren);
+      const document = el('html', {}, [body]);
+      document.body = body; document.documentElement = document; document.readyState = 'complete';
+      body.childNodes = body.children; document.childNodes = document.children;
+      const sandbox = { document, location: { pathname: '/', hostname: 'muse.ai', origin: 'https://muse.ai', href: 'https://muse.ai/' }, console, URL, setTimeout };
+      vm.createContext(sandbox);
+      return vm.runInContext(script, sandbox);
+    };
+    // zero-rect buttons (parked/offscreen) + composer, no visible rects
+    const kids71 = [el('button', {}, [], 'More'), el('button', {}, [], 'Chat'),
+      el('a', { href: '/feed' }, [], 'Feed'), el('textarea', {}, [], ''),
+      el('button', {}, [], 'Canary Person secret')];
+    const scan71 = run71(kids71, H.recentScanScript());
+    ok('v71 zero-rect nav buttons counted, visible=0, labels allowlisted',
+      scan71.nav.buttons >= 4 && scan71.nav.visible === 0
+      && scan71.nav.labels.includes('more') && scan71.nav.labels.includes('chat')
+      && !JSON.stringify(scan71.nav).includes('Canary'), JSON.stringify(scan71.nav));
+    ok('v71 dom diag counts + readyState + hostClass, no text',
+      scan71.dom.domTotal >= 6 && scan71.dom.domButtons >= 3 && scan71.dom.domAnchors === 1
+      && scan71.dom.domFrames === 0 && scan71.dom.bodyTextLen > 0
+      && scan71.dom.readyState === 'complete' && scan71.dom.hostClass === 'muse'
+      && !JSON.stringify(scan71.dom).includes('Canary'), JSON.stringify(scan71.dom));
+    const more71 = run71(kids71, H.recentNavScript('more', false));
+    ok('v71 More opener found despite zero rects', more71.found && more71.label === 'more' && !!more71.dom, JSON.stringify(more71));
+    const st71 = new HistoryStore();
+    const snap71 = st71.update('muse-71', { strategy:'none', counts:{}, messages:[], path:'/', threadKey:'main',
+      connected:false, reason:'history-not-loaded', hasComposer:true, hasChatContainer:true, recentGuard:'home-new-chat',
+      recentAttempt:{links:0,method:'none',navButtons:4,navLabels:['more','Canary Person'],routesTried:7,routeHit:null,
+        navVisible:0,domTotal:123,domButtons:9,domAnchors:3,domFrames:1,domShadow:2,bodyTextLen:4567,readyState:'complete',hostClass:'muse'},
+      recentResult:{result:'no-links',finalPath:'/'} });
+    ok('v71 store diag dom counts-only canary dropped',
+      snap71.diag.recentAttempt.domTotal===123 && snap71.diag.recentAttempt.bodyTextLen===4567
+      && snap71.diag.recentAttempt.hostClass==='muse' && !JSON.stringify(snap71.diag).includes('Canary'),
+      JSON.stringify(snap71.diag.recentAttempt));
+    const main71 = require('fs').readFileSync(require('path').join(__dirname,'..','main.js'),'utf8');
+    const comp71 = require('fs').readFileSync(require('path').join(__dirname,'..','companion.js'),'utf8');
+    ok('v71 main+companion dom diag wiring/allowlists',
+      main71.includes('domTotal=${opened.diag.domTotal}') && comp71.includes('domTotal=')
+      && comp71.includes("'muse-sub'") && comp71.includes('bodyTextLen'));
+    const page71 = (await req('/mirror')).text;
+    const diagSeg71 = page71.slice(page71.indexOf('function diagHtml'), page71.indexOf('function renderControls'));
+    ok('v71 Controls renders dom diag', diagSeg71.includes('domTotal=') && diagSeg71.includes('hostClass=') && diagSeg71.includes('readyState='));
+  }
   srv.close();
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);

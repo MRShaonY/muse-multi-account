@@ -1480,7 +1480,7 @@ class HistoryStore {
         extraction.recentAttempt || extraction.recentResult
           ? { ...(extraction.recentAttempt || {}), ...(extraction.recentResult || {}) }
           : null) || e.lastRecent || null)
-        ? { links: e.lastRecent.links, method: e.lastRecent.method, navButtons: e.lastRecent.navButtons, navLabels: e.lastRecent.navLabels, routesTried: e.lastRecent.routesTried, routeHit: e.lastRecent.routeHit } : null,
+        ? { links: e.lastRecent.links, method: e.lastRecent.method, navButtons: e.lastRecent.navButtons, navLabels: e.lastRecent.navLabels, routesTried: e.lastRecent.routesTried, routeHit: e.lastRecent.routeHit, navVisible: e.lastRecent.navVisible, domTotal: e.lastRecent.domTotal, domButtons: e.lastRecent.domButtons, domAnchors: e.lastRecent.domAnchors, domFrames: e.lastRecent.domFrames, domShadow: e.lastRecent.domShadow, bodyTextLen: e.lastRecent.bodyTextLen, readyState: e.lastRecent.readyState, hostClass: e.lastRecent.hostClass } : null,
       recentResult: e.lastRecent
         ? { result: e.lastRecent.result, finalPath: e.lastRecent.finalPath } : null,
       signInButtons: extraction.signInButtons || 0,
@@ -1875,6 +1875,15 @@ function normalizeRecentDiag(raw) {
     navLabels: normalizeNavLabels(raw.navLabels),
     routesTried: Math.max(0, Math.min(99, Number(raw.routesTried) || 0)),
     routeHit: RECENT_ROUTES.includes(raw.routeHit) ? raw.routeHit : null,
+    navVisible: Math.max(0, Math.min(999, Number(raw.navVisible) || 0)),
+    domTotal: Math.max(0, Math.min(999999, Number(raw.domTotal) || 0)),
+    domButtons: Math.max(0, Math.min(9999, Number(raw.domButtons) || 0)),
+    domAnchors: Math.max(0, Math.min(9999, Number(raw.domAnchors) || 0)),
+    domFrames: Math.max(0, Math.min(999, Number(raw.domFrames) || 0)),
+    domShadow: Math.max(0, Math.min(9999, Number(raw.domShadow) || 0)),
+    bodyTextLen: Math.max(0, Math.min(9999999, Number(raw.bodyTextLen) || 0)),
+    readyState: ['loading','interactive','complete',''].includes(raw.readyState) ? raw.readyState : '',
+    hostClass: ['muse','muse-sub','other','blank'].includes(raw.hostClass) ? raw.hostClass : 'other',
   };
 }
 const RECENT_BAD_SEG = /^(new|home|settings|login|signin|sign-in|auth|feed|goals|library|ideas|profile|account|help|upgrade|search|history|chats|conversations|threads|chat|conversation|thread)$/i;
@@ -1926,8 +1935,52 @@ function recentScanCore() {
         } catch (e) {}
       }
     }
+    // v1.0.71 scan-root fix: live diag navButtons=0 links=0 while
+    // composer=yes — scan from documentElement AND walk childNodes
+    // recursively as fallback (querySelectorAll('*') on the document
+    // can miss in parked/occluded views; childNodes always walks).
     scan(document, 0);
+    try { if (document.documentElement) scan(document.documentElement, 0); } catch (e) {}
+    try { if (document.body) scan(document.body, 0); } catch (e) {}
+    (function walk(n, depth) {
+      if (!n || depth > 40) return;
+      var kids = [];
+      try { kids = Array.prototype.slice.call(n.childNodes || n.children || []); } catch (e) {}
+      for (var i = 0; i < kids.length; i++) {
+        var el = kids[i];
+        if (el && el.tagName) {
+          if (seen.indexOf(el) < 0) { seen.push(el); out.push(el); }
+          try { if (el.shadowRoot) walk(el.shadowRoot, depth + 1); } catch (e) {}
+          try {
+            if (String(el.tagName).toLowerCase() === 'iframe' && el.contentDocument) walk(el.contentDocument, depth + 1);
+          } catch (e) {}
+        }
+        walk(el, depth + 1);
+      }
+    })(document, 0);
     return out;
+  }
+  function domDiag() {
+    var els = deepAll(), btns = 0, anchors = 0, frames = 0, shadow = 0;
+    for (var i = 0; i < els.length; i++) {
+      var tg = tagOf(els[i]), role = attr(els[i], 'role').toLowerCase();
+      if (tg === 'button' || role === 'button' || tg === 'input') btns++;
+      if (tg === 'a') anchors++;
+      if (tg === 'iframe') frames++;
+      try { if (els[i].shadowRoot) shadow++; } catch (e) {}
+    }
+    var bt = 0;
+    try { bt = String((document.body && document.body.textContent) || '').length; } catch (e) {}
+    var host = '';
+    try { host = String((location && location.hostname) || ''); } catch (e) {}
+    return {
+      domTotal: els.length, domButtons: btns, domAnchors: anchors,
+      domFrames: frames, domShadow: shadow, bodyTextLen: bt,
+      readyState: ['loading','interactive','complete'].indexOf(String(document.readyState || '')) >= 0
+        ? String(document.readyState) : '',
+      hostClass: !host ? 'blank' : host === 'muse.ai' ? 'muse'
+        : /\.muse\.ai$/.test(host) ? 'muse-sub' : 'other',
+    };
   }
   function attr(el, n) {
     try { var v = el.getAttribute ? el.getAttribute(n) : null; return v == null ? '' : String(v); }
@@ -2086,17 +2139,21 @@ function recentScanCore() {
     for (var i=0;i<els.length;i++) {
       var el=els[i], tg=tagOf(el), role=attr(el,'role').toLowerCase();
       if (!(tg==='button'||tg==='a'||role==='button'||role==='link'||role==='tab'||role==='menuitem')) continue;
-      if (!isVisible(el)) continue;
+      // v1.0.71: do NOT filter by visibility — parked/offscreen tiles
+      // report 0-size rects for every button (live navButtons=0 with
+      // composer=yes). Count all, prefer visible for openers, DOM
+      // click fallback when geometry is unusable.
       var lab=navLabelOf(el), c=centre(el), r=rectOf(el);
-      out.push({el:el,label:lab,x:c.x,y:c.y,left:r?r.left:9999,top:r?r.top:9999,width:r?r.width:0,height:r?r.height:0,
+      out.push({el:el,label:lab,x:c.x,y:c.y,visible:isVisible(el),left:r?r.left:9999,top:r?r.top:9999,width:r?r.width:0,height:r?r.height:0,
         expanded:attr(el,'aria-expanded'), haspopup:attr(el,'aria-haspopup')});
     }
+    out.sort(function(a,b){ return (a.visible?0:1)-(b.visible?0:1); });
     return out;
   }
   function navDiag() {
     var btns=navButtons(), labels=[];
     btns.forEach(function(b){ if(b.label&&labels.indexOf(b.label)<0)labels.push(b.label); });
-    return { buttons: btns.length, labels: labels.slice(0,20) };
+    return { buttons: btns.length, visible: btns.filter(function(b){return b.visible;}).length, labels: labels.slice(0,20) };
   }
   function navOpener(kind) {
     var btns=navButtons(), i, b;
@@ -2124,6 +2181,7 @@ function recentScanScript() {
     }),
     sidebar: side ? { visible: !!side.visible, x: side.x, y: side.y } : null,
     nav: navDiag(),
+    dom: domDiag(),
   };
 })()`;
 }
@@ -2147,13 +2205,13 @@ function recentNavScript(kind, doClick) {
   return `(() => { ${recentScanCore()}
   var side = navOpener('${k}');
   var diag = navDiag();
-  if (!side) return { found: false, clicked: false, x: null, y: null, label: '', nav: diag };
+  if (!side) return { found: false, clicked: false, x: null, y: null, label: '', nav: diag, dom: domDiag() };
   var clicked = false;
   if (${doClick ? 'true' : 'false'}) {
     try { if (side.el.scrollIntoView) side.el.scrollIntoView({ block: 'center' }); } catch (e) {}
     try { side.el.click(); clicked = true; } catch (e) {}
   }
-  return { found: true, clicked: clicked, x: side.x, y: side.y, label: side.label || '', nav: diag };
+  return { found: true, clicked: clicked, x: side.x, y: side.y, label: side.label || '', nav: diag, dom: domDiag() };
 })()`;
 }
 // Re-find candidate #ord (same scan/sort as recentScanScript),

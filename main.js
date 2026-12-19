@@ -8422,7 +8422,7 @@ async function extractHistory(id, { wake = false, source = 'timer' } = {}) {
 // messages appear. Diag is counts/method/result/coarse-path ONLY;
 // candidate hrefs never enter logs or diag.
 async function openRecentChat(id, view, norm, scoreOf) {
-  const diag = { links: 0, method: 'none', result: 'no-links', finalPath: '/', navButtons: 0, navLabels: [], routesTried: 0, routeHit: null };
+  const diag = { links: 0, method: 'none', result: 'no-links', finalPath: '/', navButtons: 0, navLabels: [], routesTried: 0, routeHit: null, navVisible: 0, domTotal: 0, domButtons: 0, domAnchors: 0, domFrames: 0, domShadow: 0, bodyTextLen: 0, readyState: '', hostClass: 'other' };
   let best = norm;
   const tileInFront = () => visibleIds().includes(id) && !!win && win.isVisible() && !win.isMinimized();
   const currentPathClass = () => {
@@ -8451,7 +8451,10 @@ async function openRecentChat(id, view, norm, scoreOf) {
       .filter(l => !l.hadHref || l.href);
     diag.links = Math.max(diag.links, links.length);
     if (raw && raw.nav) { diag.navButtons = Math.max(diag.navButtons, Number(raw.nav.buttons) || 0);
-      diag.navLabels = mirrorHistory.normalizeNavLabels([...(diag.navLabels || []), ...(raw.nav.labels || [])]); }
+      diag.navLabels = mirrorHistory.normalizeNavLabels([...(diag.navLabels || []), ...(raw.nav.labels || [])]); diag.navVisible = Math.max(diag.navVisible, Number(raw.nav.visible) || 0); }
+    if (raw && raw.dom) { for (const k of ['domTotal','domButtons','domAnchors','domFrames','domShadow','bodyTextLen']) diag[k] = Math.max(diag[k], Number(raw.dom[k]) || 0);
+      if (raw.dom.readyState) diag.readyState = raw.dom.readyState;
+      if (raw.dom.hostClass) diag.hostClass = raw.dom.hostClass; }
     return { links, sidebar: raw && raw.sidebar ? raw.sidebar : null };
   };
   const realClick = async (x, y) => {
@@ -8466,7 +8469,8 @@ async function openRecentChat(id, view, norm, scoreOf) {
     const clickOpener = async (kind) => {
       const loc = await view.webContents.executeJavaScript(mirrorHistory.recentNavScript(kind, false));
       if (loc && loc.nav) { diag.navButtons = Math.max(diag.navButtons, Number(loc.nav.buttons) || 0);
-        diag.navLabels = mirrorHistory.normalizeNavLabels([...diag.navLabels, ...(loc.nav.labels || [])]); }
+        diag.navLabels = mirrorHistory.normalizeNavLabels([...diag.navLabels, ...(loc.nav.labels || [])]); diag.navVisible = Math.max(diag.navVisible, Number(loc.nav.visible) || 0); }
+      if (loc && loc.dom) { for (const k of ['domTotal','domButtons','domAnchors','domFrames','domShadow','bodyTextLen']) diag[k] = Math.max(diag[k], Number(loc.dom[k]) || 0); if (loc.dom.readyState) diag.readyState = loc.dom.readyState; if (loc.dom.hostClass) diag.hostClass = loc.dom.hostClass; }
       if (!loc || !loc.found) return false;
       if (loc.x != null && loc.y != null) await realClick(loc.x, loc.y);
       else await view.webContents.executeJavaScript(mirrorHistory.recentNavScript(kind, true));
@@ -8690,10 +8694,10 @@ async function extractHistoryInner(id, { wake = false, source = 'timer' } = {}) 
         // Diag counts/method/result/coarse-path only.
         const opened = await openRecentChat(id, view, norm, scoreOf);
         norm = { ...opened.norm, recentGuard: guard.reason,
-          recentAttempt: { links: opened.diag.links, method: opened.diag.method, navButtons: opened.diag.navButtons, navLabels: opened.diag.navLabels, routesTried: opened.diag.routesTried, routeHit: opened.diag.routeHit },
+          recentAttempt: { links: opened.diag.links, method: opened.diag.method, navButtons: opened.diag.navButtons, navLabels: opened.diag.navLabels, routesTried: opened.diag.routesTried, routeHit: opened.diag.routeHit, navVisible: opened.diag.navVisible, domTotal: opened.diag.domTotal, domButtons: opened.diag.domButtons, domAnchors: opened.diag.domAnchors, domFrames: opened.diag.domFrames, domShadow: opened.diag.domShadow, bodyTextLen: opened.diag.bodyTextLen, readyState: opened.diag.readyState, hostClass: opened.diag.hostClass },
           recentResult: { result: opened.diag.result, finalPath: opened.diag.finalPath } };
         logEvent('mirror-history', id,
-          `Muse ${id} recent-chat guard=${guard.reason} links=${opened.diag.links} method=${opened.diag.method} result=${opened.diag.result} finalPath=${opened.diag.finalPath} navButtons=${opened.diag.navButtons} navLabels=${(opened.diag.navLabels || []).join(',')} routesTried=${opened.diag.routesTried} routeHit=${opened.diag.routeHit || 'none'} messages=${(norm.messages || []).length}`);
+          `Muse ${id} recent-chat guard=${guard.reason} links=${opened.diag.links} method=${opened.diag.method} result=${opened.diag.result} finalPath=${opened.diag.finalPath} navButtons=${opened.diag.navButtons} navLabels=${(opened.diag.navLabels || []).join(',')} routesTried=${opened.diag.routesTried} routeHit=${opened.diag.routeHit || 'none'} navVisible=${opened.diag.navVisible} domTotal=${opened.diag.domTotal} domButtons=${opened.diag.domButtons} domAnchors=${opened.diag.domAnchors} domFrames=${opened.diag.domFrames} domShadow=${opened.diag.domShadow} bodyTextLen=${opened.diag.bodyTextLen} readyState=${opened.diag.readyState || 'none'} hostClass=${opened.diag.hostClass} messages=${(norm.messages || []).length}`);
       } else {
         logEvent('mirror-history', id, `Muse ${id} recent-chat fallback skipped (guard=${guard.reason})`);
       }
