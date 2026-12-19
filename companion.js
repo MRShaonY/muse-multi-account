@@ -528,6 +528,19 @@ function renderChat(s){var a=selectedAccount();var title=document.getElementById
  var b=document.getElementById('sendBtn');b.disabled=needsLogin;
  b.textContent=needsLogin?t('loginHere'):t('sendToName')+a.name;
  if(needsLogin)b.onclick=function(){openRemoteLogin(selectedProfile);};else b.onclick=function(){sendCmd('message');};}
+/* v1.0.67 history diagnostics in Controls: counts/flags ONLY
+   (strategy, per-strategy counts, blocks, composer/container,
+   coarse path, extracted/assistant, AX + recent-chat guard).
+   No message text, names or URLs ever render here. */
+function diagHtml(a){var d=a&&a.historyDiag;if(!d)return '<div class="hint" style="margin-top:6px">History diag: not read yet</div>';
+ var counts=Object.keys(d.counts||{}).map(function(k){return k+'='+(Number(d.counts[k])||0);}).join(' ');
+ return '<div class="hint" style="margin-top:6px;word-break:break-word">History diag: strategy='+escHtml(d.strategy||'none')
+  +' extracted='+(Number(d.extracted)||0)+' assistant='+(Number(d.assistant)||0)
+  +' blocks='+(Number(d.blocks)||0)+' composer='+(d.composer?'yes':'no')
+  +' container='+(d.container?'yes':'no')+' path='+escHtml(d.path||'')
+  +' needsLogin='+(d.needsLogin?'yes':'no')+' signIn='+(Number(d.signInButtons)||0)
+  +(d.axUsed?' ax=yes':'')+(d.recentGuard?' recentGuard='+escHtml(d.recentGuard):'')
+  +'<br>'+escHtml(counts)+'</div>';}
 function renderControls(s){var g=document.getElementById('controlsList');var html='';
  var eng=s.engine||{};var lowH=eng.lowTierHours||3;
  html+='<div class="ctrlRow"><div class="row"><b>Engine on laptop</b><span class="'+(s.autoApprovePaused?'off':'on')+'">'
@@ -553,7 +566,7 @@ function renderControls(s){var g=document.getElementById('controlsList');var htm
    +'</div><div class="row" style="margin-top:6px"><span class="hint">Tier:</span>'
    +['auto','active','low'].map(function(tr){return '<button class="'+(a.tier===tr?'small':'ghost small')+'" data-tier="'+escHtml(pid)+':'+tr+'" '+(pend?'disabled':'')+'>'
      +(tr==='auto'?'Auto-approve':tr==='active'?'Active':'Low')+'</button>';}).join('')
-   +'</div></div>';});
+   +'</div>'+diagHtml(a)+'</div>';});
  g.innerHTML=html;
  function byPid(pid){return (lastState.accounts||[]).find(function(x){return profileIdOf(x)===pid;});}
  g.querySelectorAll('[data-aa]').forEach(function(el){el.onclick=function(){
@@ -899,18 +912,25 @@ function createMirror(actions, version, opts = {}) {
           : (typeof a.historyReason === 'string' && a.historyReason !== 'not-shared'
             ? a.historyReason.slice(0, 40) : 'history-not-loaded'),
         previewStale: shared && !!a.previewStale,
-        // v1.0.66 counts-only history diagnostics (no text/names/URLs)
+        // v1.0.66 counts-only history diagnostics (no text/names/URLs);
+        // v1.0.67 strict allowlists (strategy/count keys/guard reason)
+        // + shown in web Controls so the owner/agent can read WHY an
+        // account has no history without API/log access.
         historyDiag: a.historyDiag && typeof a.historyDiag === 'object' ? {
-          strategy: String(a.historyDiag.strategy || 'none').slice(0, 30),
-          counts: Object.fromEntries(Object.entries(a.historyDiag.counts || {})
-            .slice(0, 10).map(([k, v]) => [String(k).slice(0, 30), Number(v) || 0])),
-          blocks: Number(a.historyDiag.blocks) || 0,
+          strategy: ['data-role','semantic-article','class-bubble','aria-message','prose','repeated-siblings','text-blocks','none']
+            .includes(a.historyDiag.strategy) ? a.historyDiag.strategy : 'none',
+          counts: Object.fromEntries(['data-role','semantic-article','class-bubble','aria-message','prose','repeated-siblings','text-blocks']
+            .map(k => [k, Math.max(0, Math.min(99999, Number((a.historyDiag.counts || {})[k]) || 0))])),
+          blocks: Math.max(0, Math.min(99999, Number(a.historyDiag.blocks) || 0)),
           composer: !!a.historyDiag.composer, container: !!a.historyDiag.container,
           path: ['/', '/chat', '/login', '/other', ''].includes(a.historyDiag.path) ? a.historyDiag.path : '/other',
           needsLogin: !!a.historyDiag.needsLogin,
-          signInButtons: Number(a.historyDiag.signInButtons) || 0,
-          extracted: Number(a.historyDiag.extracted) || 0,
-          assistant: Number(a.historyDiag.assistant) || 0,
+          signInButtons: Math.max(0, Math.min(99, Number(a.historyDiag.signInButtons) || 0)),
+          extracted: Math.max(0, Math.min(99999, Number(a.historyDiag.extracted) || 0)),
+          assistant: Math.max(0, Math.min(99999, Number(a.historyDiag.assistant) || 0)),
+          axUsed: !!a.historyDiag.axUsed,
+          recentGuard: ['home-new-chat','needs-login','assistant-present','conversation-visible','conversation-open','user-thread','tile-visible','busy','other-surface']
+            .includes(a.historyDiag.recentGuard) ? a.historyDiag.recentGuard : null,
         } : null,
         viewStatus: leases.has(profileId) ? 'live'
           : (['live','sleeping','offline','failed'].includes(a.viewStatus) ? a.viewStatus : 'sleeping'),

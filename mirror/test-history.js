@@ -1144,6 +1144,111 @@ const mainWrap = kids => el('main', {}, kids);
     ok('v66 diag counts in snapshot', !!snap.diag && snap.diag.extracted === 2
       && snap.diag.assistant === 1 && snap.diag.composer === true);
   }
+  // v1.0.67: iframe inner chat broad/text + shadow broad + guards + AX
+  // composer-independent + Controls diag rendering.
+  {
+    const { recentChatGuard, axFallbackAllowed, axMessages } = require('../history');
+    const longA = 'iframe assistant answer fixture with a long detailed explanation covering the topic in depth for the owner and more than enough characters to count as prose here today';
+    const mkIframeChat = () => {
+      const innerMain = el('main', {}, [
+        el('div', { class: 'x1a2b' }, [el('p', {}, [], 'iframe question fixture please help')], ''),
+        el('div', { class: 'x3c4d' }, [el('p', {}, [], longA)], ''),
+        el('div', { class: 'x1a2b' }, [el('p', {}, [], 'iframe follow up fixture thanks')], ''),
+        el('div', { class: 'x3c4d' }, [el('p', {}, [], longA + ' second part')], ''),
+      ]);
+      const innerBody = el('body', {}, [innerMain, composer()]);
+      const innerHtml = el('html', {}, [innerBody]);
+      const frame = el('iframe', {}, []);
+      const doc = { documentElement: innerHtml, body: innerBody,
+        defaultView: { frameElement: frame },
+        querySelectorAll: sel => innerHtml.querySelectorAll(sel) };
+      innerHtml.ownerDocument = doc; innerBody.ownerDocument = doc;
+      descendants(innerHtml).forEach(e => { e.ownerDocument = doc; });
+      frame.contentDocument = doc;
+      return frame;
+    };
+    // (1a) iframe chat inside top <main>: broad strategies must see it
+    // (v1.0.66 parentOf stopped at inner <html> -> inMain false -> zero).
+    const nIn = normalizeExtraction(runExtractor([mainWrap([mkIframeChat()])], '/'));
+    ok('v67 iframe inner chat (in main) extracted with assistant',
+      nIn.connected && nIn.messages.some(m => m.role === 'assistant')
+      && nIn.messages.some(m => m.text.includes('iframe question')),
+      nIn.strategy + ' ' + JSON.stringify(nIn.counts) + ' msgs=' + nIn.messages.length);
+    // (1b) iframe chat OUTSIDE top <main> (SPA root sibling): body-scope
+    // re-run on no-assistant must find it.
+    const nOut = normalizeExtraction(runExtractor(
+      [mainWrap([el('div', {}, [], 'top shell fixture')]), mkIframeChat()], '/'));
+    ok('v67 iframe inner chat (outside main) extracted via body re-run',
+      nOut.messages.some(m => m.role === 'assistant')
+      && nOut.messages.some(m => m.text.includes('iframe question')),
+      nOut.strategy + ' ' + JSON.stringify(nOut.counts) + ' msgs=' + nOut.messages.length);
+    // (1c) shadow-root plain turns (no data-role): broad pipeline kidsOf
+    const host2 = el('div', { class: 'hosty' }, []);
+    const sKids = [
+      el('div', { class: 'y1a2b' }, [el('p', {}, [], 'shadow broad question fixture')], ''),
+      el('div', { class: 'y3c4d' }, [el('p', {}, [], longA.replace('iframe', 'shadow'))], ''),
+      el('div', { class: 'y1a2b' }, [el('p', {}, [], 'shadow broad follow up fixture')], ''),
+      el('div', { class: 'y3c4d' }, [el('p', {}, [], longA.replace('iframe', 'shadow') + ' again')], ''),
+    ];
+    const sr = { host: host2, children: sKids,
+      textContent: sKids.map(k => k.textContent).join(' '),
+      querySelectorAll: sel => {
+        const pool = sKids.flatMap(c => [c, ...descendants(c)]);
+        return sel === '*' ? pool : pool.filter(e => matches(e, sel.split(',')[0].trim()));
+      } };
+    sKids.forEach(k => { k.parent = null; k.parentNode = sr; });
+    host2.shadowRoot = sr;
+    const nSh = normalizeExtraction(runExtractor([mainWrap([host2]), composer()], '/'));
+    ok('v67 shadow plain turns extracted with assistant',
+      nSh.messages.some(m => m.role === 'assistant')
+      && nSh.messages.some(m => m.text.includes('shadow broad question')),
+      nSh.strategy + ' ' + JSON.stringify(nSh.counts) + ' msgs=' + nSh.messages.length);
+    // (2) recent-chat guard matrix
+    const home = { path: '/', threadKey: 'main', messages: [], counts: {}, messageBlocks: 0 };
+    ok('v67 guard allows home/new-chat only',
+      recentChatGuard(home, {}).allow === true
+      && recentChatGuard({ ...home, path: '/chat' }, {}).allow === true);
+    ok('v67 guard never hijacks open conversation/thread',
+      recentChatGuard({ ...home, conversationPath: true, path: '/chat' }, {}).reason === 'conversation-open'
+      && recentChatGuard({ ...home, threadKey: 'abc123XYZ' }, {}).allow === false
+      && recentChatGuard({ ...home, messageBlocks: 4, populatedLooking: true }, {}).reason === 'conversation-visible'
+      && recentChatGuard({ ...home, messages: [{ role: 'user', text: 'hi' }] }, {}).allow === false
+      && recentChatGuard({ ...home, counts: { prose: 2 } }, {}).allow === false
+      && recentChatGuard({ ...home, domShape: { mainChars: 4000 } }, {}).allow === false);
+    ok('v67 guard respects user thread / visible tile / other surface / login',
+      recentChatGuard(home, { userThreadKey: 'abc123XYZ' }).reason === 'user-thread'
+      && recentChatGuard(home, { tileVisible: true }).reason === 'tile-visible'
+      && recentChatGuard({ ...home, path: '/other' }, {}).reason === 'other-surface'
+      && recentChatGuard({ ...home, needsLogin: true }, {}).allow === false
+      && recentChatGuard({ ...home, signInButtons: 1 }, {}).allow === false);
+    // (3) AX composer-independent, intro/needs-login still guarded
+    ok('v67 AX allowed without composer recognition',
+      axFallbackAllowed({ hasComposer: false, hasChatContainer: true, messages: [] }) === true
+      && axFallbackAllowed({ hasComposer: false, conversationPath: true, messages: [] }) === true);
+    ok('v67 AX blocked on needs-login/intro, no fake messages',
+      axFallbackAllowed({ needsLogin: true, messages: [] }) === false
+      && axFallbackAllowed({ introHeading: true, signInButtons: 2, messages: [] }) === false
+      && axMessages([
+        { role: 'StaticText', name: 'A guided tour of Muse' },
+        { role: 'StaticText', name: 'Learn more about Muse and everything it can do for you with a very long marketing paragraph that keeps going and going for well over one hundred twenty characters in total length here' },
+      ]).length === 0);
+    // main wiring markers: guard + composer-independent AX
+    ok('v67 main guard + AX wiring',
+      mainSrc.includes('recentChatGuard(norm') && mainSrc.includes('axFallbackAllowed(norm)')
+      && !mainSrc.includes('&& norm.hasComposer) {\n      try {\n        const dbg'));
+    // Controls diag rendering (counts only) in companion page
+    const page67 = (await req('/mirror')).text;
+    const diagSeg = page67.slice(page67.indexOf('function diagHtml'), page67.indexOf('function renderControls'));
+    ok('v67 Controls renders historyDiag counts-only',
+      page67.includes('History diag:') && diagSeg.includes('escHtml(d.strategy')
+      && diagSeg.includes('recentGuard') && !diagSeg.includes('a.name')
+      && !diagSeg.includes('preview'));
+    // diag path coarse-only in store snapshot
+    const st67 = new HistoryStore();
+    const snap67 = st67.update('muse-7', { ...nIn, path: '/chat/secretThreadId123' });
+    ok('v67 diag path never carries thread id',
+      snap67.diag.path === '/other' && !JSON.stringify(snap67.diag).includes('secretThreadId'));
+  }
   srv.close();
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);

@@ -108,14 +108,33 @@ function extractorScript() {
       }
       if (root && root.contains) {
         var containsDeep = function (el) {
+          // v1.0.67: cross BOTH boundaries — shadow host AND same-origin
+          // iframe frameElement. v1.0.66 crossed shadow only, so every
+          // all(el, ...) / in-scope check for an element inside an
+          // iframe stopped at the inner document and broad/text
+          // strategies never saw the inner chat.
           var n = el, hops = 0;
-          while (n && hops++ < 60) {
+          while (n && hops++ < 80) {
             if (n === root) return true;
             if (n.parentElement) { n = n.parentElement; continue; }
+            var nxt = null;
             try {
-              var rn = n.getRootNode && n.getRootNode();
-              n = rn && rn.host ? rn.host : (n.parent || null);
-            } catch (e) { n = n.parent || null; }
+              var pn = n.parentNode || n.parent;
+              if (pn && pn.host) nxt = pn.host;
+              else if (pn && pn.defaultView && pn.defaultView.frameElement) nxt = pn.defaultView.frameElement;
+              else if (pn && pn.tagName) nxt = pn;
+              if (!nxt) {
+                var rn = n.getRootNode && n.getRootNode();
+                if (rn && rn.host) nxt = rn.host;
+                else if (rn && rn.defaultView && rn.defaultView.frameElement) nxt = rn.defaultView.frameElement;
+              }
+              if (!nxt && n.ownerDocument && n.ownerDocument.defaultView
+                  && n.ownerDocument.defaultView.frameElement
+                  && (n === n.ownerDocument.documentElement || n === n.ownerDocument.body)) {
+                nxt = n.ownerDocument.defaultView.frameElement;
+              }
+            } catch (e) {}
+            n = nxt || n.parent || null;
           }
           try { return root.contains(el); } catch (e) { return false; }
         };
@@ -143,6 +162,19 @@ function extractorScript() {
     // whenever innerText is empty (preload-allow v1.0.14 same lesson).
     if (!t.trim()) {
       try { t = String(el.textContent || ''); } catch (e) { t = ''; }
+      // v1.0.67: textContent excludes shadow-root text. A message
+      // bubble that is (or wraps) a shadow host read empty and was
+      // dropped. Append shadow text of el + descendants (only on the
+      // textContent path — innerText already includes shadow text).
+      // Iframe document text is NOT appended to the frame element:
+      // inner blocks are extracted as themselves, never as one blob.
+      try {
+        var hosts = [el].concat(all(el, '*'));
+        for (var hi = 0; hi < hosts.length; hi++) {
+          var sr = hosts[hi] && hosts[hi].shadowRoot;
+          if (sr && sr.textContent) t += '\\n' + String(sr.textContent);
+        }
+      } catch (e) {}
     }
     return t.replace(/\\u00a0/g, ' ').replace(/[ \\t]+\\n/g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim();
   }
@@ -268,8 +300,10 @@ function extractorScript() {
   // message (action lines are stripped); a block whose substance is its
   // buttons, or an approval card, is a control.
   function isScrollContainer(el) {
-    return (el.scrollHeight || 0) > (el.clientHeight || 0) + 50
-      && (el.children || []).length >= 2;
+    var kids = 0;
+    try { kids = (typeof kidsOf === 'function' ? kidsOf(el) : (el.children || [])).length; }
+    catch (e) { kids = (el.children || []).length; }
+    return (el.scrollHeight || 0) > (el.clientHeight || 0) + 50 && kids >= 2;
   }
   function isControlEl(el) {
     var t = String(el.tagName || '').toLowerCase();
@@ -318,6 +352,40 @@ function extractorScript() {
     var i = _ordEls.indexOf(el);
     return i < 0 ? 999999 : i;
   }
+  // v1.0.67: Node.contains does not cross shadow/iframe boundaries;
+  // a wrapper in the top document containing an inner-chat block (or
+  // vice versa) must still count as nested for dedupe/overlap.
+  function containsDeepOf(a, b) {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    try { if (a.contains && a.contains(b)) return true; } catch (e) {}
+    var n = b, hops = 0;
+    while (n && hops++ < 80) {
+      if (n === a) return true;
+      var nxt = null;
+      try {
+        if (n.parentElement) nxt = n.parentElement;
+        else {
+          var pn = n.parentNode || n.parent;
+          if (pn && pn.host) nxt = pn.host;
+          else if (pn && pn.defaultView && pn.defaultView.frameElement) nxt = pn.defaultView.frameElement;
+          else if (pn && pn.tagName) nxt = pn;
+          if (!nxt) {
+            var rn = n.getRootNode && n.getRootNode();
+            if (rn && rn.host) nxt = rn.host;
+            else if (rn && rn.defaultView && rn.defaultView.frameElement) nxt = rn.defaultView.frameElement;
+          }
+          if (!nxt && n.ownerDocument && n.ownerDocument.defaultView
+              && n.ownerDocument.defaultView.frameElement
+              && (n === n.ownerDocument.documentElement || n === n.ownerDocument.body)) {
+            nxt = n.ownerDocument.defaultView.frameElement;
+          }
+        }
+      } catch (e) {}
+      n = nxt || n.parent || null;
+    }
+    return false;
+  }
   function collect(els, roleOf) {
     var out = [], seen = [];
     for (var i = 0; i < els.length; i++) {
@@ -329,8 +397,8 @@ function extractorScript() {
       var nested = false;
       for (var j = seen.length - 1; j >= 0; j--) {
         try {
-          if (seen[j] !== el && seen[j].contains && seen[j].contains(el)) { nested = true; break; }
-          if (seen[j] !== el && el.contains && el.contains(seen[j])) { seen.splice(j, 1); out.splice(j, 1); }
+          if (seen[j] !== el && containsDeepOf(seen[j], el)) { nested = true; break; }
+          if (seen[j] !== el && containsDeepOf(el, seen[j])) { seen.splice(j, 1); out.splice(j, 1); }
         } catch (e) {}
       }
       if (nested) continue;
@@ -356,9 +424,44 @@ function extractorScript() {
   // ---- v1.0.40 broader strategies (real muse.ai DOM missed s1-s3) ----
   function tagOf(el) { return String(el.tagName || '').toLowerCase(); }
   function parentOf(el) {
-    if (el.parentElement || el.parent) return el.parentElement || el.parent;
-    try { var rn = el.getRootNode && el.getRootNode(); return rn && rn.host ? rn.host : null; }
-    catch (e) { return null; }
+    // v1.0.67: cross same-origin iframe boundary via frameElement
+    // (v1.0.66 crossed shadow hosts only). Without this, inMain /
+    // excluded / depth / ancestor-role walks for inner-chat elements
+    // stopped at the inner <html> and broad+text strategies (which
+    // require inMain) could never see an iframe-rendered chat, even
+    // though all() listed its elements.
+    try {
+      if (el.parentElement) return el.parentElement;
+      var pn = el.parentNode || el.parent;
+      if (pn) {
+        if (pn.host) return pn.host; // shadow root
+        if (pn.defaultView && pn.defaultView.frameElement) return pn.defaultView.frameElement;
+        if (pn.tagName) return pn;
+      }
+      var rn = el.getRootNode && el.getRootNode();
+      if (rn && rn.host) return rn.host;
+      if (rn && rn.defaultView && rn.defaultView.frameElement) return rn.defaultView.frameElement;
+      var doc = el.ownerDocument;
+      if (doc && doc.defaultView && doc.defaultView.frameElement
+          && (el === doc.documentElement || el === doc.body)) {
+        return doc.defaultView.frameElement;
+      }
+    } catch (e) {}
+    return el.parent || null;
+  }
+  // Children across boundaries: shadow-root children and iframe-body
+  // children are the host/frame element's conversation children.
+  function kidsOf(el) {
+    try {
+      if (el.shadowRoot && el.shadowRoot.children) {
+        return Array.prototype.slice.call(el.shadowRoot.children);
+      }
+      if (String(el.tagName || '').toLowerCase() === 'iframe'
+          && el.contentDocument && el.contentDocument.body) {
+        return Array.prototype.slice.call(el.contentDocument.body.children || []);
+      }
+    } catch (e) {}
+    return Array.prototype.slice.call(el.children || []);
   }
   function rectOf(el) {
     try { var r = el.getBoundingClientRect && el.getBoundingClientRect();
@@ -640,9 +743,7 @@ function extractorScript() {
     return { el: k, cat: 'plausible', text: text };
   }
   function overlaps(a, b) {
-    try {
-      return a === b || (a.contains && a.contains(b)) || (b.contains && b.contains(a));
-    } catch (e) { return a === b; }
+    return a === b || containsDeepOf(a, b) || containsDeepOf(b, a);
   }
   function candidatePipeline() {
     candidateBlocks = 0; candidateTextChars = 0; parityPartial = null;
@@ -661,7 +762,7 @@ function extractorScript() {
     var groups = [];
     parents.forEach(function (par) {
       if (!inMain(par) || excluded(par) || isControlEl(par)) return;
-      var kids = Array.prototype.slice.call(par.children || []).filter(function (k) {
+      var kids = kidsOf(par).filter(function (k) {
         return !/^(script|style|link|meta|title)$/.test(tagOf(k));
       });
       if (kids.length < 2) return;
@@ -856,7 +957,7 @@ function extractorScript() {
         n = parentOf(n);
       }
       if (inLinkBtn) return;
-      if ((el.children || []).length > 16) return;
+      if (kidsOf(el).length > 16) return;
       var text = cleanText(el);
       if (text.length < 2 || text.length > 8000) return;
       if (t === 'span' && text.length < 40) return;
@@ -870,7 +971,7 @@ function extractorScript() {
       }
       // A container of >=2 wrapper turns is not itself a message
       // (its turns are); a rich-text block of p/li/code children is.
-      var wrapperKids = (el.children || []).filter(function (k) {
+      var wrapperKids = kidsOf(el).filter(function (k) {
         return /^(div|section|article)$/.test(tagOf(k))
           && cleanText(k).length >= 20;
       });
@@ -918,10 +1019,29 @@ function extractorScript() {
   return { s4: s4, s5: s5, s6: s6, s7: s7 };
   }
   var broad = broadStrategies();
-  if (!broad.s4.length && !broad.s5.length && !broad.s6.length && !broad.s7.length
-      && bodyEl !== scopeEl && bodyEl !== document) {
-    scopeEl = bodyEl; // conversation rendered outside <main> at SPA root
-    broad = broadStrategies();
+  // v1.0.67: re-run body-scoped whenever the main-scoped pass found
+  // no ASSISTANT (not only when it found nothing at all) — an inner
+  // iframe/shadow chat outside the first <main> was missed whenever
+  // any top-level block matched. Keep whichever pass is better
+  // (assistant first, then count); never lose the first pass.
+  var broadHasAssistant = function (b) {
+    return [b.s4, b.s5, b.s6, b.s7].some(function (arr) {
+      return arr.some(function (m) { return m.role === 'assistant'; });
+    });
+  };
+  var broadCount = function (b) { return b.s4.length + b.s5.length + b.s6.length + b.s7.length; };
+  if (!broadHasAssistant(broad) && bodyEl !== scopeEl && bodyEl !== document) {
+    var mainScope = scopeEl;
+    scopeEl = bodyEl; // conversation outside <main> / in iframe at SPA root
+    var broad2 = broadStrategies();
+    if (broadHasAssistant(broad2) || broadCount(broad2) > broadCount(broad)) {
+      broad = broad2;
+    } else {
+      scopeEl = mainScope;
+      // parity/candidate counters describe the last run; restore by
+      // re-running the winning scope only when it was not the last.
+      broad = broadStrategies();
+    }
   }
   var s4 = broad.s4, s5 = broad.s5, s6 = broad.s6, s7 = broad.s7;
   // DOM shape diagnostic: allowlisted structural tokens ONLY (v1.0.41).
@@ -955,7 +1075,7 @@ function extractorScript() {
       if (sh > ch + 50 && scroll.length < 6) {
         var stag = tagOf(el);
         scroll.push({ tag: ALLOW_TAGS.indexOf(stag) >= 0 ? stag : 'other',
-          children: (el.children || []).length,
+          children: kidsOf(el).length,
           scrollH: Math.round(sh / 100) * 100, clientH: Math.round(ch / 100) * 100 });
       }
       var d = 0, n = el;
@@ -1347,7 +1467,11 @@ class HistoryStore {
     e.diag = { strategy: extraction.strategy, counts: e.counts,
       blocks: extraction.messageBlocks || 0,
       composer: !!extraction.hasComposer, container: !!extraction.hasChatContainer,
-      path: extraction.path || '', needsLogin: !!extraction.needsLogin,
+      // coarse path class only — a raw /chat/<id> never enters diag
+      path: ['/', '/chat', '/login', '/other', ''].includes(extraction.path)
+        ? extraction.path : '/other',
+      needsLogin: !!extraction.needsLogin,
+      axUsed: !!extraction.axUsed, recentGuard: extraction.recentGuard || null,
       signInButtons: extraction.signInButtons || 0,
       extracted: (extraction.messages || []).length,
       assistant: (extraction.messages || []).filter(m => m.role === 'assistant').length,
@@ -1608,12 +1732,13 @@ class FetchThrottle {
 // short blocks alternate from the first long anchor. Counts only in
 // diagnostics; text itself is the owner's own chat, served as history.
 const AX_DROP = /^(chat|feed|ideas|goals|library|more|message|send|attach|search|settings|new chat|sign in|log in|allow|deny|approve|decline|copy|retry|edit|share|menu|back|close|home|history|activity|profile|account|upgrade|help)$/i;
+const AX_INTRO = /(guided tour|learn more about muse|welcome to muse|meet muse|get to know muse|discover muse)/i;
 function axMessages(nodes) {
   const texts = [];
   for (const n of (Array.isArray(nodes) ? nodes : [])) {
     if (!n || String(n.role || '') !== 'StaticText') continue;
     const t = String(n.name || '').replace(/\s+/g, ' ').trim();
-    if (t.length < 2 || AX_DROP.test(t) || validTimeLabel(t)) continue;
+    if (t.length < 2 || AX_DROP.test(t) || AX_INTRO.test(t) || validTimeLabel(t)) continue;
     if (texts.length && texts[texts.length - 1] === t) continue;
     texts.push(t);
   }
@@ -1637,4 +1762,51 @@ function axMessages(nodes) {
   });
 }
 
-module.exports = { FetchThrottle, extractorScript, normalizeExtraction, dedupeMessages, validTimeLabel, normalizeDomShape, formatDomShape, normalizeParity, formatParity, HistoryStore, messageKey, axMessages, MAX_MESSAGES, MAX_TEXT, REASONS, STRATEGIES, DOM_TAGS, DOM_ROLES, DOM_ARIA_WORDS, DOM_CLASS_WORDS, PARITY_EXCLUDED, PARITY_HEIGHTS };
+// v1.0.67 open-most-recent-chat guard. The v1.0.66 fallback clicked
+// the first conversation link whenever no assistant was extracted —
+// including when the tile already showed an open conversation (SPA
+// root, extraction failing) or another surface, hijacking the tile
+// (and any thread the owner had opened) to a different chat. Allow
+// ONLY a home / new-chat tile with no conversation visible, no
+// user-opened/stored thread to respect, and the tile not in front of
+// the owner. Pure + fixture-tested; main.js supplies the flags.
+function recentChatGuard(norm, opts = {}) {
+  const n = norm && typeof norm === 'object' ? norm : {};
+  const no = reason => ({ allow: false, reason });
+  if (n.needsLogin || n.loginPage) return no('needs-login');
+  if ((n.messages || []).some(m => m && m.role === 'assistant')) return no('assistant-present');
+  if ((n.messages || []).length > 0) return no('conversation-visible');
+  if (n.conversationPath || (n.threadKey && n.threadKey !== 'main')) return no('conversation-open');
+  if (opts.userThreadKey && opts.userThreadKey !== 'main') return no('user-thread');
+  if (opts.tileVisible) return no('tile-visible');
+  if (opts.busy) return no('busy');
+  if ((n.messageBlocks || 0) > 0 || n.populatedLooking) return no('conversation-visible');
+  const counts = n.counts && typeof n.counts === 'object' ? n.counts : {};
+  if (Object.values(counts).some(v => Number(v) > 0)) return no('conversation-visible');
+  const mainChars = n.domShape && Number(n.domShape.mainChars) || 0;
+  if (mainChars > 1500) return no('conversation-visible');
+  if ((n.signInButtons || 0) > 0) return no('needs-login');
+  // Home / new-chat surfaces only: root, bare /chat, or unknown-empty.
+  // Feed/Goals/Library/Settings etc. ('/other') are the owner's
+  // browsing — never click away from them.
+  if (n.path && !['/', '/chat', ''].includes(n.path)) return no('other-surface');
+  return { allow: true, reason: 'home-new-chat' };
+}
+
+// v1.0.67 AX fallback gate: composer-INDEPENDENT (v1.0.66 required
+// hasComposer, so the exact tiles whose composer shape was
+// unrecognised — a leading zero-history suspect — never reached AX).
+// Still needs-login/intro guarded so a logged-out landing/intro can
+// never become fake messages; axMessages itself also requires a
+// long (>=120 char) block before returning anything.
+function axFallbackAllowed(norm) {
+  const n = norm && typeof norm === 'object' ? norm : {};
+  if (n.needsLogin || n.loginPage) return false;
+  if ((n.messages || []).some(m => m && m.role === 'assistant')) return false;
+  if (n.introHeading && !n.conversationPath && !n.hasChatContainer) return false;
+  if ((n.signInButtons || 0) > 0 && !n.hasComposer
+      && !n.conversationPath && !n.hasChatContainer) return false;
+  return true;
+}
+
+module.exports = { recentChatGuard, axFallbackAllowed, FetchThrottle, extractorScript, normalizeExtraction, dedupeMessages, validTimeLabel, normalizeDomShape, formatDomShape, normalizeParity, formatParity, HistoryStore, messageKey, axMessages, MAX_MESSAGES, MAX_TEXT, REASONS, STRATEGIES, DOM_TAGS, DOM_ROLES, DOM_ARIA_WORDS, DOM_CLASS_WORDS, PARITY_EXCLUDED, PARITY_HEIGHTS };

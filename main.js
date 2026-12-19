@@ -8483,28 +8483,41 @@ async function extractHistoryInner(id, { wake = false, source = 'timer' } = {}) 
       if (!views.has(id)) break;
       layoutViews({ push: false }); // re-assert full-size parking
     }
-    // v1.0.66 definitive fallbacks when DOM extraction has no
-    // assistant message: (1) tile may sit on muse.ai home/new-chat —
-    // open the most recent conversation link, re-extract; (2) CDP
-    // accessibility tree StaticText (rendered text even when DOM
-    // selectors/shadow structure defeat the extractor).
-    if (!(norm.messages || []).some(m => m.role === 'assistant') && !norm.needsLogin) {
-      try {
-        const clicked = await view.webContents.executeJavaScript(`(() => {
-          const links = [...document.querySelectorAll('a[href*="/chat/"], a[href*="/c/"], a[href*="thread"]')];
-          const el = links.find(a => a.offsetParent !== null) || links[0];
-          if (!el) return false; el.click(); return true; })()`);
-        if (clicked) {
-          await sleep(2500);
-          const raw2 = await view.webContents.executeJavaScript(mirrorHistory.extractorScript());
-          const read2 = mirrorHistory.normalizeExtraction(raw2);
-          if (scoreOf(read2) > scoreOf(norm)) norm = read2;
-          logEvent('mirror-history', id, `Muse ${id} opened recent chat for history, messages=${(norm.messages || []).length}`);
-        }
-      } catch {}
+    // v1.0.66 fallbacks, v1.0.67 guarded: (1) open-most-recent-chat
+    // ONLY from a home/new-chat tile with no conversation visible,
+    // no user-opened/stored thread, tile not in front of the owner
+    // (v1.0.66 clicked unconditionally and could hijack an open
+    // conversation/thread to a different chat); (2) CDP AX tree,
+    // composer-INDEPENDENT (v1.0.66 gated on hasComposer, excluding
+    // exactly the unrecognised-composer tiles), still needs-login/
+    // intro guarded. Guard verdict is counts-only in historyDiag.
+    if (!(norm.messages || []).some(m => m.role === 'assistant')) {
+      const storedSnap = historyStore.snapshot(pid);
+      const guard = mirrorHistory.recentChatGuard(norm, {
+        userThreadKey: storedSnap.threadKey,
+        tileVisible: visibleIds().includes(id) && !!win && win.isVisible() && !win.isMinimized(),
+        busy: remoteLoginIds.has(id),
+      });
+      norm = { ...norm, recentGuard: guard.reason };
+      if (guard.allow) {
+        try {
+          const clicked = await view.webContents.executeJavaScript(`(() => {
+            const links = [...document.querySelectorAll('a[href*="/chat/"], a[href*="/c/"], a[href*="thread"]')];
+            const el = links.find(a => a.offsetParent !== null) || links[0];
+            if (!el) return false; el.click(); return true; })()`);
+          if (clicked) {
+            await sleep(2500);
+            const raw2 = await view.webContents.executeJavaScript(mirrorHistory.extractorScript());
+            const read2 = mirrorHistory.normalizeExtraction(raw2);
+            if (scoreOf(read2) > scoreOf(norm)) norm = { ...read2, recentGuard: guard.reason };
+            logEvent('mirror-history', id, `Muse ${id} opened recent chat for history (guard=${guard.reason}), messages=${(norm.messages || []).length}`);
+          }
+        } catch {}
+      } else {
+        logEvent('mirror-history', id, `Muse ${id} recent-chat fallback skipped (guard=${guard.reason})`);
+      }
     }
-    if (!(norm.messages || []).some(m => m.role === 'assistant') && !norm.needsLogin
-        && norm.hasComposer) {
+    if (mirrorHistory.axFallbackAllowed(norm)) {
       try {
         const dbg = view.webContents.debugger;
         if (!dbg.isAttached()) dbg.attach('1.3');
@@ -8515,7 +8528,7 @@ async function extractHistoryInner(id, { wake = false, source = 'timer' } = {}) 
         logEvent('mirror-history', id,
           `Muse ${id} ax-fallback nodes=${nodes.length} messages=${msgs.length}`);
         if (msgs.length) {
-          norm = { ...norm, connected: true, reason: null,
+          norm = { ...norm, connected: true, reason: null, axUsed: true,
             strategy: norm.strategy === 'none' ? 'text-blocks' : norm.strategy,
             messages: msgs };
         }

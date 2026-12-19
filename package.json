@@ -2,7 +2,7 @@
   "author": "Mahabubur Rahman Shaon Yuvi",
   "build": {
     "appId": "com.exandata.muse-multi",
-    "copyright": "Copyright \u00a9 2026 Mahabubur Rahman Shaon Yuvi",
+    "copyright": "Copyright © 2026 Mahabubur Rahman Shaon Yuvi",
     "directories": {
       "output": "dist"
     },
@@ -71,7 +71,7 @@
   "dependencies": {
     "electron-updater": "^6.3.0"
   },
-  "description": "Muse Multi v1.0.65 \u2014 simple Windows browser for Muse: many saved accounts, choose 1-5 simultaneous views, web login + WhatsApp-like chat",
+  "description": "Muse Multi v1.0.67 — simple Windows browser for Muse: many saved accounts, choose 1-5 simultaneous views, web login + WhatsApp-like chat",
   "devDependencies": {
     "electron": "^32.0.0",
     "electron-builder": "^25.0.0"
@@ -86,5 +86,5 @@
     "start": "electron .",
     "make-ui-bundle": "node scripts/make-ui-bundle.js"
   },
-  "version": "1.0.66"
+  "version": "1.0.67"
 }
