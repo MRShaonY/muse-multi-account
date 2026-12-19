@@ -1456,7 +1456,7 @@ const mainWrap = kids => el('main', {}, kids);
     const comp70 = require('fs').readFileSync(require('path').join(__dirname,'..','companion.js'),'utf8');
     ok('v70 main hamburger/more/activity/route wiring',
       main70.includes("clickOpener('hamburger')") && main70.includes("clickOpener('more')")
-      && main70.includes("clickOpener('activity')") && main70.includes('RECENT_ROUTES')
+      && (main70.includes("clickOpener('activity')") || main70.includes("tryOpener('activity')")) && main70.includes('RECENT_ROUTES')
       && main70.includes('validateRecentRoute(route, museHomeUrl())'));
     const page70 = (await req('/mirror')).text;
     const diagSeg70 = page70.slice(page70.indexOf('function diagHtml'), page70.indexOf('function renderControls'));
@@ -1512,6 +1512,64 @@ const mainWrap = kids => el('main', {}, kids);
     const page71 = (await req('/mirror')).text;
     const diagSeg71 = page71.slice(page71.indexOf('function diagHtml'), page71.indexOf('function renderControls'));
     ok('v71 Controls renders dom diag', diagSeg71.includes('domTotal=') && diagSeg71.includes('hostClass=') && diagSeg71.includes('readyState='));
+  }
+
+  // v1.0.72 bodyText 90677 dom405 nav labels present links0:
+  // Search/Chat/More click order, new-chat != chat, div candidates,
+  // body-text long segments, clickLog diag.
+  {
+    const H = require('../history');
+    const run72 = (rootChildren, script) => {
+      const body = el('body', {}, rootChildren);
+      const document = el('html', {}, [body]);
+      document.body = body; document.documentElement = document; document.readyState = 'complete';
+      body.childNodes = body.children; document.childNodes = document.children;
+      const sandbox = { document, location: { pathname: '/', hostname: 'muse.ai', origin: 'https://muse.ai', href: 'https://muse.ai/' }, console, URL, setTimeout };
+      vm.createContext(sandbox);
+      return vm.runInContext(script, sandbox);
+    };
+    const kids72 = [el('button', {}, [], 'New chat'), el('button', {}, [], 'Search'),
+      el('button', {}, [], 'Chat'), el('button', {}, [], 'More')];
+    const chat72 = run72(kids72, H.recentNavScript('chat', false));
+    ok('v72 chat opener is Chat not New chat', chat72.found && chat72.label === 'chat', JSON.stringify(chat72));
+    const search72 = run72(kids72, H.recentNavScript('search', false));
+    ok('v72 search opener found', search72.found && search72.label === 'search', JSON.stringify(search72));
+    // search overlay with div entries (tabindex) + uuid href anchor
+    const overlay72 = el('div', { role: 'dialog', class: 'search-overlay' }, [
+      el('div', { tabindex: '0' }, [], 'Recent conversation title one'),
+      el('a', { href: '/abc123def456ghi789' }, [], 'Older chat'),
+    ]);
+    const scan72 = run72([...kids72, overlay72], H.recentScanScript());
+    ok('v72 div/uuid candidates found in search overlay', scan72.links.length >= 2, JSON.stringify(scan72.links));
+    ok('v72 uuid href validated host-side', !!H.validateRecentHref('https://muse.ai/abc123def456ghi789', 'https://muse.ai/')
+      && !H.validateRecentHref('https://evil.example/abc123def456ghi789', 'https://muse.ai/'));
+    const long72 = i => ('Assistant paragraph number ' + i + ' ' + 'word '.repeat(60)).trim();
+    const bt72 = H.bodyTextMessages(['Chat\nSearch\nMore', long72(1), long72(2), long72(3), 'short preview'].join('\n\n'));
+    ok('v72 body-text long segments become assistant messages',
+      bt72.segments === 3 && bt72.messages.length === 3 && bt72.messages.every(m => m.role === 'assistant'),
+      JSON.stringify({ seg: bt72.segments, n: bt72.messages.length }));
+    const btShort = H.bodyTextMessages('Chat\nSearch\nrecent title\nanother preview line');
+    ok('v72 body-text chrome/short yields no fake messages', btShort.messages.length === 0);
+    const st72 = new HistoryStore();
+    const snap72 = st72.update('muse-72', { strategy:'text-blocks', counts:{}, messages: bt72.messages, path:'/', threadKey:'main',
+      connected:true, reason:null, hasComposer:true, hasChatContainer:true, recentGuard:'home-new-chat',
+      recentAttempt:{links:0,method:'body-text',navButtons:9,navLabels:['search','chat','more'],routesTried:7,routeHit:null,
+        navVisible:9,domTotal:405,domButtons:20,domAnchors:2,domFrames:0,domShadow:0,bodyTextLen:90677,readyState:'complete',hostClass:'muse',
+        clickLog:['search:found','search:clicked','search:links0','chat:clicked','more:links0','body:segs3','body:msgs3','Canary Person'],bodySegs:3,bodyMsgs:3},
+      recentResult:{result:'navigated',finalPath:'/'} });
+    ok('v72 store clickLog/body counts-only canary dropped',
+      snap72.diag.recentAttempt.method==='body-text' && snap72.diag.recentAttempt.bodySegs===3
+      && snap72.diag.recentAttempt.clickLog.includes('search:clicked')
+      && !JSON.stringify(snap72.diag).includes('Canary'), JSON.stringify(snap72.diag.recentAttempt));
+    const main72 = require('fs').readFileSync(require('path').join(__dirname,'..','main.js'),'utf8');
+    const comp72 = require('fs').readFileSync(require('path').join(__dirname,'..','companion.js'),'utf8');
+    ok('v72 main search-first + body fallback + companion clickLog wiring',
+      main72.includes("tryOpener('search')") && main72.includes('bodyTextMessages')
+      && main72.includes('clicks=${(opened.diag.clickLog') && comp72.includes('clickLog')
+      && comp72.includes("'body-text'") && comp72.includes('bodySegs='));
+    const page72 = (await req('/mirror')).text;
+    const diagSeg72 = page72.slice(page72.indexOf('function diagHtml'), page72.indexOf('function renderControls'));
+    ok('v72 Controls renders clicks/bodySegs', diagSeg72.includes('clicks=') && diagSeg72.includes('bodySegs='));
   }
   srv.close();
   console.log(`\n${pass} passed, ${fail} failed`);

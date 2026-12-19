@@ -540,7 +540,7 @@ function diagHtml(a){var d=a&&a.historyDiag;if(!d)return '<div class="hint" styl
   +' container='+(d.container?'yes':'no')+' path='+escHtml(d.path||'')
   +' needsLogin='+(d.needsLogin?'yes':'no')+' signIn='+(Number(d.signInButtons)||0)
   +(d.axUsed?' ax=yes':'')+(d.recentGuard?' recentGuard='+escHtml(d.recentGuard):'')
-  +(d.recentAttempt?' recentAttempt links='+(Number(d.recentAttempt.links)||0)+' method='+escHtml(d.recentAttempt.method||'none')+' navButtons='+(Number(d.recentAttempt.navButtons)||0)+' navLabels='+escHtml((d.recentAttempt.navLabels||[]).join(','))+' routesTried='+(Number(d.recentAttempt.routesTried)||0)+(d.recentAttempt.routeHit?' routeHit='+escHtml(d.recentAttempt.routeHit):'')+' navVisible='+(Number(d.recentAttempt.navVisible)||0)+' domTotal='+(Number(d.recentAttempt.domTotal)||0)+' domButtons='+(Number(d.recentAttempt.domButtons)||0)+' domAnchors='+(Number(d.recentAttempt.domAnchors)||0)+' domFrames='+(Number(d.recentAttempt.domFrames)||0)+' domShadow='+(Number(d.recentAttempt.domShadow)||0)+' bodyTextLen='+(Number(d.recentAttempt.bodyTextLen)||0)+' readyState='+escHtml(d.recentAttempt.readyState||'')+' hostClass='+escHtml(d.recentAttempt.hostClass||''):'')
+  +(d.recentAttempt?' recentAttempt links='+(Number(d.recentAttempt.links)||0)+' method='+escHtml(d.recentAttempt.method||'none')+' navButtons='+(Number(d.recentAttempt.navButtons)||0)+' navLabels='+escHtml((d.recentAttempt.navLabels||[]).join(','))+' routesTried='+(Number(d.recentAttempt.routesTried)||0)+(d.recentAttempt.routeHit?' routeHit='+escHtml(d.recentAttempt.routeHit):'')+' navVisible='+(Number(d.recentAttempt.navVisible)||0)+' domTotal='+(Number(d.recentAttempt.domTotal)||0)+' domButtons='+(Number(d.recentAttempt.domButtons)||0)+' domAnchors='+(Number(d.recentAttempt.domAnchors)||0)+' domFrames='+(Number(d.recentAttempt.domFrames)||0)+' domShadow='+(Number(d.recentAttempt.domShadow)||0)+' bodyTextLen='+(Number(d.recentAttempt.bodyTextLen)||0)+' readyState='+escHtml(d.recentAttempt.readyState||'')+' hostClass='+escHtml(d.recentAttempt.hostClass||'')+' clicks='+escHtml((d.recentAttempt.clickLog||[]).join(','))+' bodySegs='+(Number(d.recentAttempt.bodySegs)||0)+' bodyMsgs='+(Number(d.recentAttempt.bodyMsgs)||0):'')
   +(d.recentResult?' recentResult='+escHtml(d.recentResult.result||'')+' finalPath='+escHtml(d.recentResult.finalPath||''):'')
   +'<br>'+escHtml(counts)+'</div>';}
 function renderControls(s){var g=document.getElementById('controlsList');var html='';
@@ -936,7 +936,7 @@ function createMirror(actions, version, opts = {}) {
           // v1.0.69 counts-only recent-open diag, strict allowlists
           recentAttempt: a.historyDiag.recentAttempt && typeof a.historyDiag.recentAttempt === 'object' ? {
             links: Math.max(0, Math.min(999, Number(a.historyDiag.recentAttempt.links) || 0)),
-            method: ['none','nav','click','sidebar+nav','sidebar+click','menu+nav','menu+click','more+nav','more+click','route+nav','route+click','route']
+            method: ['none','nav','click','sidebar+nav','sidebar+click','menu+nav','menu+click','more+nav','more+click','route+nav','route+click','route','search+nav','search+click','chat+nav','chat+click','body-text']
               .includes(a.historyDiag.recentAttempt.method) ? a.historyDiag.recentAttempt.method : 'none',
             navButtons: Math.max(0, Math.min(999, Number(a.historyDiag.recentAttempt.navButtons) || 0)),
             navLabels: (Array.isArray(a.historyDiag.recentAttempt.navLabels) ? a.historyDiag.recentAttempt.navLabels : [])
@@ -952,6 +952,11 @@ function createMirror(actions, version, opts = {}) {
             bodyTextLen: Math.max(0, Math.min(9999999, Number(a.historyDiag.recentAttempt.bodyTextLen) || 0)),
             readyState: ['loading','interactive','complete',''].includes(a.historyDiag.recentAttempt.readyState) ? a.historyDiag.recentAttempt.readyState : '',
             hostClass: ['muse','muse-sub','other','blank'].includes(a.historyDiag.recentAttempt.hostClass) ? a.historyDiag.recentAttempt.hostClass : 'other',
+            clickLog: (Array.isArray(a.historyDiag.recentAttempt.clickLog) ? a.historyDiag.recentAttempt.clickLog : [])
+              .map(v => String(v || ''))
+              .filter(v => /^(search|chat|more|activity|hamburger|sidebar|body):(found|missing|clicked|links\d{1,3}|dom\d{1,6}|segs\d{1,3}|msgs\d{1,3})$/.test(v)).slice(0, 24),
+            bodySegs: Math.max(0, Math.min(999, Number(a.historyDiag.recentAttempt.bodySegs) || 0)),
+            bodyMsgs: Math.max(0, Math.min(999, Number(a.historyDiag.recentAttempt.bodyMsgs) || 0)),
           } : null,
           recentResult: a.historyDiag.recentResult && typeof a.historyDiag.recentResult === 'object' ? {
             result: ['navigated','still-home','no-links','error']

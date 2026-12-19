@@ -8422,7 +8422,7 @@ async function extractHistory(id, { wake = false, source = 'timer' } = {}) {
 // messages appear. Diag is counts/method/result/coarse-path ONLY;
 // candidate hrefs never enter logs or diag.
 async function openRecentChat(id, view, norm, scoreOf) {
-  const diag = { links: 0, method: 'none', result: 'no-links', finalPath: '/', navButtons: 0, navLabels: [], routesTried: 0, routeHit: null, navVisible: 0, domTotal: 0, domButtons: 0, domAnchors: 0, domFrames: 0, domShadow: 0, bodyTextLen: 0, readyState: '', hostClass: 'other' };
+  const diag = { links: 0, method: 'none', result: 'no-links', finalPath: '/', navButtons: 0, navLabels: [], routesTried: 0, routeHit: null, navVisible: 0, domTotal: 0, domButtons: 0, domAnchors: 0, domFrames: 0, domShadow: 0, bodyTextLen: 0, readyState: '', hostClass: 'other', clickLog: [], bodySegs: 0, bodyMsgs: 0 };
   let best = norm;
   const tileInFront = () => visibleIds().includes(id) && !!win && win.isVisible() && !win.isMinimized();
   const currentPathClass = () => {
@@ -8471,42 +8471,67 @@ async function openRecentChat(id, view, norm, scoreOf) {
       if (loc && loc.nav) { diag.navButtons = Math.max(diag.navButtons, Number(loc.nav.buttons) || 0);
         diag.navLabels = mirrorHistory.normalizeNavLabels([...diag.navLabels, ...(loc.nav.labels || [])]); diag.navVisible = Math.max(diag.navVisible, Number(loc.nav.visible) || 0); }
       if (loc && loc.dom) { for (const k of ['domTotal','domButtons','domAnchors','domFrames','domShadow','bodyTextLen']) diag[k] = Math.max(diag[k], Number(loc.dom[k]) || 0); if (loc.dom.readyState) diag.readyState = loc.dom.readyState; if (loc.dom.hostClass) diag.hostClass = loc.dom.hostClass; }
-      if (!loc || !loc.found) return false;
+      if (!loc || !loc.found) { diag.clickLog.push(kind + ':missing'); return false; }
+      diag.clickLog.push(kind + ':found');
       if (loc.x != null && loc.y != null) await realClick(loc.x, loc.y);
       else await view.webContents.executeJavaScript(mirrorHistory.recentNavScript(kind, true));
-      await sleep(1000);
+      diag.clickLog.push(kind + ':clicked');
+      await sleep(1200);
       return true;
+    };
+    // v1.0.72: click an opener, re-scan, log links-after (counts only).
+    const tryOpener = async (kind) => {
+      if (!views.has(id) || tileInFront() || remoteLoginIds.has(id)) return null;
+      if (!await clickOpener(kind)) return null;
+      const again = await scan();
+      diag.clickLog.push(kind + ':links' + again.links.length);
+      return again.links;
+    };
+    const pressEsc = async () => {
+      try {
+        view.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+        view.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+        await sleep(500);
+      } catch {}
     };
     // v1.0.70 links=0 on home: sidebar opener guesses missed. Try in
     // order: labelled sidebar, hamburger/icon-only top-left, bottom
     // More -> Activity/Chats/History entry, bottom Chat. Re-scan
     // after each; stop as soon as conversation links appear.
     if (!links.some(l => l.href) && !tileInFront() && !remoteLoginIds.has(id)) {
-      if (sidebar) {
-        via = 'sidebar';
+      // v1.0.72 order: Search first (recent-chats list/palette),
+      // then bottom Chat, then More -> Activity, then hamburger ->
+      // Activity, then labelled sidebar. Esc between overlays so a
+      // toggle is never clicked twice shut. 'new chat' no longer
+      // matches 'chat' (longest-label-first in navLabelOf).
+      let got = await tryOpener('search');
+      if (got && got.length) { links = got; via = 'search'; }
+      if (!links.length) {
+        await pressEsc();
+        got = await tryOpener('chat');
+        if (got && got.length) { links = got; via = 'chat'; }
+      }
+      if (!links.length && await clickOpener('more')) {
+        got = await tryOpener('activity');
+        if (got && got.length) { links = got; via = 'more'; }
+        else { const again = await scan(); diag.clickLog.push('more:links' + again.links.length);
+          if (again.links.length) { links = again.links; via = 'more'; } }
+      }
+      if (!links.length && await clickOpener('hamburger')) {
+        got = await tryOpener('activity');
+        if (got && got.length) { links = got; via = 'menu'; }
+        else { const again = await scan(); diag.clickLog.push('hamburger:links' + again.links.length);
+          if (again.links.length) { links = again.links; via = 'menu'; } }
+      }
+      if (!links.length && sidebar) {
+        diag.clickLog.push('sidebar:found');
         if (sidebar.x != null && sidebar.y != null) await realClick(sidebar.x, sidebar.y);
         else await view.webContents.executeJavaScript(mirrorHistory.recentSidebarScript(true));
-        await sleep(1000);
-        const again = await scan(); if (again.links.length) links = again.links;
-      }
-      if (!links.length && views.has(id) && await clickOpener('hamburger')) {
-        via = 'menu';
-        const again = await scan(); if (again.links.length) links = again.links;
-        if (!links.length && await clickOpener('activity')) {
-          const a2 = await scan(); if (a2.links.length) links = a2.links;
-        }
-      }
-      if (!links.length && views.has(id) && await clickOpener('more')) {
-        via = 'more';
-        if (await clickOpener('activity')) {
-          const again = await scan(); if (again.links.length) links = again.links;
-        } else {
-          const again = await scan(); if (again.links.length) links = again.links;
-        }
-      }
-      if (!links.length && views.has(id) && await clickOpener('chat')) {
-        via = via || 'menu';
-        const again = await scan(); if (again.links.length) links = again.links;
+        diag.clickLog.push('sidebar:clicked');
+        await sleep(1200);
+        const again = await scan();
+        diag.clickLog.push('sidebar:links' + again.links.length);
+        if (again.links.length) { links = again.links; via = 'sidebar'; }
       }
     }
     // Validated route probes: same-origin allowlisted list routes
@@ -8534,6 +8559,26 @@ async function openRecentChat(id, view, norm, scoreOf) {
           && views.has(id) && !tileInFront()) {
         try { view.webContents.loadURL(museHomeUrl()); await sleep(1200); } catch {}
       }
+    }
+    // v1.0.72 body-text segments: huge rendered body, zero links/
+    // blocks. Long segments only (>=240 chars, >=3) — see history.js.
+    if (!links.length && !best.needsLogin && diag.bodyTextLen > 5000
+        && !(best.messages || []).some(m => m.role === 'assistant')
+        && views.has(id) && !tileInFront() && !remoteLoginIds.has(id)) {
+      try {
+        await pressEsc();
+        const rawBody = await view.webContents.executeJavaScript(mirrorHistory.bodyTextScript());
+        const bt = mirrorHistory.bodyTextMessages(rawBody && rawBody.text);
+        diag.bodySegs = bt.segments; diag.bodyMsgs = bt.messages.length;
+        diag.clickLog.push('body:segs' + bt.segments, 'body:msgs' + bt.messages.length);
+        if (bt.messages.length) {
+          best = { ...best, connected: true, reason: null, needsLogin: false,
+            strategy: 'text-blocks', messages: bt.messages };
+          diag.method = 'body-text'; diag.result = 'navigated';
+          diag.finalPath = currentPathClass();
+          return { norm: best, diag };
+        }
+      } catch {}
     }
     if (!links.length) {
       diag.method = diag.method === 'route' ? 'route' : 'none';
@@ -8694,10 +8739,10 @@ async function extractHistoryInner(id, { wake = false, source = 'timer' } = {}) 
         // Diag counts/method/result/coarse-path only.
         const opened = await openRecentChat(id, view, norm, scoreOf);
         norm = { ...opened.norm, recentGuard: guard.reason,
-          recentAttempt: { links: opened.diag.links, method: opened.diag.method, navButtons: opened.diag.navButtons, navLabels: opened.diag.navLabels, routesTried: opened.diag.routesTried, routeHit: opened.diag.routeHit, navVisible: opened.diag.navVisible, domTotal: opened.diag.domTotal, domButtons: opened.diag.domButtons, domAnchors: opened.diag.domAnchors, domFrames: opened.diag.domFrames, domShadow: opened.diag.domShadow, bodyTextLen: opened.diag.bodyTextLen, readyState: opened.diag.readyState, hostClass: opened.diag.hostClass },
+          recentAttempt: { links: opened.diag.links, method: opened.diag.method, navButtons: opened.diag.navButtons, navLabels: opened.diag.navLabels, routesTried: opened.diag.routesTried, routeHit: opened.diag.routeHit, navVisible: opened.diag.navVisible, domTotal: opened.diag.domTotal, domButtons: opened.diag.domButtons, domAnchors: opened.diag.domAnchors, domFrames: opened.diag.domFrames, domShadow: opened.diag.domShadow, bodyTextLen: opened.diag.bodyTextLen, readyState: opened.diag.readyState, hostClass: opened.diag.hostClass, clickLog: opened.diag.clickLog, bodySegs: opened.diag.bodySegs, bodyMsgs: opened.diag.bodyMsgs },
           recentResult: { result: opened.diag.result, finalPath: opened.diag.finalPath } };
         logEvent('mirror-history', id,
-          `Muse ${id} recent-chat guard=${guard.reason} links=${opened.diag.links} method=${opened.diag.method} result=${opened.diag.result} finalPath=${opened.diag.finalPath} navButtons=${opened.diag.navButtons} navLabels=${(opened.diag.navLabels || []).join(',')} routesTried=${opened.diag.routesTried} routeHit=${opened.diag.routeHit || 'none'} navVisible=${opened.diag.navVisible} domTotal=${opened.diag.domTotal} domButtons=${opened.diag.domButtons} domAnchors=${opened.diag.domAnchors} domFrames=${opened.diag.domFrames} domShadow=${opened.diag.domShadow} bodyTextLen=${opened.diag.bodyTextLen} readyState=${opened.diag.readyState || 'none'} hostClass=${opened.diag.hostClass} messages=${(norm.messages || []).length}`);
+          `Muse ${id} recent-chat guard=${guard.reason} links=${opened.diag.links} method=${opened.diag.method} result=${opened.diag.result} finalPath=${opened.diag.finalPath} navButtons=${opened.diag.navButtons} navLabels=${(opened.diag.navLabels || []).join(',')} routesTried=${opened.diag.routesTried} routeHit=${opened.diag.routeHit || 'none'} navVisible=${opened.diag.navVisible} domTotal=${opened.diag.domTotal} domButtons=${opened.diag.domButtons} domAnchors=${opened.diag.domAnchors} domFrames=${opened.diag.domFrames} domShadow=${opened.diag.domShadow} bodyTextLen=${opened.diag.bodyTextLen} readyState=${opened.diag.readyState || 'none'} hostClass=${opened.diag.hostClass} clicks=${(opened.diag.clickLog || []).join(',')} bodySegs=${opened.diag.bodySegs} bodyMsgs=${opened.diag.bodyMsgs} messages=${(norm.messages || []).length}`);
       } else {
         logEvent('mirror-history', id, `Muse ${id} recent-chat fallback skipped (guard=${guard.reason})`);
       }

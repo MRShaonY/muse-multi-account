@@ -1480,7 +1480,7 @@ class HistoryStore {
         extraction.recentAttempt || extraction.recentResult
           ? { ...(extraction.recentAttempt || {}), ...(extraction.recentResult || {}) }
           : null) || e.lastRecent || null)
-        ? { links: e.lastRecent.links, method: e.lastRecent.method, navButtons: e.lastRecent.navButtons, navLabels: e.lastRecent.navLabels, routesTried: e.lastRecent.routesTried, routeHit: e.lastRecent.routeHit, navVisible: e.lastRecent.navVisible, domTotal: e.lastRecent.domTotal, domButtons: e.lastRecent.domButtons, domAnchors: e.lastRecent.domAnchors, domFrames: e.lastRecent.domFrames, domShadow: e.lastRecent.domShadow, bodyTextLen: e.lastRecent.bodyTextLen, readyState: e.lastRecent.readyState, hostClass: e.lastRecent.hostClass } : null,
+        ? { links: e.lastRecent.links, method: e.lastRecent.method, navButtons: e.lastRecent.navButtons, navLabels: e.lastRecent.navLabels, routesTried: e.lastRecent.routesTried, routeHit: e.lastRecent.routeHit, navVisible: e.lastRecent.navVisible, domTotal: e.lastRecent.domTotal, domButtons: e.lastRecent.domButtons, domAnchors: e.lastRecent.domAnchors, domFrames: e.lastRecent.domFrames, domShadow: e.lastRecent.domShadow, bodyTextLen: e.lastRecent.bodyTextLen, readyState: e.lastRecent.readyState, hostClass: e.lastRecent.hostClass, clickLog: e.lastRecent.clickLog, bodySegs: e.lastRecent.bodySegs, bodyMsgs: e.lastRecent.bodyMsgs } : null,
       recentResult: e.lastRecent
         ? { result: e.lastRecent.result, finalPath: e.lastRecent.finalPath } : null,
       signInButtons: extraction.signInButtons || 0,
@@ -1847,7 +1847,7 @@ function axFallbackAllowed(norm) {
 // validation then DIRECT loadURL navigation (main.js), real-input
 // click fallback at the element centre. Candidate hrefs stay
 // host-side only — diag carries counts/method/result/coarse path.
-const RECENT_METHODS = ['none', 'nav', 'click', 'sidebar+nav', 'sidebar+click', 'menu+nav', 'menu+click', 'more+nav', 'more+click', 'route+nav', 'route+click', 'route'];
+const RECENT_METHODS = ['none', 'nav', 'click', 'sidebar+nav', 'sidebar+click', 'menu+nav', 'menu+click', 'more+nav', 'more+click', 'route+nav', 'route+click', 'route', 'search+nav', 'search+click', 'chat+nav', 'chat+click', 'body-text'];
 const NAV_LABELS = ['chat','chats','feed','ideas','goals','library','more','menu','activity','history','search','new chat','approvals','side chats','recent','conversations','home','settings','profile','hamburger'];
 const RECENT_ROUTES = ['/chats','/chat','/history','/activity','/conversations','/threads','/side-chats'];
 function normalizeNavLabels(raw){const out=[];for(const v of (Array.isArray(raw)?raw:[])){const k=String(v||'').toLowerCase().trim();if(NAV_LABELS.includes(k)&&!out.includes(k))out.push(k);}return out.slice(0,20);}
@@ -1884,6 +1884,12 @@ function normalizeRecentDiag(raw) {
     bodyTextLen: Math.max(0, Math.min(9999999, Number(raw.bodyTextLen) || 0)),
     readyState: ['loading','interactive','complete',''].includes(raw.readyState) ? raw.readyState : '',
     hostClass: ['muse','muse-sub','other','blank'].includes(raw.hostClass) ? raw.hostClass : 'other',
+    clickLog: (Array.isArray(raw.clickLog) ? raw.clickLog : [])
+      .map(v => String(v || ''))
+      .filter(v => /^(search|chat|more|activity|hamburger|sidebar|body):(found|missing|clicked|links\d{1,3}|dom\d{1,6}|segs\d{1,3}|msgs\d{1,3})$/.test(v))
+      .slice(0, 24),
+    bodySegs: Math.max(0, Math.min(999, Number(raw.bodySegs) || 0)),
+    bodyMsgs: Math.max(0, Math.min(999, Number(raw.bodyMsgs) || 0)),
   };
 }
 const RECENT_BAD_SEG = /^(new|home|settings|login|signin|sign-in|auth|feed|goals|library|ideas|profile|account|help|upgrade|search|history|chats|conversations|threads|chat|conversation|thread)$/i;
@@ -1892,8 +1898,10 @@ function isConversationPath(pathname, search) {
   const m = path.match(/\/(?:chat|c|conversation|thread|chats|conversations|threads)\/([A-Za-z0-9_-]{4,80})(?:\/|$)/i)
     || path.match(/\/(?:[a-z0-9_-]*(?:chat|thread|conversation)[a-z0-9_-]*)\/([A-Za-z0-9_-]{4,80})(?:\/|$)/i);
   if (m && !RECENT_BAD_SEG.test(m[1])) return true;
-  const q = String(search || '').match(/[?&](?:chatId|threadId|conversationId|chat|thread|conversation)=([A-Za-z0-9_-]{4,80})/i);
-  return !!(q && !RECENT_BAD_SEG.test(q[1]));
+  const q = String(search || '').match(/[?&](?:chatId|threadId|conversationId|chat|thread|conversation|id)=([A-Za-z0-9_-]{4,80})/i);
+  if (q && !RECENT_BAD_SEG.test(q[1])) return true;
+  const seg = path.split('/').filter(Boolean).pop() || '';
+  return /^[A-Za-z0-9_-]{16,80}$/.test(seg) && /\d/.test(seg) && !RECENT_BAD_SEG.test(seg);
 }
 // Host-side validation before any navigation: same origin as the
 // tile home (muse.ai in production; the VM fake origin in tests),
@@ -2016,8 +2024,11 @@ function recentScanCore() {
     var m = String(path || '').match(/\\/(?:chat|c|conversation|thread|chats|conversations|threads)\\/([A-Za-z0-9_-]{4,80})(?:\\/|$)/i)
       || String(path || '').match(/\\/(?:[a-z0-9_-]*(?:chat|thread|conversation)[a-z0-9_-]*)\\/([A-Za-z0-9_-]{4,80})(?:\\/|$)/i);
     if (m && !BAD.test(m[1])) return true;
-    var q = String(search || '').match(/[?&](?:chatId|threadId|conversationId|chat|thread|conversation)=([A-Za-z0-9_-]{4,80})/i);
-    return !!(q && !BAD.test(q[1]));
+    var q = String(search || '').match(/[?&](?:chatId|threadId|conversationId|chat|thread|conversation|id)=([A-Za-z0-9_-]{4,80})/i);
+    if (q && !BAD.test(q[1])) return true;
+    var segs = String(path || '').split('/').filter(Boolean);
+    var seg = segs.length ? segs[segs.length - 1] : '';
+    return /^[A-Za-z0-9_-]{16,80}$/.test(seg) && /\d/.test(seg) && !BAD.test(seg);
   }
   function hrefOf(el) {
     var raw = '';
@@ -2059,7 +2070,7 @@ function recentScanCore() {
       var tg = tagOf(n);
       if (tg === 'nav' || tg === 'aside') return true;
       var c = (attr(n, 'class') + ' ' + attr(n, 'data-testid') + ' ' + attr(n, 'aria-label')).toLowerCase();
-      if (/(sidebar|side-bar|drawer|history|chat-list|conversation-list|recent)/.test(c)) return true;
+      if (/(sidebar|side-bar|drawer|history|chat-list|conversation-list|recent|search|dialog|overlay|modal|palette|results)/.test(c) || attr(n,'role').toLowerCase()==='dialog' || attr(n,'aria-modal')==='true') return true;
       n = n.parentElement || (n.parentNode && n.parentNode.host) || null;
     }
     return false;
@@ -2071,10 +2082,14 @@ function recentScanCore() {
       var el = els[i];
       var tg = tagOf(el);
       var role = attr(el, 'role').toLowerCase();
-      var clickable = tg === 'a' || tg === 'button' || role === 'link' || role === 'button'
-        || role === 'listitem' || role === 'menuitem' || role === 'option';
-      if (!clickable) continue;
       var href = hrefOf(el);
+      var tab = attr(el, 'tabindex');
+      var clickable = tg === 'a' || tg === 'button' || tg === 'li' || role === 'link' || role === 'button'
+        || role === 'listitem' || role === 'menuitem' || role === 'option'
+        || (tab !== '' && Number(tab) >= 0)
+        || attr(el, 'style').toLowerCase().indexOf('pointer') >= 0
+        || !!href;
+      if (!clickable) continue;
       if (!href) {
         // Button/list entry with no href: only inside a sidebar/history
         // container, with a real (non-control) label — click fallback.
@@ -2124,8 +2139,9 @@ function recentScanCore() {
   var NAV_ALLOW = ['chat','chats','feed','ideas','goals','library','more','menu','activity','history','search','new chat','approvals','side chats','recent','conversations','home','settings','profile','hamburger'];
   function navLabelOf(el) {
     var raw = (attr(el,'aria-label')+' '+attr(el,'title')+' '+labelOf(el)).replace(/\\s+/g,' ').trim().toLowerCase();
-    for (var i=0;i<NAV_ALLOW.length;i++) {
-      var k=NAV_ALLOW[i];
+    var allowSorted = NAV_ALLOW.slice().sort(function(a,b){return b.length-a.length;});
+    for (var i=0;i<allowSorted.length;i++) {
+      var k=allowSorted[i];
       if (raw===k) return k;
       if (new RegExp('(^|\\\\b)'+k.replace(/ /g,'\\s+')+'(\\\\b|$)').test(raw) && raw.length<=40) return k;
     }
@@ -2164,7 +2180,7 @@ function recentScanCore() {
         .sort(function(a,c){return (a.top-c.top)||(a.left-c.left);});
       return tl[0]||null;
     }
-    var want={more:['more'],chat:['chat','chats'],activity:['activity','approvals','history','chats','side chats','conversations','recent']}[kind]||[kind];
+    var want={more:['more'],search:['search'],chat:['chat','chats'],activity:['activity','approvals','history','chats','side chats','conversations','recent']}[kind]||[kind];
     for(var w=0;w<want.length;w++) for(i=0;i<btns.length;i++) if(btns[i].label===want[w]) return btns[i];
     return null;
   }
@@ -2201,7 +2217,7 @@ function recentSidebarScript(doClick) {
 })()`;
 }
 function recentNavScript(kind, doClick) {
-  const k = ['hamburger','more','chat','activity'].includes(kind) ? kind : 'hamburger';
+  const k = ['hamburger','more','chat','activity','search'].includes(kind) ? kind : 'hamburger';
   return `(() => { ${recentScanCore()}
   var side = navOpener('${k}');
   var diag = navDiag();
@@ -2233,4 +2249,50 @@ function recentClickScript(ord) {
 })()`;
 }
 
-module.exports = { NAV_LABELS, RECENT_ROUTES, normalizeNavLabels, validateRecentRoute, recentNavScript, recentChatGuard, axFallbackAllowed, recentScanScript, recentSidebarScript, recentClickScript, validateRecentHref, normalizeRecentDiag, coarsePathClass, isConversationPath, RECENT_METHODS, RECENT_RESULTS, FetchThrottle, extractorScript, normalizeExtraction, dedupeMessages, validTimeLabel, normalizeDomShape, formatDomShape, normalizeParity, formatParity, HistoryStore, messageKey, axMessages, MAX_MESSAGES, MAX_TEXT, REASONS, STRATEGIES, DOM_TAGS, DOM_ROLES, DOM_ARIA_WORDS, DOM_CLASS_WORDS, PARITY_EXCLUDED, PARITY_HEIGHTS };
+
+// v1.0.72 body-text segment fallback. Live v71: bodyTextLen=90677,
+// domTotal=405, nav labels present, links=0, blocks=0 — a huge text
+// body is rendered but no strategy/link sees it. Only LONG segments
+// (>=240 chars, at least 3) become assistant messages, so nav/sidebar
+// titles/previews/home chrome cannot become fake history.
+const BODY_CHROME = /^(chat|chats|feed|ideas|goals|library|more|menu|search|new chat|settings|profile|home|history|activity|approvals|side chats|recent|conversations|sign in|log in|upgrade|help|close|back|send|attach|copy|retry|edit|allow|deny|learn more about muse|a guided tour of muse.*)$/i;
+function bodyTextSegments(text) {
+  const raw = String(text || '').replace(/\r/g, '');
+  const paras = raw.split(/\n\s*\n/).flatMap(block => {
+    const lines = block.split('\n').map(l => l.trim()).filter(Boolean);
+    const out = []; let cur = '';
+    for (const line of lines) {
+      if (BODY_CHROME.test(line) || /^\d{1,2}:\d{2}\s*(am|pm)?$/i.test(line)) {
+        if (cur) { out.push(cur); cur = ''; }
+        continue;
+      }
+      if (line.length >= 240) { if (cur) { out.push(cur); cur = ''; } out.push(line); }
+      else cur = cur ? cur + ' ' + line : line;
+      if (cur.length >= 400) { out.push(cur); cur = ''; }
+    }
+    if (cur) out.push(cur);
+    return out;
+  });
+  const segs = [];
+  for (const p of paras) {
+    const t = p.replace(/\s+/g, ' ').trim();
+    if (t.length < 240 || BODY_CHROME.test(t)) continue;
+    if (segs.length && segs[segs.length - 1] === t) continue;
+    segs.push(t.slice(0, MAX_TEXT));
+  }
+  return segs;
+}
+function bodyTextMessages(text) {
+  const segs = bodyTextSegments(text);
+  if (segs.length < 3) return { segments: segs.length, messages: [] };
+  return { segments: segs.length,
+    messages: segs.slice(-MAX_MESSAGES).map(t => ({ role: 'assistant', text: t, at: null })) };
+}
+function bodyTextScript() {
+  return `(() => {
+    var t = '';
+    try { t = String((document.body && (document.body.innerText || document.body.textContent)) || ''); } catch (e) {}
+    return { text: t.slice(0, 200000), len: t.length };
+  })()`;
+}
+module.exports = { bodyTextSegments, bodyTextMessages, bodyTextScript, NAV_LABELS, RECENT_ROUTES, normalizeNavLabels, validateRecentRoute, recentNavScript, recentChatGuard, axFallbackAllowed, recentScanScript, recentSidebarScript, recentClickScript, validateRecentHref, normalizeRecentDiag, coarsePathClass, isConversationPath, RECENT_METHODS, RECENT_RESULTS, FetchThrottle, extractorScript, normalizeExtraction, dedupeMessages, validTimeLabel, normalizeDomShape, formatDomShape, normalizeParity, formatParity, HistoryStore, messageKey, axMessages, MAX_MESSAGES, MAX_TEXT, REASONS, STRATEGIES, DOM_TAGS, DOM_ROLES, DOM_ARIA_WORDS, DOM_CLASS_WORDS, PARITY_EXCLUDED, PARITY_HEIGHTS };
