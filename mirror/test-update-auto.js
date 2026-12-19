@@ -12,17 +12,17 @@ const comp = fs.readFileSync(path.join(__dirname, '..', 'companion.js'), 'utf8')
 const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
 
 (async () => {
-  await t('version 1.0.76', async () => assert.strictEqual(pkg.version, '1.0.76'));
+  await t('version 1.0.78', async () => assert.strictEqual(pkg.version, '1.0.78'));
   await t('periodic check every 5 min, env override kept', async () => {
-    assert.ok(main.includes('MUSE_MULTI_UPDATE_CHECK_MS) || 5 * 60 * 1000'), '5min interval');
+    assert.ok(main.includes("updateEnvHook('MUSE_MULTI_UPDATE_CHECK_MS')) || 5 * 60 * 1000"), '5min interval');
     assert.ok(main.includes("'periodic 5 min'"), 'periodic reason');
     assert.ok(!main.includes('30 * 60 * 1000'), 'no 30min interval left');
   });
   await t('focus debounce <= 5 min, env override kept', async () => {
-    assert.ok(main.includes('MUSE_MULTI_UPDATE_FOCUS_DEBOUNCE_MS) || 5 * 60 * 1000'));
+    assert.ok(main.includes("updateEnvHook('MUSE_MULTI_UPDATE_FOCUS_DEBOUNCE_MS')) || 5 * 60 * 1000"));
   });
   await t('companion trigger: 60s global throttle in main, fire-and-forget', async () => {
-    assert.ok(main.includes('MUSE_MULTI_UPDATE_COMPANION_THROTTLE_MS) || 60 * 1000'));
+    assert.ok(main.includes("updateEnvHook('MUSE_MULTI_UPDATE_COMPANION_THROTTLE_MS')) || 60 * 1000"));
     assert.ok(main.includes('function maybeCheckUpdatesOnCompanionRequest()'));
     assert.ok(main.includes("checkUpdates(false, 'companion request')"));
     assert.ok(main.includes('onRequest: () => maybeCheckUpdatesOnCompanionRequest()'));
@@ -43,7 +43,7 @@ const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'
     assert.ok(main.includes('saveState(); // v1.0.53 persist force-update ON'));
   });
   await t('zero-click install path unchanged (10s grace)', async () => {
-    assert.ok(main.includes('MUSE_MULTI_AUTO_INSTALL_DELAY_MS) || 10000'));
+    assert.ok(main.includes("updateEnvHook('MUSE_MULTI_AUTO_INSTALL_DELAY_MS')) || 10000"));
     assert.ok(main.includes('maybeScheduleAutoInstall()'));
   });
   await t('mirror page shows plain host update status', async () => {
@@ -56,14 +56,14 @@ const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'
   await t('v1.0.55 failure never permanently blocks auto install (backoff retry)', async () => {
     assert.ok(main.includes('function scheduleUpdateAutoRetry(reason)'));
     assert.ok(main.includes('function updateRetryBackoffMs(count)'));
-    assert.ok(main.includes('MUSE_MULTI_UPDATE_RETRY_BASE_MS) || 5 * 60 * 1000'));
+    assert.ok(main.includes("updateEnvHook('MUSE_MULTI_UPDATE_RETRY_BASE_MS')) || 5 * 60 * 1000"));
     assert.ok(!main.includes('if (updateInstallFailure && updateInstallFailure.version === version) return;'));
     assert.ok(main.includes("scheduleUpdateAutoRetry('startup restore')"));
     assert.ok(main.includes("scheduleUpdateAutoRetry('check cycle')"));
   });
   await t('v1.0.55 click retry clears blocks, verifies staging, falls back route', async () => {
     assert.ok(main.includes('autoInstallAttempted.delete(version);'));
-    assert.ok(main.includes('files missing — re-downloading'));
+    assert.ok(main.includes('files missing/invalid — re-downloading'));
     assert.ok(main.includes('falling back to'));
     assert.ok(main.includes('downloadZipAsset(version, urls.zipAsset, versionDir)'));
     assert.ok(main.includes('downloadInstallerAsset(version, urls.exeAsset, versionDir)'));
@@ -177,7 +177,7 @@ const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'
     fs.renameSync = () => { const e = new Error('EPERM: operation not permitted'); e.code = 'EPERM'; throw e; };
     let fresh;
     try { fresh = updater57.prepareFreshDirSync(target); } finally { fs.rmSync = realRm; fs.renameSync = realRename; }
-    assert.ok(fresh.includes('-retry-'), fresh);
+    assert.ok(fresh.startsWith(target + path.sep) && fresh.includes('retry-'), fresh); // v1.0.77 under v<version>
     assert.deepStrictEqual(fs.readdirSync(fresh), []);
     updater57.removeTreeRobustSync(dir);
   });
@@ -316,10 +316,10 @@ const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'
     updater57.removeTreeRobustSync(dir);
   });
   await t('v1.0.60 main wiring: 30s heartbeat, NSIS 5s wait, both route errors kept', async () => {
-    assert.ok(main.includes('MUSE_MULTI_APPLY_HEARTBEAT_MS) || 30000'), '30s heartbeat wait');
-    assert.ok(!main.includes('MUSE_MULTI_APPLY_HEARTBEAT_MS) || 5000'), 'old 5s wait gone');
-    assert.ok(main.includes('MUSE_MULTI_INSTALLER_WAIT_MS) || 5000'), 'NSIS 5s spawn gate');
-    assert.ok(!main.includes('MUSE_MULTI_INSTALLER_WAIT_MS) || 800'), 'old 800ms gate gone');
+    assert.ok(main.includes("updateEnvHook('MUSE_MULTI_APPLY_HEARTBEAT_MS')) || 30000"), '30s heartbeat wait');
+    assert.ok(!main.includes("MUSE_MULTI_APPLY_HEARTBEAT_MS')) || 5000"), 'old 5s wait gone');
+    assert.ok(main.includes("updateEnvHook('MUSE_MULTI_INSTALLER_WAIT_MS')) || 5000"), 'NSIS 5s spawn gate');
+    assert.ok(!main.includes("MUSE_MULTI_INSTALLER_WAIT_MS')) || 800"), 'old 800ms gate gone');
     assert.ok(main.includes('spawnApplyWithHeartbeat'), 'retry-once helper');
     assert.ok(main.includes('deferFailure: true'), 'first route deferred');
     assert.ok((main.match(/combineRouteErrors/g) || []).length >= 3, 'both causes combined');

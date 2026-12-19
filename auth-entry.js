@@ -39,9 +39,28 @@ function hasLoginRecord(rec) {
     && typeof rec.hash === 'string' && rec.hash);
 }
 
+function parseSemver(v) {
+  const m = String(v || '').trim().replace(/^v/i, '').match(/^(\d+)\.(\d+)\.(\d+)$/);
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+// v1.0.77 strictly newer only: a downgrade or same-version reinstall
+// never grants install-over Cancel entry.
+function isStrictlyNewer(candidate, baseline) {
+  const a = parseSemver(candidate);
+  const b = parseSemver(baseline);
+  if (!a || !b) return false;
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] > b[i];
+  return false;
+}
 function versionChangedSinceLastRun(lastSeenVersion, currentVersion) {
-  return !!(lastSeenVersion && currentVersion
-    && String(lastSeenVersion) !== String(currentVersion));
+  return isStrictlyNewer(currentVersion, lastSeenVersion);
+}
+const JUST_INSTALLED_TTL_MS = 72 * 3600 * 1000; // v1.0.77 marker expiry
+function markerFresh(markerAt, now) {
+  const at = Number(markerAt) || 0;
+  if (!at) return true; // legacy marker without a stamp: main passes file mtime
+  const t = Number(now) || Date.now();
+  return t - at <= JUST_INSTALLED_TTL_MS && at - t <= JUST_INSTALLED_TTL_MS;
 }
 
 // One-shot just-installed marker decision at startup. True when an
@@ -50,17 +69,26 @@ function versionChangedSinceLastRun(lastSeenVersion, currentVersion) {
 // (null = legacy copy that never recorded it, e.g. no cloud config).
 // Fresh installs (no login record) never get the marker from version
 // state alone.
-function decideJustInstalled({ lastSeenVersion, currentVersion, loginRecord, markerVersion } = {}) {
-  if (!currentVersion) return false;
-  if (markerVersion && String(markerVersion) === String(currentVersion)) return true;
-  if (!hasLoginRecord(loginRecord)) return false;
-  return String(lastSeenVersion || '') !== String(currentVersion);
+function decideJustInstalled({ lastSeenVersion, currentVersion, loginRecord,
+  markerVersion, markerAt, now } = {}) {
+  if (!currentVersion || !hasLoginRecord(loginRecord)) return false;
+  // Installer marker file: consumed/deleted on first read by main;
+  // counts only when fresh (72h), naming this version, and strictly
+  // newer than the last entered version (legacy null baseline ok).
+  if (markerVersion && String(markerVersion) === String(currentVersion)
+      && markerFresh(markerAt, now)
+      && (!lastSeenVersion || isStrictlyNewer(currentVersion, lastSeenVersion))) {
+    return true;
+  }
+  if (!lastSeenVersion) return true; // legacy/no-config copy, existing login
+  return isStrictlyNewer(currentVersion, lastSeenVersion);
 }
 
 // Version state persisted on every successful entry (local userData,
 // independent of diagnostics upload / cloud config).
 function enteredVersionState(currentVersion) {
-  return { lastSeenVersion: currentVersion || null, justInstalledVersion: null };
+  return { lastSeenVersion: currentVersion || null,
+    justInstalledVersion: null, justInstalledAt: null };
 }
 
 function qaEnterRequested(env, argv) {
@@ -118,6 +146,10 @@ function decideQaEntry({ qaRequested, loggedIn, loginRecord } = {}) {
 
 module.exports = {
   hasLoginRecord,
+  isStrictlyNewer,
+  JUST_INSTALLED_TTL_MS,
+  markerFresh,
+  parseSemver,
   versionChangedSinceLastRun,
   qaEnterRequested,
   decideCancelEntry,

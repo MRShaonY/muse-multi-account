@@ -9,7 +9,7 @@ async function t(name, fn) { try { await fn(); pass++; console.log('ok', name); 
   catch (e) { fail++; console.log('FAIL', name, e.message); } }
 (async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
-  await t('version 1.0.76', () => assert.strictEqual(pkg.version, '1.0.76'));
+  await t('version 1.0.78', () => assert.strictEqual(pkg.version, '1.0.78'));
   await t('unknown message time stays unknown, real time/label kept (v1.0.61)', () => {
     const s = new HistoryStore();
     const ex = msgs => ({ connected: true, strategy: 'x', counts: {}, threadKey: 'main', messages: msgs });

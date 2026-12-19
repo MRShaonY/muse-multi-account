@@ -10,7 +10,7 @@ const ok = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(`${
 (async () => {
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
-  ok('version 1.0.76', pkg.version === '1.0.76', pkg.version);
+  ok('version 1.0.78', pkg.version === '1.0.78', pkg.version);
   ok('MAX_TRAY_LIVE = 2 total in tray', main.includes('const MAX_TRAY_LIVE = 2'));
   ok('hide unloads shown immediately', main.includes('unloadShownForTray(reason')
     && main.includes('tray hide unload shown view'));
@@ -28,9 +28,9 @@ const ok = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(`${
     main.includes('sendInProgress.add(id)') && main.includes('sendMessageInTileInner'));
   ok('tray rotation slots shrink by non-rotation live',
     main.includes('MAX_TRAY_LIVE - nonRotationLive'));
-  ok('tier scheduler tray total cap', main.includes('MAX_TRAY_LIVE - views.size'));
-  ok('window-open cap unchanged shown<=4 + wake<=2',
-    main.includes('const MAX_HIDDEN_WAKE = 2') && main.includes('maxLive: MAX_SHOWN_VIEWS + MAX_HIDDEN_WAKE'));
+  ok('tier scheduler tray total cap', main.includes('liveCap() - views.size'));
+  ok('window-open cap unchanged shown5+hidden2',
+    main.includes('const MAX_HIDDEN_WAKE = engineLogic.MAX_HIDDEN_WAKE') && main.includes('maxLive: engineLogic.MAX_LIVE_VIEWS'));
   ok('[scan] scheduled vs completed markers',
     main.includes('scheduled profile=${id} due=') && main.includes('completed profile=${id} durationMs='));
   ok('[engine] live/sleeping/saved + peak markers',
@@ -56,7 +56,7 @@ const ok = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(`${
   ok('parallel draft capture + one sync sleep pass',
     main.includes('await Promise.all(ids.map(async (id)'));
   ok('tray slot guard at view creation',
-    main.includes('tray slot freed profile=') && main.includes('over-cap wake profile='));
+    main.includes('rotation yielded profile=') && main.includes('over-cap wake profile='));
   ok('over-cap deferral logged plainly with reason',
     main.includes('over-cap live=${st.live} maxTrayLive=${MAX_TRAY_LIVE} — deferred unload only'));
   ok('reopen clears tray + deferred, restores drafts',
@@ -136,7 +136,7 @@ const ok = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(`${
   ok('autostart launch enters tray engine hidden, gate never bypassed fresh',
     main.includes("const ENGINE_AUTOSTART_ARG = '--engine-autostart'")
     && main.includes('show: !engineAutostartLaunch')
-    && main.includes('Windows login auto-start — entering tray engine with existing local login (window hidden)')
+    && main.includes('ENTRY VIA WINDOWS AUTOSTART')
     && main.includes('no local login yet — showing create-login gate'));
   ok('autostart setting persisted + settings checkbox wired',
     main.includes('autoStartEngine') && main.includes("onApp('toggle-auto-start-engine'")

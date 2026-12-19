@@ -73,6 +73,7 @@ function walk(dir, base, out) {
 function copyFileEnsured(src, dest) {
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   fs.copyFileSync(src, dest);
+  try { const fd = fs.openSync(dest, 'r+'); fs.fsyncSync(fd); fs.closeSync(fd); } catch {}
 }
 // v1.0.60: rename the destination aside BEFORE copying over it. The
 // helper runs as the install exe, so Muse Multi.exe / DLLs /
@@ -135,7 +136,9 @@ function main() {
     process.exit(1);
   }
   const backupDir = path.join(INSTALL, `.update-backup-${VERSION}`);
-  const replaced = []; // { rel, existed }
+  const replaced = []; // { rel, existed } backed up (not yet replaced)
+  const copiedFiles = []; // v1.0.77 actually replaced — rollback touches ONLY these
+  let phase = 'backup'; // backup -> copy -> verify
   try {
     // 1) Back up everything we are about to replace.
     // v1.0.57: non-empty/locked backup dir must not kill the apply
@@ -152,6 +155,7 @@ function main() {
     }
     log(`backed up ${replaced.filter(r => r.existed).length} existing files to ${backupDir}`);
     // 2) Copy the new files over (preserving user config files).
+    phase = 'copy';
     let copied = 0;
     let preserved = 0;
     for (const rel of files) {
@@ -161,8 +165,10 @@ function main() {
         continue;
       }
       copyWithRenameAside(path.join(STAGING, rel), dest, rel);
+      copiedFiles.push(replaced.find(r => r.rel === rel) || { rel, existed: false });
       copied += 1;
     }
+    phase = 'verify';
     log(`copied ${copied} files, preserved ${preserved} user config file(s)`);
     // Verify the installed package really is the new version before
     // declaring success (version marker in the installed asar).
@@ -175,8 +181,12 @@ function main() {
     if (!markerOk) throw new Error(`installed app.asar does not carry the v${VERSION} version marker`);
     log(`verified installed version marker v${VERSION}`);
   } catch (e) {
-    log(`ERROR during copy: ${(e && e.message) || e} — rolling back from backup`);
-    for (const { existed, rel } of replaced) {
+    // v1.0.77 rollback ONLY files actually replaced (phase tracking):
+    // a backup-phase failure touched nothing; a copy-phase failure
+    // must not overwrite/delete files never reached or preserved
+    // user config.
+    log(`ERROR during ${phase}: ${(e && e.message) || e} — rolling back ${copiedFiles.length} replaced file(s) from backup`);
+    for (const { existed, rel } of [...copiedFiles].reverse()) {
       const dest = path.join(INSTALL, rel);
       try {
         if (existed) copyWithRenameAside(path.join(backupDir, rel), dest, rel);
@@ -190,7 +200,7 @@ function main() {
   }
   // Best-effort cleanup of renamed-aside leftovers; the app's startup
   // cleanup catches anything still locked here.
-  for (const { rel } of replaced) {
+  for (const { rel } of copiedFiles) {
     try { fs.rmSync(path.join(INSTALL, rel) + '.update-old', { force: true, recursive: true, maxRetries: 10, retryDelay: 300 }); } catch {}
   }
   log(`update to v${VERSION} applied OK (backup kept at ${backupDir})`);

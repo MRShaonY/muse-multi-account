@@ -45,15 +45,69 @@ const { spawn, execFile } = require('child_process');
 
 const UPDATE_OWNER = 'MRShaonY';
 const UPDATE_REPO = 'muse-multi-account';
-// Test hooks (VM mock release server); unset in normal use.
-const UPDATE_LATEST_URL = process.env.MUSE_MULTI_UPDATE_LATEST
+// v1.0.77 packaged-build gate: env test hooks (MUSE_MULTI_UPDATE_*,
+// MUSE_MULTI_INSTALLER_CMD, MUSE_MULTI_RELAUNCH_CMD, UI manifest
+// override) are IGNORED in a packaged build — a stray/malicious env
+// var must never redirect the updater or swap the installer command
+// on the owner's PC. Packaged = Electron app without defaultApp, or
+// code running from inside app.asar. Unpackaged VM tests keep hooks.
+function isPackagedBuild(env, versions, dirname) {
+  const v = versions || process.versions || {};
+  const d = String(dirname || __dirname);
+  if (d.includes('app.asar')) return true;
+  return !!(v.electron && !process.defaultApp);
+}
+const PACKAGED_BUILD = isPackagedBuild();
+function envHook(name) {
+  return PACKAGED_BUILD ? undefined : process.env[name];
+}
+// Test hooks (VM mock release server); unpackaged only (see above).
+const UPDATE_LATEST_URL = envHook('MUSE_MULTI_UPDATE_LATEST')
   || `https://github.com/${UPDATE_OWNER}/${UPDATE_REPO}/releases/latest`;
-const UPDATE_API_URL = process.env.MUSE_MULTI_UPDATE_API
+const UPDATE_API_URL = envHook('MUSE_MULTI_UPDATE_API')
   || `https://api.github.com/repos/${UPDATE_OWNER}/${UPDATE_REPO}/releases/latest`;
 // Asset download base: …/releases/download (derived from the latest URL
 // so a mock server only needs the one override; explicit override wins).
-const UPDATE_DOWNLOAD_BASE = process.env.MUSE_MULTI_UPDATE_DOWNLOAD_BASE
+const UPDATE_DOWNLOAD_BASE = envHook('MUSE_MULTI_UPDATE_DOWNLOAD_BASE')
   || UPDATE_LATEST_URL.replace(/\/latest\/?$/, '/download');
+// v1.0.77 download integrity: hard size cap (installer/zip ~80MB) and
+// HTTPS + expected-host redirects in packaged builds. GitHub asset
+// downloads redirect github.com -> release-assets.githubusercontent.com
+// (older: objects.githubusercontent.com); nothing else is followed.
+const MAX_DOWNLOAD_BYTES = 300 * 1024 * 1024;
+const UPDATE_HOSTS = new Set(['github.com', 'api.github.com',
+  'release-assets.githubusercontent.com', 'objects.githubusercontent.com']);
+function validateUpdateUrl(url, packaged) {
+  let u;
+  try { u = new URL(String(url)); } catch { return false; }
+  const isPackaged = packaged == null ? PACKAGED_BUILD : !!packaged;
+  if (!isPackaged) {
+    // VM mock server: loopback http only, or real https hosts.
+    if (u.protocol === 'https:') return UPDATE_HOSTS.has(u.hostname);
+    return u.protocol === 'http:'
+      && ['127.0.0.1', 'localhost', '::1'].includes(u.hostname);
+  }
+  return u.protocol === 'https:' && UPDATE_HOSTS.has(u.hostname);
+}
+function fsyncFileSync(file) {
+  const fd = fs.openSync(file, 'r+');
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+// v1.0.77 staged ready.json paths must live under
+// update-staging/v<version>/ — a tampered ready.json pointing at an
+// arbitrary exe/folder is refused, never spawned/applied.
+function validateStagedPaths(stagingBase, ready) {
+  if (!ready || !/^\d+\.\d+\.\d+$/.test(String(ready.version || ''))) return false;
+  const versionDir = path.resolve(stagingBase, `v${ready.version}`);
+  const under = (x) => {
+    if (!x || typeof x !== 'string') return false;
+    const resolved = path.resolve(x);
+    return resolved === versionDir
+      || resolved.startsWith(versionDir + path.sep);
+  };
+  if (ready.kind === 'nsis') return under(ready.installerPath);
+  return under(ready.stagingRoot);
+}
 
 function parseSemver(v) {
   const m = String(v || '').trim().replace(/^v/i, '').match(/^(\d+)\.(\d+)\.(\d+)/);
@@ -160,7 +214,9 @@ function prepareFreshDirSync(dir) {
     fs.mkdirSync(dir, { recursive: true });
     return dir;
   }
-  const alt = `${dir}-retry-${Date.now()}`;
+  // v1.0.77: fallback stays UNDER dir (update-staging/v<version>/…),
+  // never a sibling — staged-path validation requires containment.
+  const alt = path.join(dir, `retry-${Date.now()}`);
   try {
     fs.mkdirSync(alt, { recursive: true });
     return alt;
@@ -173,6 +229,12 @@ function httpGet(url, headers, redirectsLeft) {
   return new Promise((resolve, reject) => {
     let u;
     try { u = new URL(url); } catch (e) { reject(e); return; }
+    // v1.0.77 every hop (initial + each redirect) must be HTTPS to an
+    // expected GitHub host in packaged builds.
+    if (!validateUpdateUrl(u.href)) {
+      reject(new Error(`update URL refused (not HTTPS/expected host): ${u.protocol}//${u.hostname}`));
+      return;
+    }
     const lib = u.protocol === 'http:' ? http : https;
     const req = lib.get(u, { headers: { 'User-Agent': 'Muse-Multi-Updater', ...(headers || {}) } }, (res) => {
       if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirectsLeft > 0) {
@@ -281,17 +343,29 @@ async function checkForUpdate(currentVersion) {
 // size (release metadata via the API route, or Content-Length on the
 // redirect route); a short download is an error, never applied.
 async function downloadAsset(asset, destPath, onProgress) {
+  if (asset.size && asset.size > MAX_DOWNLOAD_BYTES) {
+    throw new Error(`Download refused: asset size ${asset.size} over ${MAX_DOWNLOAD_BYTES} byte cap — nothing was changed.`);
+  }
   const res = await httpGet(asset.url, { Accept: 'application/octet-stream' }, 5);
   if (res.statusCode !== 200) {
     res.resume();
     throw new Error(`Download failed (HTTP ${res.statusCode}).`);
   }
   const total = asset.size || Number(res.headers['content-length']) || 0;
+  if (total > MAX_DOWNLOAD_BYTES) {
+    res.resume();
+    throw new Error(`Download refused: ${total} bytes over ${MAX_DOWNLOAD_BYTES} byte cap — nothing was changed.`);
+  }
   let received = 0;
   await new Promise((resolve, reject) => {
     const out = fs.createWriteStream(destPath);
     res.on('data', (c) => {
       received += c.length;
+      if (received > MAX_DOWNLOAD_BYTES) {
+        res.destroy(); out.destroy();
+        reject(new Error(`Download refused: over ${MAX_DOWNLOAD_BYTES} byte cap — nothing was changed.`));
+        return;
+      }
       if (onProgress) onProgress(received, total);
     });
     res.on('error', reject);
@@ -714,7 +788,7 @@ async function spawnInstaller(installerPath, opts) {
   let child;
   try {
     // Test hook (VM): a fake installer script stands in for the NSIS exe.
-    const testCmd = process.env.MUSE_MULTI_INSTALLER_CMD;
+    const testCmd = envHook('MUSE_MULTI_INSTALLER_CMD'); // v1.0.77 ignored when packaged
     child = spawn(testCmd || installerPath, testCmd ? [installerPath, ...args] : args, {
       detached: true, env, stdio: 'ignore', windowsHide: true,
       cwd: path.dirname(installerPath),
@@ -771,12 +845,78 @@ async function spawnInstaller(installerPath, opts) {
   };
 }
 
+// v1.0.77 NSIS exit-0 watchdog: an installer that exits 0 inside the
+// spawn gate may have handed off (good) or done nothing (fake/no-op:
+// app quits, no new version, nothing relaunches — owner stranded).
+// A detached one-shot watchdog waits, then: new version marker +
+// app running = do nothing; new marker + no app = relaunch new exe
+// once; old marker = relaunch the (old) exe once so the app returns
+// and update retry logic runs. Exactly one check, never a loop.
+function watchdogDecision({ markerVersion, targetVersion, appProcessCount } = {}) {
+  const running = Number(appProcessCount) || 0;
+  if (markerVersion && String(markerVersion) === String(targetVersion)) {
+    return running > 0 ? 'none' : 'relaunch-new';
+  }
+  return running > 0 ? 'none' : 'relaunch-old';
+}
+function spawnNsisWatchdog(opts) {
+  const o = opts || {};
+  const waitMs = Math.max(0, Number(o.waitMs) || 90000);
+  const tmp = fs.mkdtempSync(path.join(require('os').tmpdir(), 'muse-multi-watchdog-'));
+  const scriptPath = path.join(tmp, 'nsis-watchdog.js');
+  const script = `'use strict';
+// One-shot NSIS update watchdog (generated v1.0.77). No loop.
+const fs = require('fs'); const path = require('path');
+const { spawn, execFileSync } = require('child_process');
+const a = JSON.parse(process.argv[2] || '{}');
+function log(m) { try { if (a.logPath) fs.appendFileSync(a.logPath, new Date().toISOString() + ' [updater] watchdog: ' + m + '\n'); } catch {} }
+setTimeout(() => {
+  try {
+    let marker = null;
+    try {
+      const buf = fs.readFileSync(path.join(a.installDir, 'resources', 'app.asar'));
+      const m = buf.toString('latin1').match(/"version":\s*"(\d+\.\d+\.\d+)"/);
+      marker = m && m[1];
+    } catch {}
+    let count = 0;
+    try {
+      if (process.platform === 'win32') {
+        const out = execFileSync('tasklist', ['/FI', 'IMAGENAME eq Muse Multi.exe', '/NH'],
+          { encoding: 'utf8', windowsHide: true });
+        count = Math.max(0, (out.match(/Muse Multi\.exe/gi) || []).length - 1); // minus this watchdog
+      }
+    } catch {}
+    const isNew = marker && String(marker) === String(a.version);
+    if (count > 0) { log('app running (marker v' + marker + ') — nothing to do'); return; }
+    log((isNew ? 'new version v' + marker + ' installed but not running — relaunching once'
+      : 'new version did not appear (marker v' + marker + ', wanted v' + a.version + ') — relaunching existing app once'));
+    const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE;
+    spawn(a.exePath, [], { cwd: a.installDir, detached: true, env, stdio: 'ignore' }).unref();
+  } catch (e) { log('failed: ' + ((e && e.message) || e)); }
+}, ${waitMs});
+`;
+  fs.writeFileSync(scriptPath, script);
+  const runner = o.runnerCommand || o.exePath;
+  const env = { ...process.env };
+  if (runner === o.exePath && o.exePath) env.ELECTRON_RUN_AS_NODE = '1';
+  else delete env.ELECTRON_RUN_AS_NODE;
+  const payload = JSON.stringify({ exePath: o.exePath, installDir: o.installDir,
+    version: o.version, logPath: o.logPath || null });
+  const child = spawn(runner, [scriptPath, payload],
+    { detached: true, env, stdio: 'ignore', windowsHide: true });
+  child.unref();
+  return { pid: child.pid || null, scriptPath, waitMs };
+}
+
 module.exports = {
   UPDATE_API_URL, UPDATE_DOWNLOAD_BASE, UPDATE_LATEST_URL, UPDATE_OWNER, UPDATE_REPO,
+  MAX_DOWNLOAD_BYTES, PACKAGED_BUILD, envHook, fsyncFileSync, isPackagedBuild,
+  validateStagedPaths, validateUpdateUrl,
   assetUrls, checkForUpdate, checkViaApi, checkViaRedirect, cleanupInstallLeftovers,
   combineRouteErrors, downloadAsset, extractAsarFile, extractZip, isInstallDirWritable,
   isUsableApplyScript, findStagingRoot, isNewer, parseSemver, pickAsset, pickExeAsset,
   prepareApply, prepareFreshDirSync, removeTreeRobustSync, spawnApply,
-  spawnApplyWithHeartbeat, spawnInstaller, validateInstaller, validateStaging,
+  spawnApplyWithHeartbeat, spawnInstaller, spawnNsisWatchdog, validateInstaller, validateStaging,
+  watchdogDecision,
   waitForHeartbeat,
 };

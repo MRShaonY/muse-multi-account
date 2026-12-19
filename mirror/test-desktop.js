@@ -15,7 +15,7 @@ function t(name, fn) { try { fn(); pass++; console.log('ok', name); }
   catch (e) { fail++; console.log('FAIL', name, e.message); } }
 
 // Extract the real pure layout functions from main.js and run them.
-const maxShown = Number(main.match(/MAX_SHOWN_VIEWS = (\d+)/)[1]);
+const maxShown = require('../engine-logic').MAX_SHOWN_VIEWS; // v1.0.77 shown5
 const clampSrc = main.match(/function clampLayout\(n\) \{[\s\S]*?\n\}/)[0];
 const dimsSrc = main.match(/function gridDims\(n\) \{[\s\S]*?\n\}/)[0];
 const { clampLayout, gridDims } = new Function('MAX_SHOWN_VIEWS',

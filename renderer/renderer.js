@@ -192,7 +192,7 @@ function applyI18n() {
   }
   if ($('engineInfo') && state.engine) {
     const e = state.engine; const tc = e.tiers || {};
-    $('engineInfo').textContent = `Tiers: Auto ${tc.auto || 0} · Active ${tc.active || 0} · Low ${tc.low || 0} (wake every ${e.lowTierHours || 3}h) · max ${e.maxLive || 6} live views`;
+    $('engineInfo').textContent = `Tiers: Auto ${tc.auto || 0} · Active ${tc.active || 0} · Low ${tc.low || 0} (wake every ${e.lowTierHours || 3}h) · max ${e.maxLive || 7} live views`;
   }
   $('themeBtn').textContent = state.theme === 'dark' ? '☀ Light' : '☾ Dark';
 }

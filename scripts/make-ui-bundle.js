@@ -39,8 +39,12 @@ for (const req of ui.REQUIRED_FILES) {
   if (!files.some(f => f.name === req)) { console.error(`renderer is missing ${req}`); process.exit(1); }
 }
 const zip = ui.makeZip(files);
+// v1.0.77 per-file hashes, verified at stage/startup/rollback.
+const fileHashes = {};
+for (const f of files) fileHashes[f.name] = ui.sha256Hex(f.data);
 const manifest = {
   uiVersion, minAppVersion, sha256: ui.sha256Hex(zip), size: zip.length, notes,
+  files: fileHashes,
 };
 fs.mkdirSync(outDir, { recursive: true });
 const zipPath = path.join(outDir, ui.bundleAssetName(uiVersion));

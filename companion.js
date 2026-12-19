@@ -24,6 +24,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { dedupeMessages, validTimeLabel } = require('./history');
+const engineLogic = require('./engine-logic'); // v1.0.77 session cap + dedupe scope
 
 function esc(s) { return String(s ?? '').replace(/[&<>\"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', "'": '&#39;' }[c])); }
 const sha256 = s => crypto.createHash('sha256').update(String(s)).digest('hex');
@@ -88,7 +89,7 @@ function escHtml(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){r
 function safeColor(c){return /^#[0-9a-fA-F]{6}$/.test(String(c||''))?String(c).toLowerCase():'#c96f4a';}
 async function api(p,m,b){const r=await fetch(p,{method:m||'GET',headers:{'x-token':T,'content-type':'application/json'},body:b?JSON.stringify(b):undefined});return r.json();}
 async function load(){T=document.getElementById('tok').value.trim();const s=await api('/api/state');if(s.error){document.getElementById('conn').textContent='Wrong token';return;}document.getElementById('conn').textContent='Connected';render(s);setInterval(async()=>{const s2=await api('/api/state');if(!s2.error)render(s2);},3000);}
-async function aaAll(v){await api('/api/always-allow-all','POST',{value:v});}
+async function aaAll(v){try{var r=await api('/api/always-allow-all','POST',{value:v});if(r&&r.error)alert('All Auto Approve failed: '+r.error);}catch(e){alert('All Auto Approve failed — laptop did not confirm.');}}
 function render(s){const g=document.getElementById('grid');g.innerHTML='';s.accounts.forEach(a=>{const on=s.alwaysAllow.includes(a.id);const need=s.needsAllow.includes(a.id);const d=document.createElement('div');d.className='acc'+(need?' allow':'');d.innerHTML='<span class="dot" style="background:'+safeColor(a.color)+'"></span><span class="nm">'+escHtml(a.name)+(need?' — <b>Allow needed!</b>':'')+'</span><span class="'+(on?'on':'off')+'">'+(on?'Always Allow ON':'Always Allow OFF')+'</span>';const b1=document.createElement('button');b1.textContent='Allow';b1.onclick=async()=>{await api('/api/allow/'+a.id,'POST');load();};const b2=document.createElement('button');b2.className='ghost';b2.textContent=on?'Turn Always Allow OFF':'Turn Always Allow ON';b2.onclick=async()=>{await api('/api/always-allow/'+a.id,'POST',{value:!on});load();};d.appendChild(b1);d.appendChild(b2);g.appendChild(d);});}
 </script></body></html>`;
 }
@@ -633,7 +634,7 @@ function diagHtml(a){var d=a&&a.historyDiag;if(!d)return '<div class="hint" styl
   +' blocks='+(Number(d.blocks)||0)+' composer='+(d.composer?'yes':'no')
   +' container='+(d.container?'yes':'no')+' path='+escHtml(d.path||'')
   +' needsLogin='+(d.needsLogin?'yes':'no')+' signIn='+(Number(d.signInButtons)||0)
-  +(d.axUsed?' ax=yes':'')+(d.recentGuard?' recentGuard='+escHtml(d.recentGuard):'')
+  +(d.axUsed?' ax=yes':'')+(d.reason?' reason='+escHtml(d.reason):'')+(d.reload&&d.reload!=='none'?' reload='+escHtml(d.reload):'')+(d.recentGuard?' recentGuard='+escHtml(d.recentGuard):'')
   +(d.recentAttempt?' recentAttempt links='+(Number(d.recentAttempt.links)||0)+' method='+escHtml(d.recentAttempt.method||'none')+' navButtons='+(Number(d.recentAttempt.navButtons)||0)+' navLabels='+escHtml((d.recentAttempt.navLabels||[]).join(','))+' routesTried='+(Number(d.recentAttempt.routesTried)||0)+(d.recentAttempt.routeHit?' routeHit='+escHtml(d.recentAttempt.routeHit):'')+' navVisible='+(Number(d.recentAttempt.navVisible)||0)+' domTotal='+(Number(d.recentAttempt.domTotal)||0)+' domButtons='+(Number(d.recentAttempt.domButtons)||0)+' domAnchors='+(Number(d.recentAttempt.domAnchors)||0)+' domFrames='+(Number(d.recentAttempt.domFrames)||0)+' domShadow='+(Number(d.recentAttempt.domShadow)||0)+' bodyTextLen='+(Number(d.recentAttempt.bodyTextLen)||0)+' readyState='+escHtml(d.recentAttempt.readyState||'')+' hostClass='+escHtml(d.recentAttempt.hostClass||'')+' clicks='+escHtml((d.recentAttempt.clickLog||[]).join(','))+' overlay='+(d.recentAttempt.searchOverlay?('c'+(Number(d.recentAttempt.searchOverlay.containers)||0)+'/in'+(Number(d.recentAttempt.searchOverlay.inputs)||0)+'/opt'+(Number(d.recentAttempt.searchOverlay.options)||0)+'/lnk'+(Number(d.recentAttempt.searchOverlay.links)||0)+'/btn'+(Number(d.recentAttempt.searchOverlay.buttons)||0)+'/itm'+(Number(d.recentAttempt.searchOverlay.items)||0)+'/vis'+(Number(d.recentAttempt.searchOverlay.visible)||0)):'none'):'')
   +(d.recentResult?' recentResult='+escHtml(d.recentResult.result||'')+' finalPath='+escHtml(d.recentResult.finalPath||''):'')
   +'<br>'+escHtml(counts)+'</div>';}
@@ -686,8 +687,22 @@ function renderControls(s){var g=document.getElementById('controlsList');var htm
 function uuid(){return (crypto.randomUUID?crypto.randomUUID():'id-'+Date.now()+'-'+Math.random().toString(16).slice(2));}
 // v1.0.59 All Auto Approve ON/OFF: host-confirmed command; UI updates
 // only after ack+refresh (controlCmd), then individual toggles enable.
+var aaAllPending=false;
 function aaAllWeb(v){var first=(lastState&&lastState.accounts||[])[0];
- if(first)controlCmd('always-allow-all',first,{value:!!v});}
+ if(!first||aaAllPending)return;aaAllPending=true;
+ document.querySelectorAll('[data-aa-all]').forEach(function(el){el.disabled=true;});
+ var msg=document.getElementById('addMsg');if(msg)msg.textContent='All Auto Approve '+(v?'ON':'OFF')+' … pending (waiting for laptop)';
+ controlCmd('always-allow-all',first,{value:!!v}).then(function(j){
+  aaAllPending=false;
+  document.querySelectorAll('[data-aa-all]').forEach(function(el){el.disabled=false;});
+  var m=document.getElementById('addMsg');
+  if(m)m.textContent=(j&&(j.error||(j.result&&j.result.error)))
+   ?('All Auto Approve failed: '+((j.result&&j.result.error)||j.error))
+   :('All Auto Approve '+(v?'ON':'OFF')+' confirmed by laptop');
+ }).catch(function(){aaAllPending=false;
+  document.querySelectorAll('[data-aa-all]').forEach(function(el){el.disabled=false;});
+  var m=document.getElementById('addMsg');
+  if(m)m.textContent='All Auto Approve failed — laptop did not confirm. Try again.';});}
 // Controls: explicit tap only; UI reflects the change ONLY after the host
 // ack/result returns (pending state shown meanwhile, never optimistic).
 function controlCmd(type,a,payload){var pid=profileIdOf(a);pendingControls[pid]=true;
@@ -842,15 +857,31 @@ function createMirror(actions, version, opts = {}) {
   // after reload/restart. File holds sha256(token) only, never the raw
   // token, password or any Muse cookie. Expiry/revoke still apply.
   const sessionFile = opts.sessionFile ? String(opts.sessionFile) : null;
+  // v1.0.77 login-generation fingerprint: host supplies a hash that
+  // changes ONLY when the Muse Multi password/identity changes.
+  // Sessions carry the generation they were minted under; auth()
+  // invalidates any session from an older generation.
+  function currentGeneration() {
+    try {
+      const g = typeof actions.loginGeneration === 'function'
+        ? actions.loginGeneration() : null;
+      return g ? String(g).slice(0, 128) : null;
+    } catch { return null; }
+  }
+  function capSessions() {
+    // v1.0.77 in-memory cap == persisted cap (50), expired first.
+    engineLogic.pruneSessions(sessions, now(), engineLogic.MAX_SESSIONS);
+  }
   function persistSessions() {
+    capSessions();
     if (!sessionFile) return;
     try {
-      const t = now();
-      for (const [h, x] of [...sessions]) if (t > x.expiresAt) sessions.delete(h);
       const rows = [...sessions.entries()]
-        .sort((a, b) => b[1].createdAt - a[1].createdAt).slice(0, 50)
+        .sort((a, b) => b[1].createdAt - a[1].createdAt)
+        .slice(0, engineLogic.MAX_SESSIONS)
         .map(([hash, x]) => ({ hash, userId: x.userId, laptopId: x.laptopId,
-          deviceName: x.deviceName, createdAt: x.createdAt, expiresAt: x.expiresAt }));
+          deviceName: x.deviceName, createdAt: x.createdAt, expiresAt: x.expiresAt,
+          gen: x.gen || null }));
       fs.mkdirSync(path.dirname(sessionFile), { recursive: true });
       fs.writeFileSync(sessionFile + '.tmp', JSON.stringify({ v: 1, sessions: rows }, null, 2), { mode: 0o600 });
       fs.renameSync(sessionFile + '.tmp', sessionFile);
@@ -867,7 +898,8 @@ function createMirror(actions, version, opts = {}) {
         if (!(Number(r.expiresAt) > t)) continue;           // expired never revives
         sessions.set(r.hash, { userId: String(r.userId || 'owner').slice(0, 120),
           laptopId, deviceName: String(r.deviceName || 'device').slice(0, 80),
-          createdAt: Number(r.createdAt) || t, expiresAt: Number(r.expiresAt) });
+          createdAt: Number(r.createdAt) || t, expiresAt: Number(r.expiresAt),
+          gen: r.gen ? String(r.gen).slice(0, 128) : null });
       }
       persistSessions(); // prune expired/foreign rows from disk too
     } catch {}
@@ -877,7 +909,7 @@ function createMirror(actions, version, opts = {}) {
   // v1.0.48 inventory/open leases: listing wakes zero views; opening
   // wakes ONE shared host view per account (refcounted across clients);
   // bounded active-view budget; last close draft-safe-sleeps via host.
-  const activeViewBudget = Math.max(1, Math.min(10, Number(opts.activeViewBudget) || 4));
+  const activeViewBudget = Math.max(1, Math.min(10, Number(opts.activeViewBudget) || 5)); // v1.0.77 shown5 leases
   const leases = new Map(); // profileId -> Set<sessionHash> (reserved synchronously, before any await)
   const leaseSeenAt = new Map(); // profileId -> Map<sessionHash, ms>
   const leaseTtlMs = opts.leaseTtlMs ?? 5 * 60 * 1000;
@@ -986,7 +1018,7 @@ function createMirror(actions, version, opts = {}) {
     loginAttempts.delete(ip);
     const token = crypto.randomBytes(32).toString('hex');
     const ttl = opts.loginSessionTtlMs ?? 2 * 60 * 60 * 1000; // short: re-ask next visit
-    const sess = { userId: expectedUserId() || 'owner', laptopId, deviceName: 'web-login', createdAt: t, expiresAt: t + ttl };
+    const sess = { userId: expectedUserId() || 'owner', laptopId, deviceName: 'web-login', createdAt: t, expiresAt: t + ttl, gen: currentGeneration() };
     sessions.set(sha256(token), sess); persistSessions();
     return { status: 200, body: { sessionToken: token, laptopId, userId: sess.userId, expiresAt: sess.expiresAt, testMode } };
   }
@@ -1007,7 +1039,7 @@ function createMirror(actions, version, opts = {}) {
     pairing = null;                 // one-time: consumed
     currentCode = newPairingCode(); // fresh code for the next device
     const token = crypto.randomBytes(32).toString('hex');
-    const sess = { userId, laptopId, deviceName: String((body && body.deviceName) || '').slice(0, 80), createdAt: t, expiresAt: t + sessionTtlMs };
+    const sess = { userId, laptopId, deviceName: String((body && body.deviceName) || '').slice(0, 80), createdAt: t, expiresAt: t + sessionTtlMs, gen: currentGeneration() };
     sessions.set(sha256(token), sess); persistSessions(); // only the hash is kept
     const ack = { ackId: 'ack-' + crypto.randomBytes(6).toString('hex'), hostAckAt: t, testMode };
     try { if (typeof actions.onPaired === 'function') actions.onPaired({ deviceName: sess.deviceName, userId, ...ack }); } catch {}
@@ -1026,6 +1058,12 @@ function createMirror(actions, version, opts = {}) {
     const sess = sessions.get(sessHash);
     if (!sess || sess.laptopId !== laptopId) return null; // scoped to THIS laptop
     if (now() > sess.expiresAt) { sessions.delete(sessHash); persistSessions(); return null; }
+    // v1.0.77 password/identity change invalidates old sessions.
+    const gen = currentGeneration();
+    if (gen && sess.gen && sess.gen !== gen) {
+      sessions.delete(sessHash); persistSessions(); return null;
+    }
+    if (gen && !sess.gen) { sess.gen = gen; persistSessions(); } // legacy adopt once
     return { ...sess, sessHash };
   }
 
@@ -1077,7 +1115,7 @@ function createMirror(actions, version, opts = {}) {
             .map(k => [k, Math.max(0, Math.min(99999, Number((a.historyDiag.counts || {})[k]) || 0))])),
           blocks: Math.max(0, Math.min(99999, Number(a.historyDiag.blocks) || 0)),
           composer: !!a.historyDiag.composer, container: !!a.historyDiag.container,
-          path: ['/', '/chat', '/login', '/other', ''].includes(a.historyDiag.path) ? a.historyDiag.path : '/other',
+          path: ['/', '/chat', '/login', '/settings', '/other', ''].includes(a.historyDiag.path) ? a.historyDiag.path : '/other',
           needsLogin: !!a.historyDiag.needsLogin,
           signInButtons: Math.max(0, Math.min(99, Number(a.historyDiag.signInButtons) || 0)),
           extracted: Math.max(0, Math.min(99999, Number(a.historyDiag.extracted) || 0)),
@@ -1106,7 +1144,7 @@ function createMirror(actions, version, opts = {}) {
             hostClass: ['muse','muse-sub','other','blank'].includes(a.historyDiag.recentAttempt.hostClass) ? a.historyDiag.recentAttempt.hostClass : 'other',
             clickLog: (Array.isArray(a.historyDiag.recentAttempt.clickLog) ? a.historyDiag.recentAttempt.clickLog : [])
               .map(v => String(v || ''))
-              .filter(v => /^(search|chat|more|activity|hamburger|sidebar|home|activate|key|focus|body):(found|missing|clicked|dom|ok|fail|ctrlk|ctrlshiftk|esc|links\d{1,3}|dom\d{1,6}|ov\d{1,3}|\d{1,7})$/.test(v)).slice(0, 32),
+              .filter(v => /^(search|chat|more|activity|hamburger|sidebar|home|activate|key|focus|body|reload):(found|missing|clicked|dom|ok|fail|ctrlk|ctrlshiftk|esc|links\d{1,3}|dom\d{1,6}|ov\d{1,3}|\d{1,7})$/.test(v)).slice(0, 32),
             searchOverlay: (() => { const o=(a.historyDiag.recentAttempt.searchOverlay&&typeof a.historyDiag.recentAttempt.searchOverlay==='object')?a.historyDiag.recentAttempt.searchOverlay:{};
               const n=v=>Math.max(0,Math.min(9999,Number(v)||0));
               return {containers:n(o.containers),inputs:n(o.inputs),options:n(o.options),links:n(o.links),buttons:n(o.buttons),items:n(o.items),visible:n(o.visible)}; })(),
@@ -1114,9 +1152,14 @@ function createMirror(actions, version, opts = {}) {
           recentResult: a.historyDiag.recentResult && typeof a.historyDiag.recentResult === 'object' ? {
             result: ['navigated','still-home','no-links','error']
               .includes(a.historyDiag.recentResult.result) ? a.historyDiag.recentResult.result : 'error',
-            finalPath: ['/', '/chat', '/login', '/other', '']
+            finalPath: ['/', '/chat', '/login', '/settings', '/other', '']
               .includes(a.historyDiag.recentResult.finalPath) ? a.historyDiag.recentResult.finalPath : '/other',
           } : null,
+          // v1.0.78 reason class + tile-reload token (allowlisted)
+          reason: ['tile-asleep','logged-out','needs-login','history-not-loaded','extraction-empty','tile-failed']
+            .includes(a.historyDiag.reason) ? a.historyDiag.reason : null,
+          reload: ['none','ok','fail','cooldown','visible','busy','login','background']
+            .includes(a.historyDiag.reload) ? a.historyDiag.reload : 'none',
         } : null,
         viewStatus: leases.has(profileId) ? 'live'
           : (['live','sleeping','offline','failed'].includes(a.viewStatus) ? a.viewStatus : 'sleeping'),
@@ -1142,7 +1185,11 @@ function createMirror(actions, version, opts = {}) {
         autoInstall: s.update.autoInstall !== false,
       } : null,
       accounts, pendingApprovals: accounts.filter(a => a.needsAllow).map(a => a.id),
-      recentResults: [...commands.values()].slice(-20).map(c => ({ id: c.id, receiptId: c.receiptId, hostAckAt: c.hostAckAt, type: c.type, accountId: c.accountId, profileId: c.profileId, status: c.status, result: c.result, at: c.at })),
+      // v1.0.77 only THIS session's command results (another device's
+      // results/messages never leak into this state).
+      recentResults: [...commands.values()]
+        .filter(c => sess && c.sessHash === sess.sessHash).slice(-20)
+        .map(c => ({ id: c.id, receiptId: c.receiptId, hostAckAt: c.hostAckAt, type: c.type, accountId: c.accountId, profileId: c.profileId, status: c.status, result: c.result, at: c.at })),
     };
     // Idle-poll economy: client echoes stateHash; unchanged state returns
     // a tiny notModified body instead of the full account list.
@@ -1230,13 +1277,16 @@ function createMirror(actions, version, opts = {}) {
     for (const k of Object.keys(payload)) if (/cookie|token|password|session|auth/i.test(k)) delete payload[k];
     if (payload.text != null) payload.text = String(payload.text).slice(0, 8000);
 
-    const prev = commands.get(id);
+    // v1.0.77 dedupe scoped session+type+account+id: the same id from
+    // another session/type/account is a different command.
+    const dedupeKey = engineLogic.commandDedupeKey(sessHash, body.type, accountId, id);
+    const prev = commands.get(dedupeKey);
     if (prev) { // dedupe: replay (incl. after reconnect) never re-executes
       if (prev.promise) await prev.promise;
       return { status: 200, body: { id, receiptId: prev.receiptId, hostAckAt: prev.hostAckAt, status: prev.status, result: prev.result, deduped: true } };
     }
-    const rec = { id, receiptId: 'rcpt-' + crypto.randomBytes(6).toString('hex'), hostAckAt: now(), type: body.type, accountId, profileId: testMode ? 'sample-' + (accountId - 9000) : 'muse-' + accountId, status: 'running', result: null, at: now(), userId: sess.userId };
-    commands.set(id, rec);
+    const rec = { id, receiptId: 'rcpt-' + crypto.randomBytes(6).toString('hex'), hostAckAt: now(), type: body.type, accountId, profileId: testMode ? 'sample-' + (accountId - 9000) : 'muse-' + accountId, status: 'running', result: null, at: now(), userId: sess.userId, sessHash: sessHash || null };
+    commands.set(dedupeKey, rec);
     if (commands.size > 500) commands.delete(commands.keys().next().value);
     rec.promise = (async () => {
       // v1.0.50 use-through-host: message/comment/approve run on the ONE

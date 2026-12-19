@@ -28,8 +28,8 @@ const listen = srv => new Promise(r => srv.listening ? r() : srv.once('listening
     && main.includes('Pause auto approve') && main.includes("'Quit Muse Multi'"));
   ok('close hides to tray in engine mode', main.includes("hideToTray('window close')"));
   ok('start-in-tray after login only, shown deferred (v1.0.38)', main.includes('start-in-tray after login — shown tile creation deferred') && !main.includes("hideToTray('start-in-tray after login')"));
-  ok('hard live pool cap shown<=4 + hidden batch<=2',
-    main.includes('const MAX_HIDDEN_WAKE = 2') && main.includes('maxLive: MAX_SHOWN_VIEWS + MAX_HIDDEN_WAKE'));
+  ok('hard live pool cap shown5+hidden2',
+    main.includes('const MAX_HIDDEN_WAKE = engineLogic.MAX_HIDDEN_WAKE') && main.includes('maxLive: engineLogic.MAX_LIVE_VIEWS'));
   ok('idle shown sleep joins rotation', main.includes('idleSleptShown') && main.includes("ensureHiddenAlwaysAllowViews('idle-sleep')"));
   ok('auto approve pause gates countdown+sweep+wake',
     (main.match(/autoApprovePaused/g) || []).length >= 8
@@ -39,8 +39,8 @@ const listen = srv => new Promise(r => srv.listening ? r() : srv.once('listening
     && main.includes('brief connect/check/sync, then sleep again')
     && main.includes('sleeping again, next wake in'));
   ok('tiers auto/active/low + bulk top', main.includes('function setTier') && main.includes('function bulkTopTier'));
-  ok('auto tier rotates batch<=2 staggered full cycle ~2m',
-    main.includes('scheduleAutoRotation') && main.includes('staggered dues, full cycle about')
+  ok('auto tier rotates batch<=2 staggered, measured cycle logged',
+    main.includes('scheduleAutoRotation') && main.includes('staggered dues, ${measuredCycleLabel()}')
     && main.includes('wakeStartedAt + autoCycleMs()'));
   ok('RAM diagnostics by tier', main.includes('tiers auto=') && main.includes('liveByTier'));
   ok('partitions untouched marker', !main.includes("partition: 'persist:muse-new'"));

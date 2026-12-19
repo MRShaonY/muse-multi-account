@@ -1110,7 +1110,7 @@ const mainWrap = kids => el('main', {}, kids);
   ok('main logs history+parity per fetch, thread/state sources wired',
     mainSrc.includes("source: 'thread'") && mainSrc.includes("source: 'state'")
     && mainSrc.includes('refreshMirrorHistoryForStateFetch')
-    && mainSrc.includes('FetchThrottle(2000)')
+    && mainSrc.includes('FetchThrottle(20000)')
     && mainSrc.includes("logEvent('mirror-parity'"));
   ok('main sleeping open extracts + threadCached + coalesce upgrade wired',
     mainSrc.includes("extractHistory(id, { wake: false, source: 'thread' })")

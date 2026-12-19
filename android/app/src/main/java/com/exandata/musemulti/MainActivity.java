@@ -146,6 +146,33 @@ public class MainActivity extends Activity {
         // v1.0.76: a persisted pending-install name is only ever the
         // exact asset basename for its version — no separators, no
         // traversal, no swapped filename.
+        // v1.0.77 HTTPS + GitHub hosts only for every update fetch
+        // (initial URL and every redirect hop).
+        static boolean isAllowedUpdateUrl(String url) {
+            if (url == null) return false;
+            try {
+                java.net.URL u = new java.net.URL(url);
+                if (!"https".equalsIgnoreCase(u.getProtocol())) return false;
+                String h = u.getHost() == null ? "" : u.getHost().toLowerCase();
+                return h.equals("github.com") || h.equals("api.github.com")
+                    || h.equals("release-assets.githubusercontent.com")
+                    || h.equals("objects.githubusercontent.com");
+            } catch (Exception e) { return false; }
+        }
+        // v1.0.77 APK + SHA must be the exact pair for the SAME
+        // version (the API fallback used to pick any APK asset and
+        // any .sha256 independently — mismatched versions possible).
+        static boolean isExactAssetPair(String apkName, String shaName,
+                String version) {
+            return version != null
+                && apkAssetName(version).equals(apkName)
+                && (apkAssetName(version) + ".sha256").equals(shaName);
+        }
+        static final long MAX_TEXT_BYTES = 1024 * 1024; // API JSON / .sha256
+        static final long MAX_APK_BYTES = 50L * 1024 * 1024;
+        static boolean withinCap(long bytes, long cap) {
+            return bytes >= 0 && bytes <= cap;
+        }
         static boolean isSafePendingName(String name, String version) {
             return name != null && version != null
                 && name.equals(apkAssetName(version))
@@ -475,18 +502,55 @@ public class MainActivity extends Activity {
         final int code;
         HttpStatusException(int code) { super("HTTP " + code); this.code = code; }
     }
+    // v1.0.77 manual redirects: every hop must stay HTTPS on a
+    // GitHub host; HttpURLConnection auto-follow is disabled.
+    private HttpURLConnection openAllowed(String url, String method)
+            throws Exception {
+        String current = url;
+        for (int hop = 0; hop <= 5; hop++) {
+            if (!UpdateLogic.isAllowedUpdateUrl(current)) {
+                throw new Exception("update URL refused (not HTTPS/GitHub host)");
+            }
+            HttpURLConnection c =
+                (HttpURLConnection) new URL(current).openConnection();
+            c.setInstanceFollowRedirects(false);
+            if (method != null) c.setRequestMethod(method);
+            c.setRequestProperty("Accept", "application/vnd.github+json");
+            c.setRequestProperty("User-Agent",
+                "MuseMultiMirror/" + currentVersionName());
+            c.setConnectTimeout(10000); c.setReadTimeout(30000);
+            int code = c.getResponseCode();
+            if (code >= 300 && code < 400) {
+                String loc = c.getHeaderField("Location");
+                c.disconnect();
+                if (loc == null) throw new HttpStatusException(code);
+                current = new URL(new URL(current), loc).toString();
+                continue;
+            }
+            return c;
+        }
+        throw new Exception("too many redirects");
+    }
     private String httpGetText(String url) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setRequestProperty("Accept", "application/vnd.github+json");
-        c.setRequestProperty("User-Agent", "MuseMultiMirror/" + currentVersionName());
-        c.setConnectTimeout(10000); c.setReadTimeout(15000);
+        HttpURLConnection c = openAllowed(url, "GET");
         try {
             int code = c.getResponseCode();
             if (code >= 400) throw new HttpStatusException(code);
+            if (!UpdateLogic.withinCap(Math.max(0, c.getContentLengthLong()),
+                    UpdateLogic.MAX_TEXT_BYTES)
+                    && c.getContentLengthLong() > 0) {
+                throw new Exception("update text over size cap");
+            }
             try (InputStream in = c.getInputStream()) {
                 java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
-                byte[] buf = new byte[8192]; int n;
-                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                byte[] buf = new byte[8192]; int n; long total = 0;
+                while ((n = in.read(buf)) > 0) {
+                    total += n;
+                    if (!UpdateLogic.withinCap(total, UpdateLogic.MAX_TEXT_BYTES)) {
+                        throw new Exception("update text over size cap");
+                    }
+                    out.write(buf, 0, n);
+                }
                 return out.toString("UTF-8");
             }
         } finally { c.disconnect(); }
@@ -510,10 +574,7 @@ public class MainActivity extends Activity {
     }
     private boolean httpHeadOk(String url) {
         try {
-            HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-            c.setRequestMethod("HEAD");
-            c.setRequestProperty("User-Agent", "MuseMultiMirror/" + currentVersionName());
-            c.setConnectTimeout(10000); c.setReadTimeout(15000);
+            HttpURLConnection c = openAllowed(url, "HEAD");
             int code = c.getResponseCode();
             c.disconnect();
             return code >= 200 && code < 400;
@@ -641,17 +702,29 @@ public class MainActivity extends Activity {
                 if (apkName == null && !rateLimited) {
                     try {
                         JSONObject rel = new JSONObject(httpGetText(UpdateLogic.RELEASES_API));
+                        // v1.0.77 exact same-version pair only: tag
+                        // version decides both asset names + URLs.
+                        String tag = rel.optString("tag_name", "")
+                            .replaceFirst("^v", "");
                         JSONArray assets = rel.optJSONArray("assets");
+                        String foundApk = null, foundApkUrl = null;
+                        String foundSha = null, foundShaUrl = null;
                         if (assets != null) for (int i = 0; i < assets.length(); i++) {
                             JSONObject a = assets.optJSONObject(i);
                             if (a == null) continue;
                             String name = a.optString("name", "");
-                            if (UpdateLogic.versionNameOfAsset(name) != null) {
-                                apkName = name; apkUrl = a.optString("browser_download_url", "");
-                                avail = UpdateLogic.versionNameOfAsset(name);
-                            } else if (name.endsWith("-qa.apk.sha256")) {
-                                shaUrl = a.optString("browser_download_url", "");
+                            String dl = a.optString("browser_download_url", "");
+                            if (!UpdateLogic.isAllowedUpdateUrl(dl)) continue;
+                            if (name.equals(UpdateLogic.apkAssetName(tag))) {
+                                foundApk = name; foundApkUrl = dl;
+                            } else if (name.equals(
+                                    UpdateLogic.apkAssetName(tag) + ".sha256")) {
+                                foundSha = name; foundShaUrl = dl;
                             }
+                        }
+                        if (UpdateLogic.isExactAssetPair(foundApk, foundSha, tag)) {
+                            apkName = foundApk; apkUrl = foundApkUrl;
+                            shaUrl = foundShaUrl; avail = tag;
                         }
                     } catch (HttpStatusException e) {
                         if (UpdateLogic.isRateLimited(e.code)) rateLimited = true;
@@ -724,16 +797,28 @@ public class MainActivity extends Activity {
                 // Keep the previous APK file for rollback.
                 File[] old = dir.listFiles((d, n) -> n.endsWith("-qa.apk") && !n.equals(apkName));
                 // (old files stay in updates/ untouched = rollback copy)
-                HttpURLConnection c = (HttpURLConnection) new URL(apkUrl).openConnection();
-                c.setRequestProperty("User-Agent", "MuseMultiMirror/" + currentVersionName());
-                c.setConnectTimeout(10000); c.setReadTimeout(30000);
+                if (!UpdateLogic.isAllowedUpdateUrl(apkUrl)
+                        || !UpdateLogic.isAllowedUpdateUrl(shaUrl)) {
+                    showUpdateStatus("Refused: update URL is not HTTPS/GitHub. / বাতিল: আপডেট URL ঠিক নয়।");
+                    return;
+                }
+                HttpURLConnection c = openAllowed(apkUrl, "GET");
                 long total = c.getContentLengthLong();
+                if (total > UpdateLogic.MAX_APK_BYTES) {
+                    c.disconnect();
+                    showUpdateStatus("Refused: APK over size cap. / বাতিল: APK অনেক বড়।");
+                    return;
+                }
                 long done = 0;
                 try (InputStream in = c.getInputStream();
                      OutputStream out = new FileOutputStream(dest)) {
                     byte[] buf = new byte[16384]; int n;
                     while ((n = in.read(buf)) > 0) {
-                        out.write(buf, 0, n); done += n;
+                        done += n;
+                        if (!UpdateLogic.withinCap(done, UpdateLogic.MAX_APK_BYTES)) {
+                            throw new Exception("APK over size cap");
+                        }
+                        out.write(buf, 0, n);
                         if (total > 0) {
                             final int pct = (int) (done * 100 / total);
                             runOnUiThread(() -> {

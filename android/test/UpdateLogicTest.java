@@ -95,8 +95,37 @@ public class UpdateLogicTest {
             && !MainActivity.UpdateLogic.isSafePendingName(
                 "Muse-Multi-Mirror-1.0.75-qa.apk", "1.0.76")
             && !MainActivity.UpdateLogic.isSafePendingName(null, "1.0.76"));
-        ok("versionCode 1.0.76 -> 1076",
-            MainActivity.UpdateLogic.versionCodeOf("1.0.76") == 1076);
+        ok("versionCode 1.0.77 -> 1077",
+            MainActivity.UpdateLogic.versionCodeOf("1.0.77") == 1077);
+        // v1.0.77 exact same-version APK+SHA pair, HTTPS hosts, caps.
+        ok("exact asset pair same version",
+            MainActivity.UpdateLogic.isExactAssetPair(
+                "Muse-Multi-Mirror-1.0.77-qa.apk",
+                "Muse-Multi-Mirror-1.0.77-qa.apk.sha256", "1.0.77")
+            && !MainActivity.UpdateLogic.isExactAssetPair(
+                "Muse-Multi-Mirror-1.0.77-qa.apk",
+                "Muse-Multi-Mirror-1.0.76-qa.apk.sha256", "1.0.77")
+            && !MainActivity.UpdateLogic.isExactAssetPair(
+                "Muse-Multi-Mirror-1.0.76-qa.apk",
+                "Muse-Multi-Mirror-1.0.77-qa.apk.sha256", "1.0.77"));
+        ok("https github hosts only",
+            MainActivity.UpdateLogic.isAllowedUpdateUrl(
+                "https://github.com/MRShaonY/muse-multi-account/releases/download/v1.0.77/x")
+            && MainActivity.UpdateLogic.isAllowedUpdateUrl(
+                "https://release-assets.githubusercontent.com/x")
+            && MainActivity.UpdateLogic.isAllowedUpdateUrl(
+                "https://api.github.com/repos/x")
+            && !MainActivity.UpdateLogic.isAllowedUpdateUrl("http://github.com/x")
+            && !MainActivity.UpdateLogic.isAllowedUpdateUrl("https://evil.example.com/x")
+            && !MainActivity.UpdateLogic.isAllowedUpdateUrl(null));
+        ok("size caps text/apk",
+            MainActivity.UpdateLogic.withinCap(1024, MainActivity.UpdateLogic.MAX_TEXT_BYTES)
+            && !MainActivity.UpdateLogic.withinCap(
+                MainActivity.UpdateLogic.MAX_TEXT_BYTES + 1,
+                MainActivity.UpdateLogic.MAX_TEXT_BYTES)
+            && !MainActivity.UpdateLogic.withinCap(
+                MainActivity.UpdateLogic.MAX_APK_BYTES + 1,
+                MainActivity.UpdateLogic.MAX_APK_BYTES));
 
         System.out.println("\n" + pass + " passed, " + fail + " failed");
         if (fail > 0) System.exit(1);

@@ -14,6 +14,7 @@
       "preload-ui.js",
       "sync.js",
       "companion.js",
+      "engine-logic.js",
       "history.js",
       "accounts.json",
       "firebase-config.example.json",
@@ -71,7 +72,7 @@
   "dependencies": {
     "electron-updater": "^6.3.0"
   },
-  "description": "Muse Multi v1.0.76 — simple Windows browser for Muse: many saved accounts, choose 1-5 simultaneous views, web login + WhatsApp-like chat",
+  "description": "Muse Multi v1.0.78 — simple Windows browser for Muse: many saved accounts, choose 1-5 simultaneous views, web login + WhatsApp-like chat",
   "devDependencies": {
     "electron": "^32.0.0",
     "electron-builder": "^25.0.0"
@@ -86,5 +87,5 @@
     "start": "electron .",
     "make-ui-bundle": "node scripts/make-ui-bundle.js"
   },
-  "version": "1.0.76"
+  "version": "1.0.78"
 }

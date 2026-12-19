@@ -46,8 +46,30 @@ const MAX_TOTAL_BYTES = 5 * 1024 * 1024;
 const REQUIRED_FILES = ['index.html', 'renderer.js', 'styles.css'];
 // Test hook (VM mock server); unset in normal use. When set, the
 // manifest is fetched from exactly this URL and the bundle asset from
-// the same directory.
-const MANIFEST_URL_OVERRIDE = process.env.MUSE_MULTI_UI_MANIFEST_URL || null;
+// the same directory. v1.0.77: IGNORED in packaged builds (env must
+// never redirect the UI bundle source on the owner's PC).
+function isPackagedBuild() {
+  if (String(__dirname).includes('app.asar')) return true;
+  return !!(process.versions && process.versions.electron && !process.defaultApp);
+}
+const PACKAGED_BUILD = isPackagedBuild();
+const MANIFEST_URL_OVERRIDE = PACKAGED_BUILD
+  ? null : (process.env.MUSE_MULTI_UI_MANIFEST_URL || null);
+// v1.0.77 HTTPS + expected-host redirects (packaged); loopback http
+// only for the unpackaged VM mock server.
+const UI_HOSTS = new Set(['github.com',
+  'release-assets.githubusercontent.com', 'objects.githubusercontent.com']);
+function validateUiUrl(url, packaged) {
+  let u;
+  try { u = new URL(String(url)); } catch { return false; }
+  const isPackaged = packaged == null ? PACKAGED_BUILD : !!packaged;
+  if (!isPackaged) {
+    if (u.protocol === 'https:') return UI_HOSTS.has(u.hostname);
+    return u.protocol === 'http:'
+      && ['127.0.0.1', 'localhost', '::1'].includes(u.hostname);
+  }
+  return u.protocol === 'https:' && UI_HOSTS.has(u.hostname);
+}
 
 function parseSemver(v) {
   const m = String(v || '').trim().replace(/^v/i, '').match(/^(\d+)\.(\d+)\.(\d+)$/);
@@ -84,12 +106,35 @@ function parseManifest(text) {
   if (!parseSemver(m.minAppVersion)) throw new Error('ui-manifest.json has no valid minAppVersion');
   if (typeof m.sha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(m.sha256)) throw new Error('ui-manifest.json has no valid sha256');
   if (!Number.isInteger(m.size) || m.size <= 0 || m.size > MAX_BUNDLE_BYTES) throw new Error('ui-manifest.json size missing or over cap');
+  // v1.0.77 per-file hashes: manifest.files = {name: sha256}. Old
+  // manifests without files stay valid (back-compat); when present
+  // every entry must be a whitelisted renderer file + real hash.
+  let files = null;
+  if (m.files != null) {
+    if (typeof m.files !== 'object' || Array.isArray(m.files)) {
+      throw new Error('ui-manifest.json files is not an object');
+    }
+    files = {};
+    for (const [name, hash] of Object.entries(m.files)) {
+      if (!validateEntryName(name) || name.includes('/')) {
+        throw new Error(`ui-manifest.json file entry rejected: ${name}`);
+      }
+      if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/i.test(hash)) {
+        throw new Error(`ui-manifest.json file hash invalid: ${name}`);
+      }
+      files[name] = hash.toLowerCase();
+    }
+    for (const req of REQUIRED_FILES) {
+      if (!files[req]) throw new Error(`ui-manifest.json files missing ${req}`);
+    }
+  }
   return {
     uiVersion: String(m.uiVersion).replace(/^v/i, ''),
     minAppVersion: String(m.minAppVersion).replace(/^v/i, ''),
     sha256: m.sha256.toLowerCase(),
     size: m.size,
     notes: typeof m.notes === 'string' ? m.notes.slice(0, 200) : '',
+    ...(files ? { files } : {}),
   };
 }
 
@@ -97,6 +142,10 @@ function httpGet(url, redirectsLeft) {
   return new Promise((resolve, reject) => {
     let u;
     try { u = new URL(url); } catch (e) { reject(e); return; }
+    if (!validateUiUrl(u.href)) {
+      reject(new Error(`UI update URL refused (not HTTPS/expected host): ${u.protocol}//${u.hostname}`));
+      return;
+    }
     const lib = u.protocol === 'http:' ? http : https;
     const req = lib.get(u, { headers: { 'User-Agent': 'Muse-Multi-UI-Updater' } }, (res) => {
       if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirectsLeft > 0) {
@@ -296,6 +345,7 @@ function writeActive(userData, pointer) {
   fs.mkdirSync(bundleRoot(userData), { recursive: true });
   const tmp = activePointerPath(userData) + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(pointer, null, 2));
+  try { const fd = fs.openSync(tmp, 'r+'); fs.fsyncSync(fd); fs.closeSync(fd); } catch {}
   fs.renameSync(tmp, activePointerPath(userData));
 }
 function bundleDir(userData, uiVersion) { return path.join(bundleRoot(userData), uiVersion); }
@@ -309,10 +359,33 @@ function validateBundleDir(dir, uiVersion, appVersion) {
       const st = fs.statSync(path.join(dir, req));
       if (!st.isFile() || st.size === 0 || st.size > MAX_ENTRY_BYTES) return null;
     }
+    // v1.0.77 per-file hash verification at stage/startup/rollback
+    // (validateBundleDir is the single gate for all three). Old
+    // manifests without files pass on the checks above (back-compat).
+    if (manifest.files) {
+      for (const [name, hash] of Object.entries(manifest.files)) {
+        const data = fs.readFileSync(path.join(dir, name));
+        if (data.length > MAX_ENTRY_BYTES || sha256Hex(data) !== hash) return null;
+      }
+    }
     return manifest;
   } catch { return null; }
 }
 function sha256Hex(buf) { return crypto.createHash('sha256').update(buf).digest('hex'); }
+// v1.0.77 rename-aside fallback: a locked staging/dest folder (AV,
+// shell still reading the active bundle) must not kill staging with
+// ENOTEMPTY/EPERM. Remove robustly; if it survives, rename it aside
+// so the target path is free, best-effort delete the aside copy.
+function removeTreeAside(dir) {
+  try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }); } catch {}
+  if (!fs.existsSync(dir)) return true;
+  const aside = `${dir}.stale-${Date.now()}`;
+  try {
+    fs.renameSync(dir, aside);
+    try { fs.rmSync(aside, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }); } catch {}
+    return !fs.existsSync(dir);
+  } catch { return false; }
+}
 
 // Check the manifest; download + verify + stage a newer bundle.
 // Returns {status:'up-to-date'|'incompatible'|'staged', manifest?, dir?}
@@ -346,22 +419,33 @@ async function checkAndStage({ userData, appVersion, currentUiVersion, latestUrl
     throw new Error('bundle SHA-256 mismatch — discarded');
   }
   const stageDir = path.join(stagingRoot(userData), manifest.uiVersion);
-  fs.rmSync(stageDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+  if (!removeTreeAside(stageDir)) throw new Error('UI staging folder is locked — will retry');
   extractBundleZip(zipBuf, stageDir);
   fs.writeFileSync(path.join(stageDir, MANIFEST_NAME), JSON.stringify(manifest, null, 2));
   if (!validateBundleDir(stageDir, manifest.uiVersion, appVersion)) {
-    fs.rmSync(stageDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
-    throw new Error('staged bundle failed validation');
+    removeTreeAside(stageDir);
+    throw new Error('staged bundle failed validation (incl. per-file hashes)');
   }
   const destDir = bundleDir(userData, manifest.uiVersion);
-  fs.rmSync(destDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+  if (!removeTreeAside(destDir)) throw new Error('UI bundle folder is locked — will retry');
   fs.mkdirSync(bundleRoot(userData), { recursive: true });
-  fs.renameSync(stageDir, destDir);
+  try {
+    fs.renameSync(stageDir, destDir);
+  } catch {
+    // Cross-device/locked rename: copy then remove staging aside.
+    fs.cpSync(stageDir, destDir, { recursive: true });
+    removeTreeAside(stageDir);
+  }
+  if (!validateBundleDir(destDir, manifest.uiVersion, appVersion)) {
+    removeTreeAside(destDir);
+    throw new Error('staged bundle failed validation after move');
+  }
   return { status: 'staged', manifest, dir: destDir };
 }
 
 module.exports = {
-  ALLOWED_EXT, MANIFEST_NAME, MAX_BUNDLE_BYTES, REQUIRED_FILES,
+  ALLOWED_EXT, MANIFEST_NAME, MAX_BUNDLE_BYTES, PACKAGED_BUILD, REQUIRED_FILES,
+  isPackagedBuild, removeTreeAside, validateUiUrl,
   assetUrlsForTag, bundleAssetName, bundleDir, bundleRoot, checkAndStage,
   compareSemver, extractBundleZip, isNewer, isOwnRepoAssetUrl,
   latestReleaseTag, makeZip, parseManifest, parseSemver, readActive,

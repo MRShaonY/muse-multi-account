@@ -36,8 +36,10 @@ ok('marker: older lastSeen + existing login = just-installed',
   authEntry.decideJustInstalled({ lastSeenVersion: '1.0.45', currentVersion: CUR, loginRecord: rec }) === true);
 ok('marker: same lastSeen = no marker (normal launch)',
   authEntry.decideJustInstalled({ lastSeenVersion: CUR, currentVersion: CUR, loginRecord: rec }) === false);
-ok('marker: installer marker file naming current version counts',
-  authEntry.decideJustInstalled({ lastSeenVersion: CUR, currentVersion: CUR, loginRecord: rec, markerVersion: CUR }) === true);
+ok('marker: installer marker same-version does NOT count (v1.0.77 strictly newer)',
+  authEntry.decideJustInstalled({ lastSeenVersion: CUR, currentVersion: CUR, loginRecord: rec, markerVersion: CUR }) === false);
+ok('marker: installer marker strictly newer counts',
+  authEntry.decideJustInstalled({ lastSeenVersion: '1.0.45', currentVersion: CUR, loginRecord: rec, markerVersion: CUR }) === true);
 ok('marker: installer marker for other version ignored',
   authEntry.decideJustInstalled({ lastSeenVersion: CUR, currentVersion: CUR, loginRecord: rec, markerVersion: '1.0.45' }) === false);
 d = authEntry.decideCancelEntry({ loggedIn: false, cloudRelogin: false, loginRecord: rec, lastSeenVersion: null, currentVersion: CUR, justInstalled: true });
@@ -100,7 +102,7 @@ ok('main: entry writes lastSeenVersion locally, clears marker',
   main.includes('enteredVersionState(app.getVersion())')
   && main.includes('written locally on entry'));
 ok('main: cancel decision receives justInstalled marker',
-  main.includes('justInstalled: diagState.justInstalledVersion === app.getVersion()'));
+  main.includes('justInstalled: justInstalledActive()'));
 ok('partitions untouched marker', !main.includes("partition: 'persist:muse-new'"));
 
 ok('v1.0.58: second-instance argv --qa-enter enters (packaged relaunch)',

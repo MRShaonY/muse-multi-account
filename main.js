@@ -25,6 +25,9 @@ const mirrorHistory = require('./history'); // v1.0.35 tile chat-history extract
 const authEntry = require('./auth-entry'); // v1.0.45 install-over Cancel + QA enter decisions
 const accountsStore = require('./accounts-store'); // v1.0.56 accounts in userData (names survive updates)
 const companionMod = require('./companion'); // v1.0.62 staggerPlan + mirror server (no Electron deps)
+const engineLogic = require('./engine-logic'); // v1.0.77 pure tier/cap/aaAll decisions
+// v1.0.77: update env test hooks are ignored in packaged builds.
+function updateEnvHook(name) { return app.isPackaged ? undefined : process.env[name]; }
 
 // Test hook (VM fake-Muse server); unset in normal use.
 const MUSE_URL = process.env.MUSE_MULTI_URL || 'https://muse.ai';
@@ -39,14 +42,14 @@ const COMPANION_PORT = 4780;
 
 const PALETTE = ['#7c5cff', '#0ea5e9', '#22c55e', '#f59e0b', '#ef4444', '#ec4899', '#14b8a6', '#f97316', '#a855f7', '#64748b'];
 const DELAYS = [3, 4, 5]; // seconds — user-chosen auto-allow delay
-// v1.0.27 Lite: up to 100 SAVED profiles, but only 1-4 shown/active
+// v1.0.27 Lite: up to 100 SAVED profiles, but only 1-5 shown/active
 // tiles at a time (layout). Hidden Always-Allow-ON accounts are NOT
 // all live any more: they wake one rotation slot at a time for their
 // approval check, then sleep (view destroyed; login stays in the
 // persist:muse-<id> partition on disk). Hidden OFF accounts have no
 // view at all. Shown tiles stay live (no idle sleep for shown tiles).
 const MAX_ACCOUNTS = 100;
-const MAX_SHOWN_VIEWS = 5; // v1.0.50 owner chooses 2-3, optionally 4-5 simultaneous
+const MAX_SHOWN_VIEWS = engineLogic.MAX_SHOWN_VIEWS; // 5 shown (owner chooses 2-3, optionally 4-5); live cap = shown5+hidden2=7, tray total 2
 function clampLayout(n) {
   const v = Number(n);
   if (!Number.isFinite(v) || v < 1) return 4;
@@ -199,7 +202,7 @@ let engineStartHideDone = false;
 const historyStore = new mirrorHistory.HistoryStore();
 let mirrorHistoryTimer = null;
 const mirrorHistoryLogSig = {}; // id -> last logged strategy/count signature
-const mirrorHistoryFetchGate = new mirrorHistory.FetchThrottle(2000); // state-fetch re-extract throttle
+const mirrorHistoryFetchGate = new mirrorHistory.FetchThrottle(20000); // v1.0.77 state re-extract throttle 20s (was 2s: every poll re-extracted every live tile)
 const mirrorHistoryInFlight = new Map(); // id -> extraction promise (coalesce concurrent fetches)
 const historyExtractIds = new Set(); // v1.0.65 ids extracting now: park full-size offscreen (never 0x0)
 const mirrorHistorySavedSig = {}; // id -> last persisted history signature
@@ -219,7 +222,7 @@ let diagUploadStatus = '';
 // v1.0.23 diagnostics gap fix: persisted last-upload / last-seen-version
 // so app-entered, resume, version-change and stale (>1h) uploads fire
 // across restarts and are not suppressed by debounce/change-hash.
-let diagState = { lastUploadAt: 0, lastSeenVersion: null, lastHash: null, pending: false, justInstalledVersion: null };
+let diagState = { lastUploadAt: 0, lastSeenVersion: null, lastHash: null, pending: false, justInstalledVersion: null, justInstalledAt: null };
 let diagVersionChanged = false;
 let diagLastUploadAt = 0;
 let diagLastHash = null;
@@ -447,7 +450,7 @@ let autoInstallDeferredSince = 0;
 let autoInstallPostponedVersion = null; // Cancel pressed for this version
 let autoInstallPostponedUntil = 0; // v1.0.76 postpone deadline (in-memory: next launch retries)
 const autoInstallAttempted = new Set(); // versions auto-attempted this launch
-const AUTO_INSTALL_DELAY_MS = Number(process.env.MUSE_MULTI_AUTO_INSTALL_DELAY_MS) || 10000; // test hook
+const AUTO_INSTALL_DELAY_MS = Number(updateEnvHook('MUSE_MULTI_AUTO_INSTALL_DELAY_MS')) || 10000; // test hook
 // v1.0.13 failure honesty: set on launch when a pending update did NOT
 // install (apply rolled back). The update control then says "Update
 // failed to install — click to retry" instead of silently showing
@@ -474,7 +477,7 @@ function updateFailureMessage(version, count, error) {
 // automatic retry with backoff (5/10/20/40/60 min by failure count),
 // click retry clears the block and falls back to the other route
 // (NSIS <-> zip) when the first route cannot start.
-const UPDATE_RETRY_BASE_MS = Number(process.env.MUSE_MULTI_UPDATE_RETRY_BASE_MS) || 5 * 60 * 1000;
+const UPDATE_RETRY_BASE_MS = Number(updateEnvHook('MUSE_MULTI_UPDATE_RETRY_BASE_MS')) || 5 * 60 * 1000;
 function updateRetryBackoffMs(count) {
   const n = Math.max(1, Number(count) || 1);
   return Math.min(60 * 60 * 1000, UPDATE_RETRY_BASE_MS * (2 ** (n - 1)));
@@ -530,13 +533,13 @@ let updateCheckTimer = null;
 // update must be truly automatic"): periodic check every 5 min (was
 // 30 min), focus debounce 5 min, plus companion-request and tray-show
 // triggers below — no manual click is ever needed.
-const UPDATE_CHECK_INTERVAL_MS = Number(process.env.MUSE_MULTI_UPDATE_CHECK_MS) || 5 * 60 * 1000;
-const UPDATE_FOCUS_DEBOUNCE_MS = Number(process.env.MUSE_MULTI_UPDATE_FOCUS_DEBOUNCE_MS) || 5 * 60 * 1000;
+const UPDATE_CHECK_INTERVAL_MS = Number(updateEnvHook('MUSE_MULTI_UPDATE_CHECK_MS')) || 5 * 60 * 1000;
+const UPDATE_FOCUS_DEBOUNCE_MS = Number(updateEnvHook('MUSE_MULTI_UPDATE_FOCUS_DEBOUNCE_MS')) || 5 * 60 * 1000;
 // v1.0.53: any companion/mirror request (phone/browser opening the fixed
 // link, polling state) also triggers a check, globally throttled so
 // unauthenticated spam cannot hammer it: at most one request-triggered
 // check per minute, fire-and-forget, never delays the response.
-const UPDATE_COMPANION_THROTTLE_MS = Number(process.env.MUSE_MULTI_UPDATE_COMPANION_THROTTLE_MS) || 60 * 1000;
+const UPDATE_COMPANION_THROTTLE_MS = Number(updateEnvHook('MUSE_MULTI_UPDATE_COMPANION_THROTTLE_MS')) || 60 * 1000;
 let lastCompanionUpdateCheckAt = 0;
 // Auto-update triggers (user 2026-12-14: the app must update by itself
 // whenever it comes online, zero clicks): startup pre-login, after
@@ -544,8 +547,8 @@ let lastCompanionUpdateCheckAt = 0;
 // poll transition), window focus, tray show/open/restore, any
 // companion/mirror request (throttled), and every 5 min. Sidebar click
 // only speeds a check up; it is never required.
-const UPDATE_ONLINE_DEBOUNCE_MS = Number(process.env.MUSE_MULTI_UPDATE_ONLINE_DEBOUNCE_MS) || 5 * 1000;
-const UPDATE_NET_POLL_MS = Number(process.env.MUSE_MULTI_UPDATE_NET_POLL_MS) || 60 * 1000;
+const UPDATE_ONLINE_DEBOUNCE_MS = Number(updateEnvHook('MUSE_MULTI_UPDATE_ONLINE_DEBOUNCE_MS')) || 5 * 1000;
+const UPDATE_NET_POLL_MS = Number(updateEnvHook('MUSE_MULTI_UPDATE_NET_POLL_MS')) || 60 * 1000;
 let lastUpdateCheckStartedAt = 0;
 let lastUpdateCheckFailed = false;
 let updateCheckInFlight = false;
@@ -600,9 +603,17 @@ function cacheLocalCredential(id, password) {
   // after a successful Firebase login so the same ID + password still
   // opens the app with no network. One ID, one password, either way.
   const salt = crypto.randomBytes(16).toString('hex');
+  // v1.0.77 login generation: preserved when id+password are the
+  // same credential re-cached; a NEW generation when the password
+  // or identity changes — companion sessions from the old
+  // generation are invalidated (see companion auth()).
+  const sameCredential = !!loginRecord && loginRecord.id === id
+    && verifyPassword(password, loginRecord);
+  const generation = sameCredential && loginRecord.generation
+    ? loginRecord.generation : crypto.randomBytes(16).toString('hex');
   saveLoginRecord({
     algo: 'scrypt', createdAt: new Date().toISOString(), hash: hashPassword(password, salt),
-    id, salt, version: 1,
+    id, salt, version: 1, generation,
   });
 }
 function localCredentialMatches(id, password) {
@@ -1069,7 +1080,8 @@ function beginTileLoad(id, rawUrl, opts) {
       + ` — using ${urlHostPath(target)} instead`);
   }
   cancelNavLoadTimer(id, 'new navigation');
-  const view = ensureView(acc);
+  const view = ensureView(acc, o.reason || (visibleIds().includes(id) ? 'shown' : 'background'));
+  if (!view) return false; // v1.0.77 background admission deferred at cap
   const st = viewLoadState(id);
   const gen = (st.loadGen || 0) + 1;
   viewLoad.set(id, { certInfo: null, error: null, everLoaded: st.everLoaded, lastError: null, loadGen: gen, loadStartedAt: Date.now(), status: 'loading', url: '' });
@@ -1102,15 +1114,16 @@ function beginTileLoad(id, rawUrl, opts) {
     return false;
   }
 }
-function startLoad(id, force) {
+function startLoad(id, force, reason) {
   const acc = ACCOUNTS.find(a => a.id === id);
-  if (!acc || !loggedIn) return;
+  if (!acc || !loggedIn) return false;
   const st = viewLoadState(id);
-  if (!force && ['loaded', 'loading', 'failed'].includes(st.status)) return;
+  if (!force && ['loaded', 'loading', 'failed'].includes(st.status)) return true;
   logEvent('view-load-start', id, 'load started (v1.0.62 staggered on multi-tile startup)');
   // Retry/reload returns to the verified last-good chat, else home —
   // never an internal/error page.
-  beginTileLoad(id, lastGoodOrHome(id), { kind: 'load' });
+  return beginTileLoad(id, lastGoodOrHome(id),
+    { kind: 'load', reason: reason || (visibleIds().includes(id) ? 'shown' : 'background') });
 }
 // Wake every shown tile that has not loaded yet — all together, instantly.
 function syncTileLoading() {
@@ -1452,6 +1465,13 @@ function applyStateObject(s) {
       if (known.has(Number(k)) && ['auto', 'active', 'low'].includes(v)) accountTiers[k] = v;
     }
   }
+  if (s.accountPrevTiers && typeof s.accountPrevTiers === 'object') {
+    accountPrevTiers = {};
+    for (const [k, v] of Object.entries(s.accountPrevTiers)) {
+      if (known.has(Number(k)) && ['active', 'low'].includes(v)) accountPrevTiers[k] = v;
+    }
+  }
+  if (typeof s.allAutoApproveOn === 'boolean') allAutoApproveOn = s.allAutoApproveOn;
   if ([1, 3, 5, 10, 24].includes(s.lowTierHours)) lowTierHours = s.lowTierHours;
   if (s.tierLastSyncAt && typeof s.tierLastSyncAt === 'object') tierLastSyncAt = s.tierLastSyncAt;
   if (s.mirrorSeen && typeof s.mirrorSeen === 'object') historyStore.restoreSeen(s.mirrorSeen);
@@ -1500,7 +1520,24 @@ function loadState() {
   }
   /* first run — defaults stand */
 }
+// v1.0.77 perf: saveState is DEBOUNCED/coalesced (300ms). It used to
+// serialize the whole state (incl. persisted history for up to 100
+// profiles) + copy .bak + rename on EVERY call — tier changes, history
+// reads and toggles fired it many times a second. Bursts now write
+// once. flushSaveState() is the synchronous path for quit/update/
+// window-close, where the write must land before the process goes.
+let saveStateTimer = null;
+let saveStateDirty = false;
 function saveState() {
+  saveStateDirty = true;
+  if (saveStateTimer) return; // coalesce: pending write reads latest state
+  saveStateTimer = setTimeout(() => { saveStateTimer = null; flushSaveState(); }, 300);
+  if (saveStateTimer.unref) saveStateTimer.unref();
+}
+function flushSaveState() {
+  if (saveStateTimer) { clearTimeout(saveStateTimer); saveStateTimer = null; }
+  if (!saveStateDirty) return;
+  saveStateDirty = false;
   try {
     const data = JSON.stringify({
       activity, alwaysAllow: [...alwaysAllow], autoFront, delays, history,
@@ -1511,11 +1548,12 @@ function saveState() {
       lastGoodUrls: { chat: lastGoodChatUrl, muse: lastGoodMuseUrl },
       accountNames: ACCOUNTS.map(a => ({ id: a.id, name: a.name, autoName: a.autoName || null, nameSource: a.nameSource || null })),
       engineMode, startInTray, autoStartEngine, idleSleepMinutes, engineNoticeShown, trayDefaultV55,
-      accountTiers, lowTierHours, tierLastSyncAt,
+      accountTiers, accountPrevTiers, allAutoApproveOn, lowTierHours, tierLastSyncAt,
       nextAccountIdFloor,
     }, null, 2);
     const tmp = statePath() + '.tmp';
     fs.writeFileSync(tmp, data);
+    try { updater.fsyncFileSync(tmp); } catch {} // v1.0.77 fsync before rename
     try {
       if (fs.existsSync(statePath())) fs.copyFileSync(statePath(), stateBackupPath());
     } catch {}
@@ -1542,6 +1580,14 @@ function gridDims(n) {
   if (n === 4) return { cols: 2, rows: 2 };
   return { cols: 3, rows: 2 }; // 5 shown
 }
+// v1.0.77 just-installed entry window: marker version == current,
+// strictly newer than last entered (or legacy null), within 72h.
+function justInstalledActive() {
+  return diagState.justInstalledVersion === app.getVersion()
+    && authEntry.markerFresh(diagState.justInstalledAt, Date.now())
+    && (!diagState.lastSeenVersion
+      || authEntry.isStrictlyNewer(app.getVersion(), diagState.lastSeenVersion));
+}
 function authPayload() {
   return {
     firebase: !!firebaseConfig, // a valid firebase-config.json is present
@@ -1563,7 +1609,7 @@ function authPayload() {
     // changed since last run) — Cancel on the gate enters the app.
     installOverEntry: !loggedIn && authEntry.hasLoginRecord(loginRecord)
       && (authEntry.versionChangedSinceLastRun(diagState.lastSeenVersion, app.getVersion())
-        || diagState.justInstalledVersion === app.getVersion()),
+        || justInstalledActive()),
   };
 }
 function statePayload() {
@@ -1604,9 +1650,8 @@ function pushState() { if (win) win.webContents.send('state', statePayload()); }
 // v1.0.23: hidden Always-Allow-ON accounts must still auto-approve
 // while not on screen. v1.0.27 Lite changes HOW, for RAM: they are no
 // longer all live offscreen at once. Up to 100 profiles can be saved,
-// only 1-4 tiles are shown, and hidden ON accounts WAKE in rotation
-// (slots = max(1, 4 - shown), so layout 1 wakes up to 3 hidden and
-// layout 4 wakes 1 — peak live views = shown + rotation slots, never
+// only 1-5 tiles are shown, and hidden ON accounts WAKE in rotation
+// (hidden batch <=2 — peak live views = shown5 + hidden2 = 7 max, never
 // one view per saved profile), run their approval check (direct
 // detection + tile-scan + full sweep), then SLEEP: the view is
 // destroyed and only the on-disk partition (login) remains. Hidden
@@ -1628,7 +1673,56 @@ let hiddenFailedRetryAt = {}; // id -> last failed-load retry
 let liteAwakeHidden = new Set(); // ids currently woken for a hidden check
 let liteWakeNextAt = {}; // id -> earliest next rotation wake
 let liteWakePriority = []; // ids to wake first (just turned ON / manual)
-let liteLastWakeAt = {}; // id -> last wake start (cycle estimate)
+let liteLastWakeAt = {}; // id -> last wake start
+let liteWakeStarts = {}; // v1.0.77 id -> recent wake starts (measured cycle, not configured)
+let tierYieldLogAt = 0; // v1.0.77 throttle for tier-yield log lines
+let tierSchedulerStartedAt = 0; // v1.0.77 overdue baseline for never-synced tiers
+function measuredCycleLabel() {
+  const ms = engineLogic.measuredCycleMs(liteWakeStarts);
+  return ms ? `measured cycle ~${Math.max(1, Math.round(ms / 60000))}m`
+    : `cycle not yet measured (configured ${Math.max(1, Math.round(autoCycleMs() / 60000))}m)`;
+}
+// v1.0.77 tier starvation: active/low overdue >2x interval must not
+// wait forever behind the auto rotation filling every tray slot.
+function overdueTierRows(now) {
+  return engineLogic.overdueTierAccounts(ACCOUNTS.map(a => ({
+    id: a.id, tier: tierOf(a.id),
+    lastSyncAt: tierLastSyncAt[a.id] || tierSchedulerStartedAt || 0,
+    intervalMs: tierIntervalMs(tierOf(a.id)),
+    hidden: isHiddenAccount(a.id), live: views.has(a.id),
+  })), now || Date.now(), 2);
+}
+// v1.0.77 single admission count: views.size is THE live count for
+// ensureView and ensureViewLoaded alike. Cap: tray total 2, else
+// shown (chosen layout, <=5) + hidden batch 2, maxLive 7.
+function liveCap() {
+  if (trayCapActive()) return MAX_TRAY_LIVE;
+  return Math.min(engineLogic.MAX_LIVE_VIEWS, visibleIds().length + MAX_HIDDEN_WAKE);
+}
+function admissionFor(id, reason) {
+  const explicit = visibleIds().includes(id) && !idleSleptShown.has(id)
+    || mirrorLeasedIds.has(id) || remoteLoginIds.has(id)
+    || engineLogic.isExplicitWakeReason(reason);
+  return { ...engineLogic.admissionDecision(
+    { live: views.size, cap: liveCap(), explicit }), explicit, cap: liveCap() };
+}
+// Rotation yields to explicit leases / overdue tiers: sleep one
+// non-busy rotation (then tier) view that no client leases.
+function yieldRotationSlot(forId, why) {
+  const candidates = [...liteAwakeHidden, ...tierAwake]
+    .filter(id => id !== forId && views.has(id) && !accountBusy(id)
+      && !mirrorLeasedIds.has(id) && !remoteLoginIds.has(id)
+      && !(visibleIds().includes(id) && !idleSleptShown.has(id)));
+  for (const otherId of candidates) {
+    if (sleepAccountView(otherId, `yielded slot (${why})`)) {
+      logEvent('engine', otherId,
+        `rotation yielded profile=${otherId} — slept so ${why} `
+        + `(live=${views.size} cap=${liveCap()} shown5+hidden2, tray<=${MAX_TRAY_LIVE})`);
+      return true;
+    }
+  }
+  return false;
+}
 function isHiddenAccount(id) {
   return loggedIn && (!visibleIds().includes(id) || idleSleptShown.has(id));
 }
@@ -1640,11 +1734,12 @@ function hiddenAlwaysAllowIds() {
     && (!shown.includes(id) || idleSleptShown.has(id))
     && ACCOUNTS.some(a => a.id === id));
 }
-// v1.0.36 hard live-pool cap: shown tiles (<=4) + hidden Always-Allow
-// rotation batch (<=2 concurrent wakes). Every other saved profile is
+// v1.0.36 hard live-pool cap: shown tiles (<=5) + hidden Always-Allow
+// rotation batch (<=2 concurrent wakes) = shown5+hidden2, maxLive 7.
+// Every other saved profile is
 // asleep with NO view (login only on disk) — 100 profiles cost the
 // same live RAM as 10.
-const MAX_HIDDEN_WAKE = 2;
+const MAX_HIDDEN_WAKE = engineLogic.MAX_HIDDEN_WAKE; // 2 hidden wakes; shown5+hidden2=7
 // v1.0.38: explicit tray state only. Window visibility/minimized no
 // longer counts as tray — peakTrayLive is measured from the moment
 // tray state is entered (shown views already unloaded, or never
@@ -1660,7 +1755,7 @@ function trayCapActive() {
 function liteSlots() {
   // v1.0.37: in tray the TOTAL live cap is MAX_TRAY_LIVE (2), so the
   // rotation batch shrinks by any non-rotation view still live (e.g.
-  // a deferred unload). Window open: shown<=4 + wake batch<=2 as before.
+  // a deferred unload). Window open: shown<=5 + wake batch<=2 (maxLive 7).
   if (!trayCapActive()) return MAX_HIDDEN_WAKE;
   const nonRotationLive = [...views.keys()].filter(id => !liteAwakeHidden.has(id)).length;
   return Math.max(0, MAX_TRAY_LIVE - nonRotationLive);
@@ -1698,7 +1793,7 @@ function liteStats() {
     maxShown: MAX_SHOWN_VIEWS,
     maxAccounts: MAX_ACCOUNTS,
     slots: liteSlots(),
-    maxLive: MAX_SHOWN_VIEWS + MAX_HIDDEN_WAKE,
+    maxLive: engineLogic.MAX_LIVE_VIEWS, // shown5+hidden2 = 7
     idleSleptShown: [...idleSleptShown].filter(id => !views.has(id)).length,
     maxTrayLive: MAX_TRAY_LIVE, peakLive: peakLiveViews, peakTrayLive: peakTrayLiveViews,
     trayUnloadedShown: trayUnloadedShown.size, trayUnloadDeferred: trayUnloadDeferred.size,
@@ -1763,7 +1858,7 @@ function scheduleAutoRotation(reason) {
   }
   logEvent('tier', null,
     `auto-approve rotation: ${hidden.length} hidden profile(s), batch ${MAX_HIDDEN_WAKE}, `
-    + `staggered dues, full cycle about ${Math.round(autoCycleMs() / 60000)}m (${reason || 'schedule'})`);
+    + `staggered dues, ${measuredCycleLabel()} (${reason || 'schedule'})`);
 }
 function ensureHiddenAlwaysAllowViews(reason) {
   if (!loggedIn || autoApprovePaused) return; // v1.0.36 tray pause
@@ -1778,7 +1873,24 @@ function ensureHiddenAlwaysAllowViews(reason) {
   }
   const hidden = hiddenAlwaysAllowIds();
   if (!hidden.length) return;
-  const slots = liteSlots();
+  let slots = liteSlots();
+  // v1.0.77: an active/low account overdue >2x its interval yields
+  // ONE slot from rotation this tick (tray: 2 -> 1 rotation + 1 tier),
+  // sleeping a non-busy rotation view if rotation already fills it.
+  const overdue = overdueTierRows(Date.now());
+  if (overdue.length && slots > 0) {
+    slots = Math.max(0, slots - 1);
+    const awakeNow = [...liteAwakeHidden].filter(id => views.has(id)).length;
+    if (awakeNow > slots) yieldRotationSlot(overdue[0].id,
+      `overdue ${overdue[0].tier} tier profile=${overdue[0].id} (${overdue[0].overdueRatio.toFixed(1)}x interval) gets a slot`);
+    if (Date.now() - tierYieldLogAt > 60000) {
+      tierYieldLogAt = Date.now();
+      logEvent('tier', overdue[0].id,
+        `tier starvation guard: profile=${overdue[0].id} ${overdue[0].tier} overdue `
+        + `${overdue[0].overdueRatio.toFixed(1)}x interval — rotation yields one `
+        + `${trayCapActive() ? 'tray' : 'hidden'} slot this tick (rotation slots=${slots})`);
+    }
+  }
   let awake = [...liteAwakeHidden].filter(id => views.has(id) || hiddenLoadTimers.has(id)).length;
   if (awake >= slots) return;
   const now = Date.now();
@@ -1819,19 +1931,19 @@ async function wakeHiddenAccount(id, reason) {
   liteAwakeHidden.add(id);
   hiddenCreatedViews.add(id);
   liteLastWakeAt[id] = Date.now();
+  liteWakeStarts[id] = [...(liteWakeStarts[id] || []), liteLastWakeAt[id]].slice(-4);
   const wakeStartedAt = liteLastWakeAt[id];
   let scanResult = 'checked';
   const hiddenCount = hiddenAlwaysAllowIds().length;
-  const cycleMin = Math.max(1, Math.round(autoCycleMs() / 60000));
   logEvent('lite', id,
     `wake Muse ${id} for hidden Always-Allow check (${reason || 'rotation'}); `
-    + `${hiddenCount} hidden ON, ${liteSlots()} rotation slot(s), full cycle about ${cycleMin} min at the current check interval; shown layout untouched`);
+    + `${hiddenCount} hidden ON, ${liteSlots()} rotation slot(s), ${measuredCycleLabel()}; shown layout untouched`);
   logEvent('hidden-account', id,
     `check ${acc.name}: waking hidden Always-Allow account for its check, then it sleeps again (Lite)`);
   try {
     const st = viewLoadState(id).status;
     if (!views.has(id) || st === 'sleeping' || st === 'failed') {
-      startLoad(id, st === 'failed');
+      startLoad(id, st === 'failed', 'rotation');
       layoutViews({ push: false }); // park offscreen
     }
     // Wait for the page (bounded). A failed load still gets its
@@ -1904,7 +2016,7 @@ async function wakeHiddenAccount(id, reason) {
       + `nextDue=${new Date(liteWakeNextAt[id]).toISOString()}`);
     noteEngineLive('scan-completed');
     logEvent('tier', id,
-      `Muse ${id} auto-approve check done in ${Math.round((Date.now() - wakeStartedAt) / 1000)}s — sleeping, next rotation wake in ${Math.round((liteWakeNextAt[id] - Date.now()) / 1000)}s (cycle ~${Math.round(autoCycleMs() / 60000)}m)`);
+      `Muse ${id} auto-approve check done in ${Math.round((Date.now() - wakeStartedAt) / 1000)}s — sleeping, next rotation wake in ${Math.round((liteWakeNextAt[id] - Date.now()) / 1000)}s (${measuredCycleLabel()})`);
     if (loggedIn && isHiddenAccount(id)) {
       if (!sleepAccountView(id, 'hidden check done')) {
         // Busy past the settle cap or pending for the user: stay awake
@@ -2300,7 +2412,7 @@ function recoverTileView(id, reason, _forceRepaintIgnored, opts) {
     // partition names never change.
     const savedRect = rendererTileRects.get(id);
     removeView(id);
-    view = ensureView(acc);
+    view = ensureView(acc, 'shown');
     if (savedRect) rendererTileRects.set(id, savedRect);
     action = 'view recreated in same partition';
   } else if (needsReattach && view) {
@@ -2426,33 +2538,30 @@ function startTileViewWatchdog() {
 // Views are created when an account is first shown (background accounts
 // load when shown); startLoad owns loading. Shown tiles all load
 // together, instantly, like v1.0.2.
-function ensureView(acc) {
+function ensureView(acc, reason) {
   const existing = views.get(acc.id);
   if (existing) return existing;
-  // v1.0.38 tray cap guard at the single view-creation point: a new
-  // view in tray (rotation, tier, mirror send/history, manual
-  // approve) first frees a slot by sleeping a non-busy rotation/tier
-  // view, so total live never exceeds MAX_TRAY_LIVE. Only if every
-  // live view is busy/deferred does it proceed over cap, logged
-  // plainly as the deferral exception.
-  if (trayCapActive() && views.size >= MAX_TRAY_LIVE) {
-    for (const otherId of [...views.keys()]) {
-      if (views.size < MAX_TRAY_LIVE) break;
-      if (otherId === acc.id || accountBusy(otherId) || sendInProgress.has(otherId)) continue;
-      if (!liteAwakeHidden.has(otherId) && !tierAwake.has(otherId)
-          && !idleSleptShown.has(otherId)) continue;
-      if (sleepAccountView(otherId, 'tray slot freed for wake (cap 2 total)')) {
-        logEvent('engine', otherId,
-          `tray slot freed profile=${otherId} — slept so waking profile=${acc.id} `
-          + `keeps live <= ${MAX_TRAY_LIVE} in tray`);
-      }
-    }
-    if (views.size >= MAX_TRAY_LIVE) {
-      logEvent('engine', acc.id,
-        `over-cap wake profile=${acc.id} live=${views.size} maxTrayLive=${MAX_TRAY_LIVE} `
-        + `— every live view busy/deferred, proceeding only for this wake, `
-        + `deferred=[${[...trayUnloadDeferred.entries()].map(([i, r]) => `${i}:${r}`).join(' ')}]`);
-    }
+  // v1.0.77 single admission count (views.size) + coherent cap
+  // (tray<=2, else shown5+hidden2=7 max). Explicit leases/shown/
+  // remote/manual wakes make rotation YIELD a slot first; background
+  // rotation/tier wakes defer at cap instead of exceeding it. Any
+  // remaining over-cap creation is logged with its reason.
+  const adm = admissionFor(acc.id, reason);
+  if (!adm.allowed) {
+    logEvent('engine', acc.id,
+      `admission deferred profile=${acc.id} reason=${reason || 'background'} `
+      + `live=${views.size} cap=${adm.cap} — background wake waits for a free slot`);
+    return null;
+  }
+  if (adm.yieldRotation && views.size >= adm.cap) {
+    yieldRotationSlot(acc.id, `explicit wake profile=${acc.id} (${reason || 'explicit'})`);
+  }
+  if (views.size >= adm.cap) {
+    logEvent('engine', acc.id,
+      `over-cap wake profile=${acc.id} live=${views.size} cap=${adm.cap} `
+      + `reason=${reason || 'explicit'} explicit=${adm.explicit} — every live view `
+      + `busy/leased/deferred, proceeding only for this wake, `
+      + `deferred=[${[...trayUnloadDeferred.entries()].map(([i, r]) => `${i}:${r}`).join(' ')}]`);
   }
   const ses = session.fromPartition(acc.partition);
   ses.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36');
@@ -2718,7 +2827,7 @@ async function checkUiUpdate(reason) {
       userData: app.getPath('userData'),
       appVersion: app.getVersion(),
       currentUiVersion: currentUiVersion(),
-      latestUrl: process.env.MUSE_MULTI_UPDATE_LATEST || undefined,
+      latestUrl: updateEnvHook('MUSE_MULTI_UPDATE_LATEST') || undefined,
     });
     if (res.status === 'up-to-date') {
       logEvent('ui-update', null, `UI up to date (${currentUiVersion()}) [${reason || 'check'}]`);
@@ -3080,8 +3189,10 @@ function startIdleSleepTimer() {
 //           few minutes (wake batch, then sleep).
 //  low    = rest: checked/synced only every lowTierHours (1/2/5h),
 //           then visible in mobile/browser; asleep between checks.
-// All wakes share the hard pool: shown <=4 + hidden batch <=2.
+// All wakes share the hard pool: shown <=5 + hidden batch <=2 (maxLive 7; tray total <=2).
 let accountTiers = {}; // id -> 'auto'|'active'|'low'
+let accountPrevTiers = {}; // v1.0.77 id -> tier before All-Auto-Approve ON (restored on OFF)
+let allAutoApproveOn = false; // v1.0.77 All ON currently applied (prevTier capture active)
 let lowTierHours = 3; // 1|3|5|10|24 — brief wake-check-sleep, then asleep (Muse works server-side)
 let tierLastSyncAt = {}; // id -> ms, persisted (spacing survives restart)
 let tierAwake = new Set();
@@ -3105,6 +3216,12 @@ function setTier(id, tier, source) {
   if (!acc || !['auto', 'active', 'low'].includes(tier)) return false;
   const prev = tierOf(id);
   accountTiers[id] = tier;
+  // v1.0.77 manual tier choice while All-Auto-Approve is ON becomes
+  // the tier restored when All turns OFF (never silently reverted).
+  if (allAutoApproveOn && source !== 'all-auto-approve') {
+    if (tier === 'auto') delete accountPrevTiers[id];
+    else accountPrevTiers[id] = tier;
+  }
   if (tier === 'auto') {
     // Auto-approve tier means Always Allow ON + frequent coverage.
     if (!alwaysAllow.has(id)) { alwaysAllow.add(id); recordEvent('toggle_on', id); }
@@ -3141,25 +3258,45 @@ function bulkTopTier(n, source) {
   saveState(); pushState();
   return { top: top.length, demoted };
 }
-// v1.0.59 All Auto Approve ON/OFF (website): OFF clears Always Allow
-// AND demotes auto tier -> Active for every account (so rotation cannot
-// re-enable anyone); individual toggles then enable chosen accounts.
+// v1.0.59 All Auto Approve ON/OFF (website); v1.0.77 previous tiers
+// are preserved across ON/OFF (prevTier), never conflated to Active.
 function setAllAutoApprove(value, source) {
+  // v1.0.77 tier preservation: All ON stores each account's previous
+  // tier (prevTier) and promotes to auto; All OFF restores prevTier
+  // (low stays low, active stays active) instead of conflating every
+  // account auto->active. Batched: one save/layout/push, not per
+  // account (setTier loop fired saveState+layout 100x).
+  const plan = engineLogic.planAllAutoApprove(ACCOUNTS.map(acc => ({
+    id: acc.id, tier: tierOf(acc.id),
+    alwaysAllow: alwaysAllow.has(acc.id),
+    prevTier: accountPrevTiers[acc.id] || null,
+  })), !!value);
   let changed = 0;
-  for (const acc of ACCOUNTS) {
-    if (value) {
-      if (tierOf(acc.id) !== 'auto') { setTier(acc.id, 'auto', source || 'all-auto-approve'); changed += 1; }
-      else if (!alwaysAllow.has(acc.id)) { alwaysAllow.add(acc.id); maybeStartPendingCountdown(acc.id); changed += 1; }
-    } else {
-      if (tierOf(acc.id) === 'auto') { setTier(acc.id, 'active', source || 'all-auto-approve'); changed += 1; }
-      if (alwaysAllow.has(acc.id)) { alwaysAllow.delete(acc.id); cancelCountdown(acc.id, true); }
+  for (const step of plan) {
+    if (step.changed) changed += 1;
+    accountTiers[step.id] = step.tier;
+    if (step.prevTier) accountPrevTiers[step.id] = step.prevTier;
+    else delete accountPrevTiers[step.id];
+    if (step.alwaysAllow) {
+      if (!alwaysAllow.has(step.id)) { alwaysAllow.add(step.id); recordEvent('toggle_on', step.id); }
+      if (!visibleIds().includes(step.id) && !liteWakePriority.includes(step.id)) {
+        liteWakePriority.push(step.id); liteWakeNextAt[step.id] = 0;
+      }
+      maybeStartPendingCountdown(step.id);
+    } else if (alwaysAllow.has(step.id)) {
+      alwaysAllow.delete(step.id); recordEvent('toggle_off', step.id);
+      cancelCountdown(step.id, true);
     }
+    tierLastSyncAt[step.id] = 0; // due at next scheduler tick
   }
+  allAutoApproveOn = !!value;
   recordEvent(value ? 'always_allow_all_on' : 'always_allow_all_off');
+  scheduleAutoRotation('all-auto-approve');
   ensureHiddenAlwaysAllowViews('all-auto-approve');
   syncTileLoading(); resetSweepSchedule(); saveState(); layoutViews(); pushState();
   logEvent('always-allow-all', null,
-    `All Auto Approve ${value ? 'ON' : 'OFF'} (${source || 'mirror'}): ${changed} changed, ${ACCOUNTS.length} total`);
+    `All Auto Approve ${value ? 'ON' : 'OFF'} (${source || 'mirror'}): ${changed} changed, ${ACCOUNTS.length} total`
+    + (value ? ' — previous tiers stored for restore' : ' — previous tiers restored'));
   return { changed, total: ACCOUNTS.length };
 }
 function tierIntervalMs(tier) {
@@ -3206,24 +3343,27 @@ async function tierWakeSync(id) {
 }
 function startTierScheduler() {
   if (tierTimer) return;
+  tierSchedulerStartedAt = Date.now(); // v1.0.77 overdue baseline
   const tickMs = Number(process.env.MUSE_MULTI_TIER_TICK_MS) || 30000;
   tierTimer = setInterval(() => {
     if (!loggedIn) return;
     const now = Date.now();
     // Auto tier hidden accounts are covered by the rotation already.
-    ensureHiddenAlwaysAllowViews('tier-tick');
-    const poolUsed = [...liteAwakeHidden].filter(id => views.has(id)).length + tierAwake.size;
-    // v1.0.37 tray: total live (incl. any deferred shown view) <= 2.
-    let slots = trayCapActive()
-      ? Math.max(0, MAX_TRAY_LIVE - views.size)
-      : Math.max(0, MAX_HIDDEN_WAKE - poolUsed);
+    ensureHiddenAlwaysAllowViews('tier-tick'); // yields a slot when overdue >2x
+    // v1.0.77 single admission count: slots from views.size vs the
+    // coherent cap (tray<=2, else shown5+hidden2=7 max).
+    let slots = Math.max(0, liveCap() - views.size);
     if (!slots) return;
     const rank = { auto: 0, active: 1, low: 2 };
+    const overdueRatio = a => (now - (tierLastSyncAt[a.id] || tierSchedulerStartedAt || now))
+      / Math.max(1, tierIntervalMs(tierOf(a.id)));
     const due = ACCOUNTS
       .filter(a => tierOf(a.id) !== 'auto') // auto = rotation
       .filter(a => isHiddenAccount(a.id) && !views.has(a.id) && !tierAwake.has(a.id))
       .filter(a => now - (tierLastSyncAt[a.id] || 0) >= tierIntervalMs(tierOf(a.id)))
-      .sort((x, y) => (rank[tierOf(x.id)] - rank[tierOf(y.id)])
+      // Most-overdue first (starvation), then active before low.
+      .sort((x, y) => (overdueRatio(y) - overdueRatio(x))
+        || (rank[tierOf(x.id)] - rank[tierOf(y.id)])
         || (priorityOrder.indexOf(x.id) - priorityOrder.indexOf(y.id)));
     const lowGapMs = Number(process.env.MUSE_MULTI_LOW_WAKE_GAP_MS) || 30000;
     for (const acc of due) {
@@ -3257,6 +3397,7 @@ function enterApp(enterReason) {
       || diagState.justInstalledVersion !== vs.justInstalledVersion) {
       diagState.lastSeenVersion = vs.lastSeenVersion;
       diagState.justInstalledVersion = vs.justInstalledVersion;
+      diagState.justInstalledAt = vs.justInstalledAt;
       persistDiagState();
       logEvent('auth-entry', null,
         `lastSeenVersion=${vs.lastSeenVersion} written locally on entry; just-installed marker cleared`);
@@ -3439,7 +3580,7 @@ function createWindow() {
   // v1.0.13: clear renamed-aside / stale backup leftovers from any
   // failed apply (best-effort; never blocks startup).
   try {
-    const installDir = process.env.MUSE_MULTI_INSTALL_DIR
+    const installDir = updateEnvHook('MUSE_MULTI_INSTALL_DIR')
       || (app.isPackaged ? path.dirname(app.getPath('exe')) : null);
     if (installDir) {
       const removed = updater.cleanupInstallLeftovers(installDir);
@@ -3465,7 +3606,8 @@ function createWindow() {
   // from boot. No login record = gate is shown, never bypassed.
   if (engineAutostartLaunch && !loggedIn) {
     if (authEntry.hasLoginRecord(loginRecord)) {
-      logEvent('engine', null, 'Windows login auto-start — entering tray engine with existing local login (window hidden)');
+      logEvent('auth-entry', null,
+        'ENTRY VIA WINDOWS AUTOSTART (--engine-autostart): entering tray engine with existing local login, no password typed, window hidden — owner tray-engine rule');
       enterWithExistingLocalLogin('Windows login auto-start');
     } else {
       logEvent('engine', null, 'Windows login auto-start but no local login yet — showing create-login gate');
@@ -3477,8 +3619,8 @@ function createWindow() {
     loggedIn, loginRecord,
   });
   if (qaDecision.enter) {
-    logEvent('auth-qa', null,
-      'QA enter flag set with existing local login — entering engine hands-off (no password typed)');
+    logEvent('auth-entry', null,
+      'ENTRY VIA QA FLAG (MUSE_MULTI_QA_ENTER/--qa-enter): entering with existing local login, no password typed — hands-off QA only, fresh install still gated');
     enterWithExistingLocalLogin('QA enter flag');
   } else if (authEntry.qaEnterRequested(process.env, process.argv) && !loggedIn) {
     logEvent('auth-qa', null, `${qaDecision.message} (${qaDecision.reason})`);
@@ -3499,7 +3641,7 @@ function createWindow() {
     }
   });
   win.on('close', (event) => {
-    saveState();
+    flushSaveState(); // v1.0.77 write must land before close/hide
     // v1.0.36 engine mode: close = hide to tray, engine keeps running.
     // Quit is explicit (tray Quit / engine mode OFF).
     if (engineMode && !quitting && loggedIn) {
@@ -3659,7 +3801,7 @@ function handleAuthCancel() {
     loggedIn, cloudRelogin, loginRecord,
     lastSeenVersion: diagState.lastSeenVersion,
     currentVersion: app.getVersion(),
-    justInstalled: diagState.justInstalledVersion === app.getVersion(),
+    justInstalled: justInstalledActive(), // v1.0.77 expiry + strictly-newer checked
   });
   if (d.action === 'cloud-cancel') {
     cloudRelogin = false;
@@ -6511,27 +6653,48 @@ function diagStatePath() { return path.join(app.getPath('userData'), 'muse-multi
 // locally at once; cleared on first successful entry (enterApp).
 function noteStartupVersion() {
   try {
+    // v1.0.77: just-installed.json is CONSUMED on first read —
+    // deleted immediately whether valid, stale or malformed, so it
+    // can never grant entry on a later launch. Expiry 72h from its
+    // stamp (or file mtime for legacy markers without one).
     let markerVersion = null;
+    let markerAt = null;
+    const markerPath = path.join(app.getPath('userData'), 'just-installed.json');
     try {
-      const raw = JSON.parse(fs.readFileSync(
-        path.join(app.getPath('userData'), 'just-installed.json'), 'utf8'));
+      const rawText = fs.readFileSync(markerPath, 'utf8');
+      try { markerAt = fs.statSync(markerPath).mtimeMs; } catch {}
+      const raw = JSON.parse(rawText);
       markerVersion = raw && raw.version ? String(raw.version) : null;
+      const stamp = Date.parse(raw && (raw.at || raw.createdAt || '')) || Number(raw && raw.atMs) || 0;
+      if (stamp) markerAt = stamp;
     } catch {}
+    try { fs.rmSync(markerPath, { force: true }); } catch {}
+    // Expired persisted marker (72h) is cleared, never honoured.
+    if (diagState.justInstalledVersion
+        && !authEntry.markerFresh(diagState.justInstalledAt, Date.now())) {
+      logEvent('auth-entry', null,
+        `just-installed marker for v${diagState.justInstalledVersion} expired (>72h) — cleared, password required`);
+      diagState.justInstalledVersion = null;
+      diagState.justInstalledAt = null;
+      persistDiagState();
+    }
     const justInstalled = authEntry.decideJustInstalled({
       lastSeenVersion: diagState.lastSeenVersion,
       currentVersion: app.getVersion(),
-      loginRecord, markerVersion,
+      loginRecord, markerVersion, markerAt, now: Date.now(),
     });
     if (justInstalled && diagState.justInstalledVersion !== app.getVersion()) {
       diagState.justInstalledVersion = app.getVersion();
+      diagState.justInstalledAt = Date.now();
       persistDiagState();
       logEvent('auth-entry', null,
         `just-installed marker set for v${app.getVersion()} `
         + `(last entered version ${diagState.lastSeenVersion || 'never recorded'}; `
-        + 'Cancel on the login gate enters with the existing local login)');
+        + 'Cancel on the login gate enters with the existing local login; expires in 72h)');
     } else if (!justInstalled && diagState.justInstalledVersion
       && diagState.justInstalledVersion !== app.getVersion()) {
       diagState.justInstalledVersion = null; // stale marker, other version
+      diagState.justInstalledAt = null;
       persistDiagState();
     }
   } catch {}
@@ -6545,6 +6708,7 @@ function loadDiagState() {
       lastHash: raw.lastHash || null,
       pending: !!raw.pending,
       justInstalledVersion: raw.justInstalledVersion || null,
+      justInstalledAt: Number(raw.justInstalledAt) || null,
     };
     if (raw.uploadInfo && typeof raw.uploadInfo === 'object') {
       diagUploadInfo = { ...diagUploadInfo, ...raw.uploadInfo };
@@ -7526,7 +7690,7 @@ function maybeScheduleAutoInstall() {
     autoInstallAttempted.delete(version); // backoff elapsed: retry allowed
   }
   if (autoInstallAttempted.has(version)) return; // one attempt per backoff window
-  if (!app.isPackaged && !process.env.MUSE_MULTI_INSTALL_DIR) return;
+  if (!app.isPackaged && !updateEnvHook('MUSE_MULTI_INSTALL_DIR')) return;
   // v1.0.17: never count down to an apply that cannot write the install
   // folder — banner instead, app stays open. v1.0.18: the NSIS route
   // needs no writable probe (the installer installs per-user itself,
@@ -7594,6 +7758,27 @@ function cancelAutoInstall() {
 function updateStagingBase() {
   return path.join(app.getPath('userData'), 'update-staging');
 }
+// v1.0.77 ready.json: atomic tmp+fsync+rename (a crash mid-write must
+// never leave a half-written ready.json that restore then trusts).
+function writeReadyJson(staged) {
+  const base = updateStagingBase();
+  fs.mkdirSync(base, { recursive: true });
+  const dest = path.join(base, 'ready.json');
+  fs.writeFileSync(dest + '.tmp', JSON.stringify(staged, null, 2));
+  try { updater.fsyncFileSync(dest + '.tmp'); } catch {}
+  fs.renameSync(dest + '.tmp', dest);
+}
+// v1.0.77 revalidate staged files (path containment + installer MZ/
+// size or staging exe+asar version marker) on restore AND before
+// install — files on disk since staging are never trusted blindly.
+function revalidateStaged(staged) {
+  if (!staged || !updater.validateStagedPaths(updateStagingBase(), staged)) return false;
+  try {
+    if (staged.kind === 'nsis') updater.validateInstaller(staged.installerPath);
+    else updater.validateStaging(staged.stagingRoot, staged.version);
+    return true;
+  } catch { return false; }
+}
 function cleanupStagedUpdate(version) {
   try {
     const base = updateStagingBase();
@@ -7624,7 +7809,10 @@ function restoreStagedUpdate() {
   } catch {}
   if (!ready || !ready.version || (!ready.stagingRoot && !ready.installerPath)) return;
   const stagedPath = ready.kind === 'nsis' ? ready.installerPath : ready.stagingRoot;
-  if (!updater.isNewer(ready.version, app.getVersion()) || !stagedPath || !fs.existsSync(stagedPath)) {
+  if (!updater.isNewer(ready.version, app.getVersion()) || !stagedPath || !fs.existsSync(stagedPath)
+      || !revalidateStaged(ready)) {
+    logEvent('update', null,
+      `staged v${ready.version} refused on restore (path outside update-staging/v${ready.version} or revalidation failed) — cleaning, will re-download`);
     cleanupStagedUpdate(ready.version);
     return;
   }
@@ -7667,7 +7855,7 @@ async function downloadUpdateInBackground(res) {
     return true;
   }
   if (autoDownloadInFlight) return false;
-  if (!app.isPackaged && !process.env.MUSE_MULTI_INSTALL_DIR) return false;
+  if (!app.isPackaged && !updateEnvHook('MUSE_MULTI_INSTALL_DIR')) return false;
   autoDownloadInFlight = version;
   const base = updateStagingBase();
   let versionDir = path.join(base, `v${version}`);
@@ -7693,8 +7881,7 @@ async function downloadUpdateInBackground(res) {
     }
     if (!staged) throw exeError || new Error('no downloadable update asset');
     stagedUpdate = staged;
-    fs.mkdirSync(base, { recursive: true });
-    fs.writeFileSync(path.join(base, 'ready.json'), JSON.stringify(stagedUpdate, null, 2));
+    writeReadyJson(stagedUpdate);
     recordEvents(['update_downloaded_auto', 'update_download_success']);
     if (updateInstallFailure && updateInstallFailure.version === version) {
       scheduleUpdateAutoRetry('fresh download');
@@ -7740,6 +7927,7 @@ async function downloadInstallerAsset(version, asset, versionDir) {
     const pct = total ? Math.floor((received / total) * 100) : null;
     if (pct !== null && pct !== lastPct) { lastPct = pct; setUpdateState({ progress: pct }); }
   });
+  try { updater.fsyncFileSync(partialPath); } catch {} // v1.0.77 fsync before rename
   fs.renameSync(partialPath, installerPath); // size verified by downloadAsset
   updater.validateInstaller(installerPath); // MZ header + plausible size
   return { asset, installerPath, kind: 'nsis', stagingRoot: null, version };
@@ -7760,6 +7948,7 @@ async function downloadZipAsset(version, asset, versionDir) {
     const pct = total ? Math.floor((received / total) * 100) : null;
     if (pct !== null && pct !== lastPct) { lastPct = pct; setUpdateState({ progress: pct }); }
   });
+  try { updater.fsyncFileSync(partialPath); } catch {} // v1.0.77 fsync before rename
   fs.renameSync(partialPath, zipPath); // size verified by downloadAsset
   setUpdateState({ message: `Preparing update v${version}…`, progress: 100, status: 'downloading', version, asset });
   await updater.extractZip(zipPath, stagingDir);
@@ -7926,7 +8115,7 @@ function maybeCheckUpdatesOnOnline(source) {
 // Restart click) probe-write the install folder; if not writable, do
 // NOT quit/apply — show a plain banner and log it.
 function currentInstallDir() {
-  return process.env.MUSE_MULTI_INSTALL_DIR || path.dirname(app.getPath('exe'));
+  return updateEnvHook('MUSE_MULTI_INSTALL_DIR') || path.dirname(app.getPath('exe'));
 }
 function installBlockedMessage(version) {
   return `Update v${version} is ready, but the install folder needs admin permission, so the app cannot update itself here. Reinstall Muse Multi choosing "Only for me", or run the new installer — logins and settings are preserved.`;
@@ -7975,7 +8164,7 @@ async function applyStagedUpdate(version, stagingRoot, installDir, opts) {
   // captured and logged, and a silent helper is killed and retried
   // once before the route fails. No heartbeat = abort, stay open,
   // show the failed state — never close silently.
-  const heartbeatWaitMs = Number(process.env.MUSE_MULTI_APPLY_HEARTBEAT_MS) || 30000;
+  const heartbeatWaitMs = Number(updateEnvHook('MUSE_MULTI_APPLY_HEARTBEAT_MS')) || 30000;
   let result;
   try {
     result = await updater.spawnApplyWithHeartbeat({
@@ -7983,7 +8172,7 @@ async function applyStagedUpdate(version, stagingRoot, installDir, opts) {
       installDir,
       logPath: logFilePath(),
       pid: process.pid,
-      relaunchCmd: process.env.MUSE_MULTI_RELAUNCH_CMD || null,
+      relaunchCmd: updateEnvHook('MUSE_MULTI_RELAUNCH_CMD') || null,
       resultPath: path.join(app.getPath('userData'), 'update-apply-result.json'),
       stagingDir: stagingRoot,
       version,
@@ -8014,7 +8203,7 @@ async function applyStagedUpdate(version, stagingRoot, installDir, opts) {
     return false;
   }
   logEvent('updater', null, `apply heartbeat seen (attempt ${result.attempts}, helper pid ${result.prepared.childPid || 'none'}, script source: ${result.prepared.source}) — quitting so v${version} can install`);
-  saveState();
+  flushSaveState();
   setTimeout(() => app.quit(), 600);
   return true;
 }
@@ -8065,7 +8254,7 @@ async function applyNsisUpdate(version, installerPath, opts) {
   // v1.0.60: 5s spawn gate (was 800ms) + exit code/signal logged —
   // an AV-slowed installer must not be declared failed before it has
   // had a fair chance to start, and its cause must survive in the log.
-  const waitMs = Number(process.env.MUSE_MULTI_INSTALLER_WAIT_MS) || 5000;
+  const waitMs = Number(updateEnvHook('MUSE_MULTI_INSTALLER_WAIT_MS')) || 5000;
   const res = await updater.spawnInstaller(installerPath, {
     waitMs, args,
     onLog: (m) => logEvent('updater', null, m),
@@ -8086,8 +8275,20 @@ async function applyNsisUpdate(version, installerPath, opts) {
     recordEvents(['update_fail', 'update_install_fail']);
     return false;
   }
-  logEvent('updater', null, `NSIS installer running (pid ${res.pid}) — quitting so v${version} can install and relaunch`);
-  saveState();
+  logEvent('updater', null, `NSIS installer running (pid ${res.pid}${res.exitedZero ? ', exited 0 in spawn gate' : ''}) — quitting so v${version} can install and relaunch`);
+  // v1.0.77 one-shot watchdog: if the new version never appears (or
+  // installs but does not relaunch), bring the app back once. No loop.
+  try {
+    const wd = updater.spawnNsisWatchdog({
+      exePath: app.getPath('exe'), installDir, version,
+      logPath: logFilePath(),
+      waitMs: Number(updateEnvHook('MUSE_MULTI_NSIS_WATCHDOG_MS')) || 90000,
+    });
+    logEvent('updater', null, `NSIS watchdog armed (pid ${wd.pid}, checks in ${Math.round(wd.waitMs / 1000)}s, relaunches once only if needed)`);
+  } catch (e) {
+    logEvent('updater', null, `NSIS watchdog could not start (${(e && e.message) || e}) — installer relaunch still expected`);
+  }
+  flushSaveState();
   setTimeout(() => app.quit(), 600);
   return true;
 }
@@ -8103,8 +8304,8 @@ async function installUpdate() {
   let ready = (['ready', 'countdown', 'install-failed', 'install-blocked'].includes(updateState.status)) && stagedUpdate;
   if (ready) {
     const stagedPath = stagedUpdate.kind === 'nsis' ? stagedUpdate.installerPath : stagedUpdate.stagingRoot;
-    if (!stagedPath || !fs.existsSync(stagedPath)) {
-      logEvent('update-retry', null, `staged v${stagedUpdate.version} files missing — re-downloading instead of retrying a broken staging`);
+    if (!stagedPath || !fs.existsSync(stagedPath) || !revalidateStaged(stagedUpdate)) {
+      logEvent('update-retry', null, `staged v${stagedUpdate.version} files missing/invalid — re-downloading instead of retrying a broken staging`);
       cleanupStagedUpdate(stagedUpdate.version);
       ready = false;
     }
@@ -8117,7 +8318,7 @@ async function installUpdate() {
   if (autoInstallPostponedVersion === version) { autoInstallPostponedVersion = null; autoInstallPostponedUntil = 0; }
   if (updateRetryTimer) { clearTimeout(updateRetryTimer); updateRetryTimer = null; }
   const installDir = currentInstallDir();
-  if (!app.isPackaged && !process.env.MUSE_MULTI_INSTALL_DIR) {
+  if (!app.isPackaged && !updateEnvHook('MUSE_MULTI_INSTALL_DIR')) {
     setUpdateState({ message: 'In-app update works in the packaged app, not in this dev run.', status: 'error' });
     return;
   }
@@ -8169,8 +8370,7 @@ async function installUpdate() {
         staged = await downloadInstallerAsset(version, urls.exeAsset, versionDir);
       }
       stagedUpdate = staged;
-      fs.mkdirSync(base, { recursive: true });
-      fs.writeFileSync(path.join(base, 'ready.json'), JSON.stringify(stagedUpdate, null, 2));
+      writeReadyJson(stagedUpdate);
       lastUpdateRouteError = null;
       const ok = staged.kind === 'nsis'
         ? await applyNsisUpdate(version, staged.installerPath, { deferFailure: true })
@@ -8225,8 +8425,7 @@ async function installUpdate() {
     }
     stagedUpdate = staged;
     recordEvent('update_download_success');
-    fs.mkdirSync(base, { recursive: true });
-    fs.writeFileSync(path.join(base, 'ready.json'), JSON.stringify(stagedUpdate, null, 2));
+    writeReadyJson(stagedUpdate);
     lastUpdateRouteError = null;
     const startedNow = staged.kind === 'nsis'
       ? await applyNsisUpdate(version, staged.installerPath, { deferFailure: !!exeError })
@@ -8356,8 +8555,22 @@ function sendCompanionInfo() {
 async function ensureViewLoaded(id, reason) {
   if (!ACCOUNTS.some(a => a.id === id)) return false;
   if (views.has(id) && viewLoadState(id).status === 'loaded') { try { scanAccountName(id); } catch {} return true; }
+  // v1.0.77 same admission count/cap as ensureView: background tier/
+  // rotation wakes defer at cap; explicit leases yield rotation.
+  if (!views.has(id)) {
+    const adm = admissionFor(id, reason);
+    if (!adm.allowed) {
+      logEvent('engine', id,
+        `admission deferred profile=${id} reason=${reason || 'background'} `
+        + `live=${views.size} cap=${adm.cap} — background wake waits for a free slot`);
+      return false;
+    }
+    if (adm.yieldRotation && views.size >= adm.cap) {
+      yieldRotationSlot(id, `explicit wake profile=${id} (${reason || 'explicit'})`);
+    }
+  }
   logEvent('lite', id, `wake Muse ${id} for ${reason || 'action'} (was ${viewLoadState(id).status})`);
-  startLoad(id, viewLoadState(id).status === 'failed');
+  if (!startLoad(id, viewLoadState(id).status === 'failed', reason)) return false;
   layoutViews({ push: false });
   const deadline = Date.now() + LITE_WAKE_LOAD_TIMEOUT_MS;
   while (Date.now() < deadline && views.has(id)
@@ -8497,6 +8710,7 @@ function execJsTimeout(view, script, ms) {
 // opener/route hunt every 6s), max 6 attempts/hour/profile, and one
 // hunt at a time across profiles.
 const recentFallbackFailAt = {}; // id -> ms
+const historyReloadAt = {}; // v1.0.78 id -> ms, tile-reload cooldown
 const recentFallbackAttempts = {}; // id -> [ms]
 let recentFallbackRunning = 0;
 function recentFallbackBudget(id) {
@@ -8507,6 +8721,20 @@ function recentFallbackBudget(id) {
   recentFallbackAttempts[id] = recent;
   if (recent.length >= 6) return 'recent-negative-cache';
   return null;
+}
+// v1.0.77 extraction parallel cap: at most 2 extractions run at once
+// (state fetch used to fire every live tile in parallel). Extra
+// callers queue; per-profile coalescing above still applies first.
+let extractRunning = 0;
+const extractQueue = [];
+function acquireExtractSlot() {
+  if (extractRunning < 2) { extractRunning += 1; return Promise.resolve(); }
+  return new Promise(resolve => extractQueue.push(resolve));
+}
+function releaseExtractSlot() {
+  const next = extractQueue.shift();
+  if (next) next(); // slot transfers, count unchanged
+  else extractRunning = Math.max(0, extractRunning - 1);
 }
 async function extractHistory(id, { wake = false, source = 'timer', recentFallback } = {}) {
   // v1.0.76: the open-recent-chat fallback (navigation/clicks) runs
@@ -8525,7 +8753,11 @@ async function extractHistory(id, { wake = false, source = 'timer', recentFallba
     }
     return existing.promise;
   }
-  const run = extractHistoryInner(id, { wake, source, recentFallback });
+  const run = (async () => {
+    await acquireExtractSlot();
+    try { return await extractHistoryInner(id, { wake, source, recentFallback }); }
+    finally { releaseExtractSlot(); }
+  })();
   const entry = { promise: run, wake, source };
   mirrorHistoryInFlight.set(id, entry);
   try { return await run; } finally {
@@ -8995,6 +9227,75 @@ async function extractHistoryInner(id, { wake = false, source = 'timer', recentF
         logEvent('mirror-history', id, `Muse ${id} recent-chat fallback skipped (guard=${norm.recentGuard})`);
       }
     }
+
+    // v1.0.78 tile-reload retry: still zero assistant after the
+    // extraction retries AND the recent-chat fallback — the SPA is
+    // likely wedged/blank (AiSolution). On an explicit thread/wake
+    // open only, reload the tile ONCE (current good muse URL, else
+    // last-good/home; never login/settings, never a tile in front
+    // of the owner, never busy approval/send/hunt/remote-login,
+    // never needs-login), then re-extract with retries. Counts-only
+    // diag token reload=ok/fail/cooldown/visible/busy/login;
+    // per-profile cooldown (reloadGuard) stops live-sync loops.
+    if (!(norm.messages || []).some(m => m.role === 'assistant')) {
+      const guard = mirrorHistory.reloadGuard({
+        explicit: source === 'thread' || wake,
+        hasAssistant: false,
+        tileVisible: visibleIds().includes(id) && !!win && win.isVisible() && !win.isMinimized(),
+        busy: remoteLoginIds.has(id) || pendingCountdowns.has(id)
+          || allowClickInProgress.has(id) || huntInProgress.has(id)
+          || sweepInProgress.has(id) || returnInProgress.has(id)
+          || sendInProgress.has(id),
+        needsLogin: !!norm.needsLogin || !!norm.loginPage,
+        lastReloadAt: historyReloadAt[id] || 0,
+      });
+      if (!guard.allow) {
+        if (guard.reason !== 'background') norm = { ...norm, reload: guard.reason };
+      } else {
+        historyReloadAt[id] = Date.now(); // stamp first: once, no loop
+        let reloadToken = 'fail';
+        try {
+          let target = lastGoodOrHome(id);
+          try {
+            const cur = view.webContents.getURL();
+            const cls = mirrorHistory.coarsePathClass(cur);
+            if (isGoodMuseUrl(cur) && cls !== '/login' && cls !== '/settings') target = cur;
+          } catch {}
+          view.webContents.loadURL(target);
+          await sleep(3000);
+          if (!views.has(id)) throw new Error('view gone after reload');
+          layoutViews({ push: false });
+          if (!visibleIds().includes(id) || !win || !win.isVisible() || win.isMinimized()) {
+            await activateParkedView(id, view, null);
+          }
+          let best = null;
+          for (const waitMs of [0, 1800, 3200]) {
+            if (waitMs) await sleep(waitMs);
+            if (!views.has(id)) break;
+            const read = mirrorHistory.normalizeExtraction(
+              await execJsTimeout(view, mirrorHistory.extractorScript()));
+            if (!best || scoreOf(read) >= scoreOf(best)) best = read;
+            if ((best.messages || []).some(m => m.role === 'assistant')
+                && best.messages.length >= 2) break;
+            layoutViews({ push: false });
+          }
+          reloadToken = 'ok';
+          if (best && scoreOf(best) >= scoreOf(norm)) {
+            norm = { ...best, recentGuard: norm.recentGuard,
+              recentAttempt: norm.recentAttempt, recentResult: norm.recentResult,
+              reload: reloadToken };
+          } else {
+            norm = { ...norm, reload: reloadToken };
+          }
+        } catch (e) {
+          norm = { ...norm, reload: 'fail' };
+          logEvent('mirror-history', id,
+            `Muse ${id} tile-reload failed (${(e && e.message) || e})`);
+        }
+        logEvent('mirror-history', id,
+          `Muse ${id} tile-reload=${norm.reload} messages=${(norm.messages || []).length} assistant=${(norm.messages || []).filter(m => m.role === 'assistant').length}`);
+      }
+    }
     if (mirrorHistory.axFallbackAllowed(norm)) {
       try {
         const dbg = view.webContents.debugger;
@@ -9018,8 +9319,9 @@ async function extractHistoryInner(id, { wake = false, source = 'timer', recentF
     // v1.0.65 persist extracted history locally when it changes, so
     // the next update/restart serves it stale immediately.
     try {
-      const hsig = `${snap.storedMessageCount}|${snap.preview || ''}|${snap.threadKey}`;
-      if (snap.storedMessageCount > 0 && mirrorHistorySavedSig[id] !== hsig) {
+      // v1.0.78 diag-only accounts persist too (diag sig, at excluded)
+      const hsig = `${snap.storedMessageCount}|${snap.preview || ''}|${snap.threadKey}|${JSON.stringify(snap.diag ? { ...snap.diag, at: 0 } : null)}`;
+      if (mirrorHistorySavedSig[id] !== hsig) {
         mirrorHistorySavedSig[id] = hsig; saveState();
       }
     } catch {}
@@ -9082,7 +9384,11 @@ async function refreshMirrorHistory() {
   if (!paired) return;
   for (const acc of ACCOUNTS) {
     if (views.has(acc.id) && viewLoadState(acc.id).status === 'loaded') {
-      await extractHistory(acc.id, { wake: false });
+      // v1.0.77: the 15s timer obeys the SAME 20s per-profile throttle
+      // as state fetch (it used to re-extract every live tile every
+      // 15s regardless, on top of state polls).
+      if (!mirrorHistoryFetchGate.tryAcquire(acc.id)) continue;
+      await extractHistory(acc.id, { wake: false, source: 'timer' });
     } else if (!historyStore.snapshot(mirrorProfileId(acc.id)).historyConnected
         && !historyStore.snapshot(mirrorProfileId(acc.id)).preview) {
       historyStore.markUnavailable(mirrorProfileId(acc.id),
@@ -9090,8 +9396,9 @@ async function refreshMirrorHistory() {
     }
   }
 }
-// v1.0.43 state fetch: re-extract shared LIVE tiles (throttled ~2s per
-// profile) before serving state, so cached-empty is never returned
+// v1.0.43 state fetch: re-extract shared LIVE tiles (v1.0.77:
+// throttled 20s per profile, extraction capped at 2 parallel) before
+// serving state, so cached-empty is never returned
 // without an extraction attempt. Sleeping tiles are not woken for a
 // poll (tray/RAM caps); they stay honestly tile-asleep, thread fetch wakes.
 async function refreshMirrorHistoryForStateFetch() {
@@ -9268,6 +9575,12 @@ function startCompanion(portTry) {
       getState: () => mirrorStatePayload(),
       refreshState: () => refreshMirrorHistoryForStateFetch(),
       identity: () => ({ userId: companionTestMode ? 'test' : mirrorUserId() }),
+      // v1.0.77 fingerprint only (hash), never the credential itself.
+      loginGeneration: () => loginRecord
+        ? crypto.createHash('sha256')
+          .update(String(loginRecord.id) + '|' + String(loginRecord.generation || loginRecord.hash))
+          .digest('hex')
+        : null,
       verifyLoginPassword: (pw) => !!loginRecord && verifyPassword(pw, loginRecord),
       testMode: companionTestMode,
       allow: async (id) => manualApprove(id),
@@ -9389,6 +9702,7 @@ function startCompanion(portTry) {
       sessionFile: path.join(app.getPath('userData'),
         companionTestMode ? 'muse-multi-mirror-sessions-test.json' : 'muse-multi-mirror-sessions.json'),
       testMode: companionTestMode,
+      activeViewBudget: MAX_SHOWN_VIEWS, // v1.0.77 explicit leases = shown5
       onListening: (addr) => {
         companionStatus = { listening: true, host: addr.address, port: addr.port, error: '' };
         startMirrorHistoryTimer();
@@ -10003,11 +10317,11 @@ app.on('second-instance', (_event, argv) => {
   if (!loggedIn && (argv || []).includes(ENGINE_AUTOSTART_ARG)
       && authEntry.hasLoginRecord(loginRecord)) {
     engineAutostartLaunch = true;
-    logEvent('engine', null, 'Windows login auto-start (second launch) — entering tray engine hidden');
+    logEvent('auth-entry', null, 'ENTRY VIA WINDOWS AUTOSTART (second launch): entering tray engine hidden with existing local login, no password typed');
     if (enterWithExistingLocalLogin('Windows login auto-start')) return;
   }
   if (!loggedIn && authEntry.qaEnterRequested(process.env, argv || [])) {
-    logEvent('auth-qa', null, 'QA enter flag received via second launch — entering with existing local login');
+    logEvent('auth-entry', null, 'ENTRY VIA QA FLAG (second launch): entering with existing local login, no password typed');
     if (enterWithExistingLocalLogin('QA enter flag (second launch)')) return;
   }
   showEngineWindow('second launch');
@@ -10030,7 +10344,7 @@ app.on('window-all-closed', () => {
 app.on('before-quit', (event) => {
   quitting = true;
   if (!appCloseCounted) { appCloseCounted = true; recordEvent('app_close'); }
-  saveState();
+  flushSaveState(); // v1.0.77 debounced state must land before exit
   saveEventStore();
   try { companionServer && companionServer.close(); } catch {}
   // Best-effort final upload, capped so quitting (or an update restart)

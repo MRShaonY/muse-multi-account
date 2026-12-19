@@ -37,7 +37,10 @@
 'use strict';
 const crypto = require('crypto');
 
-const MAX_MESSAGES = 50;      // latest N only
+const MAX_MESSAGES = 50;      // latest N only (live/served)
+const PERSIST_MAX_MESSAGES = 20; // v1.0.77 persisted cap per profile
+const PERSIST_MAX_TEXT = 2000;   // v1.0.77 persisted chars per message
+const PERSIST_MAX_TOTAL_CHARS = 600000; // v1.0.77 whole persisted history budget
 const MAX_TEXT = 4000;        // per-message character cap
 const MAX_PREVIEW = 160;
 const REASONS = ['tile-asleep', 'logged-out', 'needs-login', 'history-not-loaded', 'extraction-empty', 'tile-failed']; // v1.0.56: no not-shared gate (owner UI, all accounts)
@@ -1535,7 +1538,7 @@ class HistoryStore {
     e.strategy = extraction.strategy; e.counts = extraction.counts || {};
     // v1.0.66 counts-only diagnostics, served in mirror state so a
     // zero-history account shows WHY (no text/names/URLs).
-    e.diag = { strategy: extraction.strategy, counts: e.counts,
+    e.diag = normalizeHistoryDiag({ strategy: extraction.strategy, counts: e.counts,
       blocks: extraction.messageBlocks || 0,
       composer: !!extraction.hasComposer, container: !!extraction.hasChatContainer,
       // coarse path class only — a raw /chat/<id> never enters diag
@@ -1557,7 +1560,12 @@ class HistoryStore {
       signInButtons: extraction.signInButtons || 0,
       extracted: (extraction.messages || []).length,
       assistant: (extraction.messages || []).filter(m => m.role === 'assistant').length,
-      at: at };
+      // v1.0.78 reason class + tile-reload token (allowlisted);
+      // reload evidence preserved across later timer extractions
+      // like lastRecent, so Controls still shows the reload ran.
+      reason: extraction.connected ? null : extraction.reason,
+      reload: extraction.reload || (e.diag && e.diag.reload) || 'none',
+      at: at });
     e.threadKey = extraction.threadKey || e.threadKey;
     e.updatedAt = at;
     if (!extraction.connected) {
@@ -1647,6 +1655,20 @@ class HistoryStore {
       }
     }
     e.updatedAt = Date.now();
+    // v1.0.78: an attempt ALWAYS leaves a counts-only diag, so the
+    // UI never says 'not read yet' for a sleeping/failed tile.
+    // Existing diag keeps its counts; only reason/at refresh.
+    e.diag = normalizeHistoryDiag(e.diag
+      ? { ...e.diag, reason: e.reason, at: e.updatedAt }
+      : { strategy: 'none', counts: {}, blocks: 0, composer: false,
+          container: false, path: '',
+          needsLogin: e.reason === 'needs-login' || e.reason === 'logged-out',
+          signInButtons: 0, extracted: 0, assistant: 0, axUsed: false,
+          recentGuard: null,
+          recentAttempt: e.lastRecent || null,
+          recentResult: e.lastRecent
+            ? { result: e.lastRecent.result, finalPath: e.lastRecent.finalPath } : null,
+          reason: e.reason, reload: 'none', at: e.updatedAt });
     return this.snapshot(profileId);
   }
 
@@ -1721,14 +1743,36 @@ class HistoryStore {
   // the tile re-renders. Caps mirror extraction caps; restore
   // re-validates roles/text/time. Never uploaded (profile excludes it).
   serializeHistory() {
+    // v1.0.77 sane persisted cap: 100 profiles x 50 x 4000 chars was
+    // a ~20MB state file rewritten on every save. Persisted history
+    // is only a stale-serve cache across restart: latest 20 messages,
+    // 2000 chars each, 600k chars total across profiles.
     const out = {};
+    let budget = PERSIST_MAX_TOTAL_CHARS;
     for (const [pid, e] of this.byProfile) {
       this._purge(e); // v1.0.75 also clears stale preview
-      if (!e.messages.length) continue;
-      out[pid] = { threadKey: e.threadKey,
-        messages: e.messages.slice(-MAX_MESSAGES).map(m => ({
-          role: m.role, text: String(m.text).slice(0, MAX_TEXT),
-          at: m.at || null, atLabel: m.at ? null : validTimeLabel(m.atLabel) })) };
+      // v1.0.78: counts-only diag + lastRecent persist even with
+      // zero messages (AiSolution: diag lost on every restart, so
+      // Controls said 'not read yet' forever). Strict allowlist
+      // re-applied here — nothing free-form can be written.
+      const diag = normalizeHistoryDiag(e.diag);
+      const lastRecent = normalizeRecentDiag(e.lastRecent);
+      if (!e.messages.length && !diag && !lastRecent) continue;
+      const messages = [];
+      if (budget > 0) {
+        for (const m of e.messages.slice(-PERSIST_MAX_MESSAGES)) {
+          const text = String(m.text).slice(0, Math.min(PERSIST_MAX_TEXT, budget));
+          if (!text) break;
+          budget -= text.length;
+          messages.push({ role: m.role, text,
+            at: m.at || null, atLabel: m.at ? null : validTimeLabel(m.atLabel) });
+        }
+      }
+      if (messages.length || diag || lastRecent) {
+        out[pid] = { threadKey: e.threadKey, messages };
+        if (diag) out[pid].diag = diag;
+        if (lastRecent) out[pid].lastRecent = lastRecent;
+      }
     }
     return out;
   }
@@ -1736,22 +1780,33 @@ class HistoryStore {
     if (!obj || typeof obj !== 'object') return;
     for (const pid of Object.keys(obj).slice(0, 200)) {
       const v = obj[pid];
-      if (!v || !Array.isArray(v.messages)) continue;
-      const msgs = dedupeMessages(v.messages
+      if (!v || typeof v !== 'object') continue;
+      // v1.0.78 diag/lastRecent restore through the strict
+      // allowlists even when there are no messages to restore.
+      const diag = normalizeHistoryDiag(v.diag);
+      const lastRecent = normalizeRecentDiag(v.lastRecent)
+        || (diag && (diag.recentAttempt || diag.recentResult)
+          ? normalizeRecentDiag({ ...(diag.recentAttempt || {}), ...(diag.recentResult || {}) })
+          : null);
+      const msgs = dedupeMessages((Array.isArray(v.messages) ? v.messages : [])
         .filter(m => m && (m.role === 'user' || m.role === 'assistant')
           && typeof m.text === 'string' && m.text.trim() && !validTimeLabel(m.text) && !isScriptLikeText(m.text))
         .map(m => ({ role: m.role, text: m.text.slice(0, MAX_TEXT),
           at: Number.isFinite(Number(m.at)) && Number(m.at) > 0 ? Number(m.at) : null,
           atLabel: Number(m.at) > 0 ? null : validTimeLabel(m.atLabel) })))
-        .slice(-MAX_MESSAGES);
-      if (!msgs.length) continue;
+        .slice(-PERSIST_MAX_MESSAGES);
+      if (!msgs.length && !diag && !lastRecent) continue;
       const e = this._entry(String(pid).slice(0, 80));
+      if (diag && !e.diag) e.diag = diag; // live diag already won
+      if (lastRecent && !e.lastRecent) e.lastRecent = lastRecent;
       if (e.messages.length) continue; // live extraction already won
-      e.messages = msgs;
       e.threadKey = /^[A-Za-z0-9_-]{1,80}$/.test(String(v.threadKey || ''))
         ? String(v.threadKey) : 'main';
+      e.connected = false; e.needsLogin = false;
+      e.reason = diag && diag.reason ? diag.reason : 'history-not-loaded';
+      if (!msgs.length) continue; // diag-only entry (v1.0.78)
+      e.messages = msgs;
       e.everConnected = true;
-      e.connected = false; e.reason = 'history-not-loaded'; e.needsLogin = false;
       const latest = msgs[msgs.length - 1];
       e.preview = latest.text.replace(/\s+/g, ' ').slice(0, MAX_PREVIEW);
       e.previewAt = latest.at || null;
@@ -1931,6 +1986,65 @@ function coarsePathClass(raw) {
   if (/\/(?:settings|profile|account)(\/|$)/i.test(path)) return '/settings';
   return '/other';
 }
+
+// v1.0.78 counts-only history diag allowlist + tile-reload guard.
+// Live: MD 02 history works (extracted=35) but AiSolution diag said
+// 'not read yet' even after opening/waiting. Root causes: diag and
+// lastRecent were memory-only (lost on every update restart), and
+// markUnavailable (tile-asleep/tile-failed/extraction-empty early
+// returns) never set e.diag, so a sleeping/failed tile stayed null
+// forever. normalizeHistoryDiag is the ONE strict allowlist used on
+// update, markUnavailable, serialize and restore: counts, flags,
+// coarse path, allowlisted tokens ONLY — no text/names/URLs/thread
+// ids can survive it (canary-tested in test-v78).
+const RECENT_GUARDS = ['home-new-chat','needs-login','assistant-present','conversation-visible','conversation-open','user-thread','tile-visible','busy','other-surface','other-zero-blocks','background-no-fallback','recent-negative-cache'];
+const RELOAD_TOKENS = ['none','ok','fail','cooldown','visible','busy','login','background'];
+function normalizeHistoryDiag(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const num = (v, cap) => Math.max(0, Math.min(cap, Number(v) || 0));
+  const counts = {};
+  for (const k of STRATEGIES) counts[k] = num(raw.counts && typeof raw.counts === 'object' ? raw.counts[k] : 0, 99999);
+  const recent = (raw.recentAttempt || raw.recentResult)
+    ? normalizeRecentDiag({ ...(raw.recentAttempt || {}), ...(raw.recentResult || {}) }) : null;
+  return {
+    strategy: [...STRATEGIES, 'none'].includes(raw.strategy) ? raw.strategy : 'none',
+    counts,
+    blocks: num(raw.blocks, 99999),
+    composer: !!raw.composer, container: !!raw.container,
+    path: ['/', '/chat', '/login', '/settings', '/other', ''].includes(raw.path)
+      ? raw.path : coarsePathClass(raw.path),
+    needsLogin: !!raw.needsLogin,
+    signInButtons: num(raw.signInButtons, 99),
+    extracted: num(raw.extracted, 99999),
+    assistant: num(raw.assistant, 99999),
+    axUsed: !!raw.axUsed,
+    recentGuard: RECENT_GUARDS.includes(raw.recentGuard) ? raw.recentGuard : null,
+    recentAttempt: recent ? { links: recent.links, method: recent.method, navButtons: recent.navButtons, navLabels: recent.navLabels, routesTried: recent.routesTried, routeHit: recent.routeHit, navVisible: recent.navVisible, domTotal: recent.domTotal, domButtons: recent.domButtons, domAnchors: recent.domAnchors, domFrames: recent.domFrames, domShadow: recent.domShadow, bodyTextLen: recent.bodyTextLen, readyState: recent.readyState, hostClass: recent.hostClass, clickLog: recent.clickLog, searchOverlay: recent.searchOverlay } : null,
+    recentResult: recent ? { result: recent.result, finalPath: recent.finalPath } : null,
+    reason: REASONS.includes(raw.reason) ? raw.reason : null,
+    reload: RELOAD_TOKENS.includes(raw.reload) ? raw.reload : 'none',
+    at: Number.isFinite(Number(raw.at)) && Number(raw.at) > 0 ? Number(raw.at) : 0,
+  };
+}
+// v1.0.78 tile-reload retry decision (pure): a wedged/blank SPA tile
+// that still yields zero assistant after extraction retries and the
+// recent-chat fallback gets ONE reload + re-extract, explicit
+// thread/wake opens only. Never a tile in front of the owner, never
+// busy (approval/send/hunt/remote-login), never needs-login, and a
+// per-profile cooldown stops reload loops on live-sync polls.
+const RELOAD_COOLDOWN_MS = 4 * 60 * 1000;
+function reloadGuard(opts = {}) {
+  const no = reason => ({ allow: false, reason });
+  if (!opts.explicit) return no('background');
+  if (opts.hasAssistant) return no('assistant-present');
+  if (opts.tileVisible) return no('visible');
+  if (opts.busy) return no('busy');
+  if (opts.needsLogin) return no('login');
+  const now = Number(opts.now) || Date.now();
+  const cooldown = Number(opts.cooldownMs) || RELOAD_COOLDOWN_MS;
+  if (opts.lastReloadAt && now - Number(opts.lastReloadAt) < cooldown) return no('cooldown');
+  return { allow: true, reason: 'allow' };
+}
 function normalizeRecentDiag(raw) {
   if (!raw || typeof raw !== 'object') return null;
   return {
@@ -1954,7 +2068,7 @@ function normalizeRecentDiag(raw) {
     hostClass: ['muse','muse-sub','other','blank'].includes(raw.hostClass) ? raw.hostClass : 'other',
     clickLog: (Array.isArray(raw.clickLog) ? raw.clickLog : [])
       .map(v => String(v || ''))
-      .filter(v => /^(search|chat|more|activity|hamburger|sidebar|home|activate|key|focus|body):(found|missing|clicked|dom|ok|fail|ctrlk|ctrlshiftk|esc|links\d{1,3}|dom\d{1,6}|ov\d{1,3}|\d{1,7})$/.test(v))
+      .filter(v => /^(search|chat|more|activity|hamburger|sidebar|home|activate|key|focus|body|reload):(found|missing|clicked|dom|ok|fail|ctrlk|ctrlshiftk|esc|links\d{1,3}|dom\d{1,6}|ov\d{1,3}|\d{1,7})$/.test(v))
       .slice(0, 32),
     // v1.0.74 search-overlay DOM inspection, counts ONLY.
     searchOverlay: (() => { const o = (raw.searchOverlay && typeof raw.searchOverlay === 'object') ? raw.searchOverlay : {};
@@ -2427,4 +2541,4 @@ function activateScript() {
   })()`;
 }
 
-module.exports = { activateScript, isScriptLikeText, purgeScriptMessages, NAV_LABELS, RECENT_ROUTES, normalizeNavLabels, validateRecentRoute, recentNavScript, recentChatGuard, axFallbackAllowed, recentScanScript, recentSidebarScript, recentClickScript, validateRecentHref, normalizeRecentDiag, coarsePathClass, isConversationPath, RECENT_METHODS, RECENT_RESULTS, FetchThrottle, extractorScript, normalizeExtraction, dedupeMessages, validTimeLabel, normalizeDomShape, formatDomShape, normalizeParity, formatParity, HistoryStore, messageKey, axMessages, MAX_MESSAGES, MAX_TEXT, REASONS, STRATEGIES, DOM_TAGS, DOM_ROLES, DOM_ARIA_WORDS, DOM_CLASS_WORDS, PARITY_EXCLUDED, PARITY_HEIGHTS };
+module.exports = { activateScript, isScriptLikeText, purgeScriptMessages, NAV_LABELS, RECENT_ROUTES, normalizeNavLabels, validateRecentRoute, recentNavScript, recentChatGuard, axFallbackAllowed, recentScanScript, recentSidebarScript, recentClickScript, validateRecentHref, normalizeRecentDiag, normalizeHistoryDiag, reloadGuard, RELOAD_COOLDOWN_MS, RELOAD_TOKENS, RECENT_GUARDS, coarsePathClass, isConversationPath, RECENT_METHODS, RECENT_RESULTS, FetchThrottle, extractorScript, normalizeExtraction, dedupeMessages, validTimeLabel, normalizeDomShape, formatDomShape, normalizeParity, formatParity, HistoryStore, messageKey, axMessages, MAX_MESSAGES, MAX_TEXT, PERSIST_MAX_MESSAGES, PERSIST_MAX_TEXT, PERSIST_MAX_TOTAL_CHARS, REASONS, STRATEGIES, DOM_TAGS, DOM_ROLES, DOM_ARIA_WORDS, DOM_CLASS_WORDS, PARITY_EXCLUDED, PARITY_HEIGHTS };
