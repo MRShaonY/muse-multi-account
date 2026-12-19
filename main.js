@@ -8410,6 +8410,136 @@ async function extractHistory(id, { wake = false, source = 'timer' } = {}) {
     if (mirrorHistoryInFlight.get(id) === entry) mirrorHistoryInFlight.delete(id);
   }
 }
+// v1.0.69 open-most-recent-chat, robustly. Caller has already passed
+// recentChatGuard (home/new-chat only, no user/stored thread, tile
+// not in front of the owner, not busy, not needs-login); this helper
+// re-checks visibility/busy before every candidate so a tile the
+// owner opens mid-flight is never navigated away. Deep-DOM scan
+// (shadow/iframe) -> sidebar/menu/history opener + re-scan when no
+// navigable link -> direct loadURL of a host-validated same-origin
+// conversation href -> real-input click fallback at the element
+// centre -> next candidate, until the path leaves home or assistant
+// messages appear. Diag is counts/method/result/coarse-path ONLY;
+// candidate hrefs never enter logs or diag.
+async function openRecentChat(id, view, norm, scoreOf) {
+  const diag = { links: 0, method: 'none', result: 'no-links', finalPath: '/' };
+  let best = norm;
+  const tileInFront = () => visibleIds().includes(id) && !!win && win.isVisible() && !win.isMinimized();
+  const currentPathClass = () => {
+    try { return mirrorHistory.coarsePathClass(new URL(view.webContents.getURL()).pathname); }
+    catch { return best.path || '/'; }
+  };
+  const readOnce = async () => {
+    const raw = await view.webContents.executeJavaScript(mirrorHistory.extractorScript());
+    const read = mirrorHistory.normalizeExtraction(raw);
+    if (scoreOf(read) > scoreOf(best)) best = read;
+    return read;
+  };
+  const settled = () => (best.messages || []).some(m => m.role === 'assistant')
+    || !['/', ''].includes(currentPathClass());
+  const scan = async () => {
+    const raw = await view.webContents.executeJavaScript(mirrorHistory.recentScanScript());
+    const links = (raw && Array.isArray(raw.links) ? raw.links : [])
+      .map((l, i) => ({
+        ord: Number.isInteger(l && l.ord) ? l.ord : i,
+        visible: !!(l && l.visible),
+        // Host-side same-origin validation; invalid/external hrefs
+        // are dropped entirely (never navigated, never clicked).
+        href: l && l.href ? mirrorHistory.validateRecentHref(l.href, museHomeUrl()) : null,
+        hadHref: !!(l && l.href),
+      }))
+      .filter(l => !l.hadHref || l.href);
+    diag.links = Math.max(diag.links, links.length);
+    return { links, sidebar: raw && raw.sidebar ? raw.sidebar : null };
+  };
+  const realClick = async (x, y) => {
+    view.webContents.sendInputEvent({ type: 'mouseMove', x, y });
+    view.webContents.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
+    await sleep(80);
+    view.webContents.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
+  };
+  try {
+    let { links, sidebar } = await scan();
+    let viaSidebar = false;
+    // Closed drawer: no navigable link in DOM. Open sidebar/menu/
+    // history first (real input click preferred), then re-scan.
+    if (!links.some(l => l.href) && sidebar) {
+      if (tileInFront() || remoteLoginIds.has(id)) { diag.result = 'still-home'; }
+      else {
+        viaSidebar = true;
+        if (sidebar.x != null && sidebar.y != null) {
+          await realClick(sidebar.x, sidebar.y);
+        } else {
+          await view.webContents.executeJavaScript(mirrorHistory.recentSidebarScript(true));
+        }
+        await sleep(1000);
+        if (!views.has(id)) { diag.result = 'error'; diag.finalPath = currentPathClass(); return { norm: best, diag }; }
+        const again = await scan();
+        if (again.links.length) links = again.links;
+      }
+    }
+    if (!links.length) {
+      diag.method = 'none'; diag.result = 'no-links'; diag.finalPath = currentPathClass();
+      return { norm: best, diag };
+    }
+    for (const cand of links.slice(0, 3)) {
+      if (!views.has(id) || tileInFront() || remoteLoginIds.has(id)) break;
+      if (best.needsLogin) break;
+      let method = null;
+      if (cand.href && isGoodMuseUrl(cand.href)) {
+        method = viaSidebar ? 'sidebar+nav' : 'nav';
+        diag.method = method;
+        try { view.webContents.loadURL(cand.href); } catch { method = null; }
+        if (method) {
+          await sleep(2200);
+          if (!views.has(id)) break;
+          await readOnce();
+          if (!settled()) { await sleep(2500); if (views.has(id)) await readOnce(); }
+        }
+      }
+      // Click fallback: no href, nav threw, or SPA stayed home.
+      if (!settled() && views.has(id) && !tileInFront() && !remoteLoginIds.has(id)
+          && ['/', ''].includes(currentPathClass())) {
+        try {
+          // Re-scan so ord matches the current DOM (post-sidebar/nav).
+          const fresh = await scan();
+          const target = (cand.href
+            ? fresh.links.find(l => l.href === cand.href)
+            : fresh.links.find(l => !l.href)) || fresh.links[0];
+          if (target) {
+            const loc = await view.webContents.executeJavaScript(
+              mirrorHistory.recentClickScript(target.ord));
+            if (loc && loc.found && loc.x != null && loc.y != null) {
+              await realClick(loc.x, loc.y);
+              method = viaSidebar ? 'sidebar+click' : 'click';
+            } else if (loc && loc.domClicked) {
+              method = viaSidebar ? 'sidebar+click' : 'click';
+            }
+            if (method && method !== diag.method) diag.method = method;
+            if (method) {
+              await sleep(2200);
+              if (!views.has(id)) break;
+              await readOnce();
+              if (!settled()) { await sleep(2500); if (views.has(id)) await readOnce(); }
+            }
+          }
+        } catch {}
+      }
+      if (settled()) break;
+    }
+    diag.finalPath = currentPathClass() || best.path || '/';
+    diag.result = settled() ? 'navigated'
+      : diag.links > 0 ? 'still-home' : 'no-links';
+    if (diag.result === 'no-links') diag.method = 'none';
+    return { norm: best, diag };
+  } catch (e) {
+    diag.result = 'error';
+    try { diag.finalPath = currentPathClass(); } catch { diag.finalPath = '/'; }
+    logEvent('mirror-history', id,
+      `Muse ${id} recent-chat open failed links=${diag.links} method=${diag.method} (${(e && e.message) || e})`);
+    return { norm: best, diag };
+  }
+}
 async function extractHistoryInner(id, { wake = false, source = 'timer' } = {}) {
   mirrorHistoryFetchGate.stamp(id);
   const pid = mirrorProfileId(id);
@@ -8500,26 +8630,15 @@ async function extractHistoryInner(id, { wake = false, source = 'timer' } = {}) 
       });
       norm = { ...norm, recentGuard: guard.reason };
       if (guard.allow) {
-        try {
-          const clicked = await view.webContents.executeJavaScript(`(() => {
-            const links = [...document.querySelectorAll('a[href*="/chat/"], a[href*="/c/"], a[href*="thread"]')];
-            const el = links.find(a => a.offsetParent !== null) || links[0];
-            if (!el) return false; el.click(); return true; })()`);
-          if (clicked) {
-            // v1.0.68: conversation fetch + virtual-list render after
-            // opening the recent chat can take >2.5s; retry reads
-            // until assistant messages appear (best read wins).
-            for (const wait of [2500, 2000, 3000]) {
-              await sleep(wait);
-              if (!views.has(id)) break;
-              const raw2 = await view.webContents.executeJavaScript(mirrorHistory.extractorScript());
-              const read2 = mirrorHistory.normalizeExtraction(raw2);
-              if (scoreOf(read2) > scoreOf(norm)) norm = { ...read2, recentGuard: guard.reason };
-              if ((norm.messages || []).some(m => m.role === 'assistant')) break;
-            }
-            logEvent('mirror-history', id, `Muse ${id} opened recent chat for history (guard=${guard.reason}), messages=${(norm.messages || []).length}`);
-          }
-        } catch {}
+        // v1.0.69: deep scan + sidebar opener + direct navigation /
+        // real-input click, multiple candidates (openRecentChat).
+        // Diag counts/method/result/coarse-path only.
+        const opened = await openRecentChat(id, view, norm, scoreOf);
+        norm = { ...opened.norm, recentGuard: guard.reason,
+          recentAttempt: { links: opened.diag.links, method: opened.diag.method },
+          recentResult: { result: opened.diag.result, finalPath: opened.diag.finalPath } };
+        logEvent('mirror-history', id,
+          `Muse ${id} recent-chat guard=${guard.reason} links=${opened.diag.links} method=${opened.diag.method} result=${opened.diag.result} finalPath=${opened.diag.finalPath} messages=${(norm.messages || []).length}`);
       } else {
         logEvent('mirror-history', id, `Muse ${id} recent-chat fallback skipped (guard=${guard.reason})`);
       }

@@ -1261,6 +1261,151 @@ const mainWrap = kids => el('main', {}, kids);
     ok('v67 diag path never carries thread id',
       snap67.diag.path === '/other' && !JSON.stringify(snap67.diag).includes('secretThreadId'));
   }
+  // v1.0.69 robust recent-chat open: deep scan, sidebar opener,
+  // href patterns, hidden-link nav, click fallback, diag canary.
+  {
+    const H = require('../history');
+    const runRecent = (rootChildren, script) => {
+      const document = el('html', {}, [el('body', {}, rootChildren)]);
+      const sandbox = { document, location: { pathname: '/', origin: 'https://muse.ai', href: 'https://muse.ai/' }, console, URL, setTimeout };
+      vm.createContext(sandbox);
+      return vm.runInContext(script, sandbox);
+    };
+    const vis = { 'data-rect': '10,210,10,50' };
+    // (1) href patterns + data attrs; new/settings/external rejected host-side
+    const scan1 = runRecent([
+      el('nav', {}, [
+        el('a', { href: '/chat/abc123XYZ', ...vis }, [], 'First chat'),
+        el('a', { href: '/conversation/def456UVW', ...vis }, [], 'Second chat'),
+        el('a', { href: '/?chatId=ghi789RST', ...vis }, [], 'Third chat'),
+        el('button', { 'data-thread-id': 'jkl012OPQ', ...vis }, [], 'Fourth chat'),
+        el('a', { href: '/chat/new', ...vis }, [], 'New chat'),
+        el('a', { href: '/settings', ...vis }, [], 'Settings'),
+        el('a', { href: 'https://evil.example/chat/mno345LMN', ...vis }, [], 'External'),
+      ]),
+    ], H.recentScanScript());
+    const hrefs1 = scan1.links.map(l => l.href);
+    ok('v69 scan finds chat/conversation/query/data-id hrefs',
+      hrefs1.includes('https://muse.ai/chat/abc123XYZ')
+      && hrefs1.includes('https://muse.ai/conversation/def456UVW')
+      && hrefs1.some(h => h && h.includes('chatId=ghi789RST'))
+      && hrefs1.includes('/chat/jkl012OPQ')
+      && !hrefs1.some(h => h && h.includes('/chat/new'))
+      && !hrefs1.some(h => h && h.includes('/settings')), JSON.stringify(hrefs1));
+    ok('v69 validateRecentHref same-origin conversation only',
+      H.validateRecentHref('/chat/abc123XYZ', 'https://muse.ai/') === 'https://muse.ai/chat/abc123XYZ'
+      && H.validateRecentHref('https://evil.example/chat/mno345LMN', 'https://muse.ai/') === null
+      && H.validateRecentHref('javascript:alert(1)', 'https://muse.ai/') === null
+      && H.validateRecentHref('/chat/new', 'https://muse.ai/') === null
+      && H.validateRecentHref('/login', 'https://muse.ai/') === null
+      && H.validateRecentHref('/', 'https://muse.ai/') === null
+      && H.validateRecentHref('/conversation/def456UVW', 'https://muse.ai/') !== null);
+    // (2) hidden link still a nav candidate (direct loadURL, no click)
+    const scan2 = runRecent([
+      el('aside', { style: 'display:none' }, [
+        el('a', { href: '/chat/hidden123ABC' }, [], 'Hidden recent'),
+      ]),
+    ], H.recentScanScript());
+    ok('v69 hidden link found for direct navigation',
+      scan2.links.length === 1 && scan2.links[0].visible === false
+      && H.validateRecentHref(scan2.links[0].href, 'https://muse.ai/') !== null,
+      JSON.stringify(scan2.links));
+    // (3) sidebar closed -> opener found -> click opens -> re-scan finds link
+    const bodyKids = [];
+    const menuBtn = el('button', { 'aria-label': 'Open menu', ...vis }, [], '');
+    bodyKids.push(menuBtn);
+    const root3 = el('div', {}, bodyKids);
+    menuBtn.click = () => {
+      const nav = el('nav', {}, [el('a', { href: '/chat/sidebar123AB', ...vis }, [], 'Sidebar chat')]);
+      nav.parent = root3; root3.children.push(nav);
+    };
+    const scan3a = runRecent([root3], H.recentScanScript());
+    ok('v69 closed sidebar: no links, opener located',
+      scan3a.links.length === 0 && !!scan3a.sidebar && scan3a.sidebar.x != null,
+      JSON.stringify(scan3a));
+    const opened3 = runRecent([root3], H.recentSidebarScript(true));
+    const scan3b = runRecent([root3], H.recentScanScript());
+    ok('v69 sidebar open then re-scan finds recent link',
+      opened3.found && opened3.clicked && scan3b.links.length === 1
+      && scan3b.links[0].href.includes('/chat/sidebar123AB'), JSON.stringify(scan3b.links));
+    // (4) deep scan: shadow-root link + iframe link
+    const shadowLink = el('a', { href: '/chat/shadow123ABC', ...vis }, [], 'Shadow chat');
+    const host4 = el('div', {}, []);
+    host4.shadowRoot = { host: host4, children: [shadowLink],
+      querySelectorAll: sel => sel === '*' ? [shadowLink] : [] };
+    shadowLink.parent = null; shadowLink.parentNode = host4.shadowRoot;
+    const iframeLink = el('a', { href: '/thread/iframe123ABC', ...vis }, [], 'Iframe chat');
+    const innerBody = el('body', {}, [iframeLink]);
+    const innerHtml = el('html', {}, [innerBody]);
+    const frame4 = el('iframe', {}, []);
+    frame4.contentDocument = { documentElement: innerHtml, body: innerBody,
+      querySelectorAll: sel => innerHtml.querySelectorAll(sel) };
+    const scan4 = runRecent([host4, frame4], H.recentScanScript());
+    ok('v69 deep scan pierces shadow + iframe',
+      scan4.links.some(l => l.href && l.href.includes('shadow123ABC'))
+      && scan4.links.some(l => l.href && l.href.includes('iframe123ABC')),
+      JSON.stringify(scan4.links.map(l => l.href)));
+    // (5) click fallback: sidebar entry without href -> centre coords;
+    // hidden entry -> DOM click
+    const entry5 = el('button', { ...vis }, [], 'A recent conversation title');
+    entry5.scrollIntoView = () => {};
+    const scan5 = runRecent([el('nav', {}, [entry5])], H.recentScanScript());
+    const loc5 = await runRecent([el('nav', {}, [entry5])], H.recentClickScript(0));
+    ok('v69 click fallback locates centre for real input',
+      scan5.links.length === 1 && scan5.links[0].href === null
+      && loc5.found && loc5.x === 110 && loc5.y === 30 && !loc5.domClicked,
+      JSON.stringify(loc5));
+    let domClicked5 = false;
+    const hiddenEntry = el('button', {}, [], 'Hidden recent title');
+    hiddenEntry.click = () => { domClicked5 = true; };
+    const loc5b = await runRecent([el('nav', {}, [hiddenEntry])], H.recentClickScript(0));
+    ok('v69 hidden entry DOM-click fallback', loc5b.domClicked && domClicked5);
+    // (6) diag allowlist + canary: no text/names/URLs/thread ids
+    const st69 = new HistoryStore();
+    const snap69 = st69.update('muse-69', {
+      strategy: 'none', counts: {}, messages: [], path: '/', threadKey: 'main',
+      connected: false, reason: 'history-not-loaded', hasComposer: true, hasChatContainer: true,
+      recentGuard: 'home-new-chat',
+      recentAttempt: { links: 3, method: 'sidebar+nav', href: 'https://muse.ai/chat/secretThread123', label: 'Canary Person' },
+      recentResult: { result: 'navigated', finalPath: '/chat/secretThread123', text: 'Canary message' },
+    });
+    ok('v69 diag recentAttempt/recentResult counts-only, canary dropped',
+      snap69.diag.recentAttempt.links === 3 && snap69.diag.recentAttempt.method === 'sidebar+nav'
+      && snap69.diag.recentResult.result === 'navigated' && snap69.diag.recentResult.finalPath === '/chat'
+      && !JSON.stringify(snap69.diag).includes('secretThread')
+      && !JSON.stringify(snap69.diag).includes('Canary'), JSON.stringify(snap69.diag));
+    const bad69 = H.normalizeRecentDiag({ links: 'Canary', method: 'Canary', result: 'Canary', finalPath: '/chat/secretThread123' });
+    ok('v69 normalizeRecentDiag allowlists method/result/path',
+      bad69.links === 0 && bad69.method === 'none' && bad69.result === 'error' && bad69.finalPath === '/chat');
+    // preserved across a later extraction with no attempt
+    const snap69b = st69.update('muse-69', {
+      strategy: 'prose', counts: {}, path: '/chat', threadKey: 'abc123XYZ',
+      connected: true, hasComposer: true, hasChatContainer: true,
+      messages: [{ role: 'assistant', text: 'hello fixture 69' }],
+    });
+    ok('v69 diag attempt preserved after history loads',
+      snap69b.diag.recentAttempt.method === 'sidebar+nav'
+      && snap69b.diag.recentResult.result === 'navigated');
+    // (7) main + companion wiring markers
+    const main69 = require('fs').readFileSync(require('path').join(__dirname, '..', 'main.js'), 'utf8');
+    const comp69 = require('fs').readFileSync(require('path').join(__dirname, '..', 'companion.js'), 'utf8');
+    ok('v69 main deep-scan/sidebar/nav/click wiring, shallow click gone',
+      main69.includes('openRecentChat(id, view, norm, scoreOf)')
+      && main69.includes('recentScanScript()') && main69.includes('recentSidebarScript(true)')
+      && main69.includes('validateRecentHref(l.href, museHomeUrl())')
+      && main69.includes('view.webContents.loadURL(cand.href)')
+      && main69.includes('recentClickScript(target.ord)')
+      && main69.includes("sendInputEvent({ type: 'mouseDown'")
+      && !main69.includes('a[href*="/chat/"], a[href*="/c/"]'));
+    const page69 = (await req('/mirror')).text;
+    const diagSeg69 = page69.slice(page69.indexOf('function diagHtml'), page69.indexOf('function renderControls'));
+    ok('v69 Controls renders recentAttempt/recentResult counts-only',
+      diagSeg69.includes('recentAttempt links=') && diagSeg69.includes('recentResult=')
+      && diagSeg69.includes('finalPath=') && !diagSeg69.includes('href'));
+    ok('v69 companion server allowlists recent diag',
+      comp69.includes("['none','nav','click','sidebar+nav','sidebar+click']")
+      && comp69.includes("['navigated','still-home','no-links','error']"));
+  }
   srv.close();
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);

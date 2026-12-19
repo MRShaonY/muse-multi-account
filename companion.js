@@ -540,6 +540,8 @@ function diagHtml(a){var d=a&&a.historyDiag;if(!d)return '<div class="hint" styl
   +' container='+(d.container?'yes':'no')+' path='+escHtml(d.path||'')
   +' needsLogin='+(d.needsLogin?'yes':'no')+' signIn='+(Number(d.signInButtons)||0)
   +(d.axUsed?' ax=yes':'')+(d.recentGuard?' recentGuard='+escHtml(d.recentGuard):'')
+  +(d.recentAttempt?' recentAttempt links='+(Number(d.recentAttempt.links)||0)+' method='+escHtml(d.recentAttempt.method||'none'):'')
+  +(d.recentResult?' recentResult='+escHtml(d.recentResult.result||'')+' finalPath='+escHtml(d.recentResult.finalPath||''):'')
   +'<br>'+escHtml(counts)+'</div>';}
 function renderControls(s){var g=document.getElementById('controlsList');var html='';
  var eng=s.engine||{};var lowH=eng.lowTierHours||3;
@@ -931,6 +933,18 @@ function createMirror(actions, version, opts = {}) {
           axUsed: !!a.historyDiag.axUsed,
           recentGuard: ['home-new-chat','needs-login','assistant-present','conversation-visible','conversation-open','user-thread','tile-visible','busy','other-surface']
             .includes(a.historyDiag.recentGuard) ? a.historyDiag.recentGuard : null,
+          // v1.0.69 counts-only recent-open diag, strict allowlists
+          recentAttempt: a.historyDiag.recentAttempt && typeof a.historyDiag.recentAttempt === 'object' ? {
+            links: Math.max(0, Math.min(999, Number(a.historyDiag.recentAttempt.links) || 0)),
+            method: ['none','nav','click','sidebar+nav','sidebar+click']
+              .includes(a.historyDiag.recentAttempt.method) ? a.historyDiag.recentAttempt.method : 'none',
+          } : null,
+          recentResult: a.historyDiag.recentResult && typeof a.historyDiag.recentResult === 'object' ? {
+            result: ['navigated','still-home','no-links','error']
+              .includes(a.historyDiag.recentResult.result) ? a.historyDiag.recentResult.result : 'error',
+            finalPath: ['/', '/chat', '/login', '/other', '']
+              .includes(a.historyDiag.recentResult.finalPath) ? a.historyDiag.recentResult.finalPath : '/other',
+          } : null,
         } : null,
         viewStatus: leases.has(profileId) ? 'live'
           : (['live','sleeping','offline','failed'].includes(a.viewStatus) ? a.viewStatus : 'sleeping'),

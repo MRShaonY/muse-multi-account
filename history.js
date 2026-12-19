@@ -1472,6 +1472,17 @@ class HistoryStore {
         ? extraction.path : '/other',
       needsLogin: !!extraction.needsLogin,
       axUsed: !!extraction.axUsed, recentGuard: extraction.recentGuard || null,
+      // v1.0.69 counts-only recent-open attempt/result (links/method/
+      // result/final coarse path; never text/names/URLs/thread ids).
+      // Preserved across later extractions so a timer poll that finds
+      // assistant messages does not erase how the chat was opened.
+      recentAttempt: (e.lastRecent = normalizeRecentDiag(
+        extraction.recentAttempt || extraction.recentResult
+          ? { ...(extraction.recentAttempt || {}), ...(extraction.recentResult || {}) }
+          : null) || e.lastRecent || null)
+        ? { links: e.lastRecent.links, method: e.lastRecent.method } : null,
+      recentResult: e.lastRecent
+        ? { result: e.lastRecent.result, finalPath: e.lastRecent.finalPath } : null,
       signInButtons: extraction.signInButtons || 0,
       extracted: (extraction.messages || []).length,
       assistant: (extraction.messages || []).filter(m => m.role === 'assistant').length,
@@ -1820,4 +1831,281 @@ function axFallbackAllowed(norm) {
   return true;
 }
 
-module.exports = { recentChatGuard, axFallbackAllowed, FetchThrottle, extractorScript, normalizeExtraction, dedupeMessages, validTimeLabel, normalizeDomShape, formatDomShape, normalizeParity, formatParity, HistoryStore, messageKey, axMessages, MAX_MESSAGES, MAX_TEXT, REASONS, STRATEGIES, DOM_TAGS, DOM_ROLES, DOM_ARIA_WORDS, DOM_CLASS_WORDS, PARITY_EXCLUDED, PARITY_HEIGHTS };
+
+// v1.0.69 robust open-most-recent-chat. Live v1.0.68 diag: path=/
+// recentGuard=home-new-chat yet history zero — the v1.0.66-68 fallback
+// scanned only top-document a[href*="/chat/"], a[href*="/c/"],
+// a[href*="thread"] and synthetic el.click()ed the first match. That
+// fails when the conversation list lives in a closed sidebar drawer
+// (not in DOM), inside shadow/iframe, uses another href shape
+// (/conversation/<id>, ?chatId=, data-thread-id buttons), or the SPA
+// ignores a synthetic click on a hidden/offscreen parked view.
+// Fix: deep-DOM scan (shadow/iframe, like the extractor) over
+// anchors/buttons/role=link|button|listitem|menuitem with href or
+// data-* chat/thread/conversation attrs, sidebar/menu/history opener
+// + re-scan when no navigable link is found, host-side same-origin
+// validation then DIRECT loadURL navigation (main.js), real-input
+// click fallback at the element centre. Candidate hrefs stay
+// host-side only — diag carries counts/method/result/coarse path.
+const RECENT_METHODS = ['none', 'nav', 'click', 'sidebar+nav', 'sidebar+click'];
+const RECENT_RESULTS = ['navigated', 'still-home', 'no-links', 'error'];
+function coarsePathClass(raw) {
+  const p = String(raw || '');
+  if (!p) return '';
+  let path = p;
+  try { path = new URL(p, 'https://muse.ai').pathname; } catch {}
+  if (path === '/' || path === '') return '/';
+  if (/\/(?:chat|c|conversation|thread|chats|conversations|threads)(\/|$)/i.test(path)) return '/chat';
+  if (/\/(?:login|signin|sign-in|auth)(\/|$)/i.test(path)) return '/login';
+  return '/other';
+}
+function normalizeRecentDiag(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  return {
+    links: Math.max(0, Math.min(999, Number(raw.links) || 0)),
+    method: RECENT_METHODS.includes(raw.method) ? raw.method : 'none',
+    result: RECENT_RESULTS.includes(raw.result) ? raw.result : 'error',
+    finalPath: ['/', '/chat', '/login', '/other', ''].includes(raw.finalPath)
+      ? raw.finalPath : coarsePathClass(raw.finalPath),
+  };
+}
+const RECENT_BAD_SEG = /^(new|home|settings|login|signin|sign-in|auth|feed|goals|library|ideas|profile|account|help|upgrade|search|history|chats|conversations|threads|chat|conversation|thread)$/i;
+function isConversationPath(pathname, search) {
+  const path = String(pathname || '');
+  const m = path.match(/\/(?:chat|c|conversation|thread|chats|conversations|threads)\/([A-Za-z0-9_-]{4,80})(?:\/|$)/i)
+    || path.match(/\/(?:[a-z0-9_-]*(?:chat|thread|conversation)[a-z0-9_-]*)\/([A-Za-z0-9_-]{4,80})(?:\/|$)/i);
+  if (m && !RECENT_BAD_SEG.test(m[1])) return true;
+  const q = String(search || '').match(/[?&](?:chatId|threadId|conversationId|chat|thread|conversation)=([A-Za-z0-9_-]{4,80})/i);
+  return !!(q && !RECENT_BAD_SEG.test(q[1]));
+}
+// Host-side validation before any navigation: same origin as the
+// tile home (muse.ai in production; the VM fake origin in tests),
+// https on muse.ai, conversation-shaped path/query only. Anything
+// else (external, javascript:, /new, /login, other surfaces) -> null.
+function validateRecentHref(href, homeUrl) {
+  let home; let u;
+  try { home = new URL(String(homeUrl || 'https://muse.ai/')); } catch { return null; }
+  try { u = new URL(String(href || ''), home); } catch { return null; }
+  if (u.origin !== home.origin) return null;
+  const museHost = home.hostname === 'muse.ai' || home.hostname.endsWith('.muse.ai');
+  if (museHost && u.protocol !== 'https:') return null;
+  if (!museHost && u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+  if (!isConversationPath(u.pathname, u.search)) return null;
+  u.hash = '';
+  return u.href;
+}
+// Shared in-tile deep scan, returned as a script string. Kept to a
+// small DOM surface so VM fixtures run the exact same code. Returns
+// candidates [{href|null, visible, x, y, ord}] + sidebar opener
+// coords. No text/names leave the tile: hrefs are host-side only
+// (validated, never logged/diag), labels are matched in-tile only.
+function recentScanCore() {
+  return `
+  function deepAll() {
+    var out = [], seen = [];
+    function scan(r, depth) {
+      if (!r || depth > 6 || !r.querySelectorAll) return;
+      var els = [];
+      try { els = Array.prototype.slice.call(r.querySelectorAll('*')); } catch (e) {}
+      for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        if (seen.indexOf(el) < 0) { seen.push(el); out.push(el); }
+        try { if (el.shadowRoot) scan(el.shadowRoot, depth + 1); } catch (e) {}
+        try {
+          if (String(el.tagName || '').toLowerCase() === 'iframe' && el.contentDocument) {
+            scan(el.contentDocument, depth + 1);
+          }
+        } catch (e) {}
+      }
+    }
+    scan(document, 0);
+    return out;
+  }
+  function attr(el, n) {
+    try { var v = el.getAttribute ? el.getAttribute(n) : null; return v == null ? '' : String(v); }
+    catch (e) { return ''; }
+  }
+  function tagOf(el) { return String(el.tagName || '').toLowerCase(); }
+  function rectOf(el) {
+    try {
+      var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      if (!r) return null;
+      return { left: r.left || 0, top: r.top || 0, width: r.width || 0, height: r.height || 0 };
+    } catch (e) { return null; }
+  }
+  function isVisible(el) {
+    try {
+      if (attr(el, 'hidden') !== '' || attr(el, 'aria-hidden') === 'true') return false;
+      var st = attr(el, 'style').toLowerCase();
+      if (st.indexOf('display:none') >= 0 || st.indexOf('display: none') >= 0
+        || st.indexOf('visibility:hidden') >= 0 || st.indexOf('visibility: hidden') >= 0) return false;
+      var r = rectOf(el);
+      if (r && r.width > 0 && r.height > 0) return true;
+      if (el.offsetParent) return true;
+      return false;
+    } catch (e) { return false; }
+  }
+  function centre(el) {
+    var r = rectOf(el);
+    if (!r || r.width <= 0 || r.height <= 0) return { x: null, y: null };
+    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+  }
+  var BAD = /^(new|home|settings|login|signin|sign-in|auth|feed|goals|library|ideas|profile|account|help|upgrade|search|history|chats|conversations|threads|chat|conversation|thread)$/i;
+  function convPath(path, search) {
+    var m = String(path || '').match(/\\/(?:chat|c|conversation|thread|chats|conversations|threads)\\/([A-Za-z0-9_-]{4,80})(?:\\/|$)/i)
+      || String(path || '').match(/\\/(?:[a-z0-9_-]*(?:chat|thread|conversation)[a-z0-9_-]*)\\/([A-Za-z0-9_-]{4,80})(?:\\/|$)/i);
+    if (m && !BAD.test(m[1])) return true;
+    var q = String(search || '').match(/[?&](?:chatId|threadId|conversationId|chat|thread|conversation)=([A-Za-z0-9_-]{4,80})/i);
+    return !!(q && !BAD.test(q[1]));
+  }
+  function hrefOf(el) {
+    var raw = '';
+    try { raw = el.href ? String(el.href) : ''; } catch (e) {}
+    if (!raw) raw = attr(el, 'href') || attr(el, 'data-href') || attr(el, 'data-url')
+      || attr(el, 'data-link') || attr(el, 'data-target');
+    if (raw) {
+      var path = raw, search = '';
+      var qi = raw.indexOf('?');
+      if (qi >= 0) { path = raw.slice(0, qi); search = raw.slice(qi); }
+      try {
+        var u = new URL(raw, (location && location.origin) || 'https://muse.ai');
+        path = u.pathname; search = u.search;
+        if (convPath(path, search)) return u.href;
+        return '';
+      } catch (e) {
+        return convPath(path, search) ? raw : '';
+      }
+    }
+    var idAttrs = ['data-thread-id', 'data-conversation-id', 'data-chat-id',
+      'data-thread', 'data-conversation', 'data-chat'];
+    for (var i = 0; i < idAttrs.length; i++) {
+      var v = attr(el, idAttrs[i]).trim();
+      if (!v) continue;
+      if (v.indexOf('/') >= 0) { if (convPath(v, '')) return v; continue; }
+      if (/^[A-Za-z0-9_-]{4,80}$/.test(v) && !BAD.test(v)) return '/chat/' + v;
+    }
+    return '';
+  }
+  var CONTROL_LABEL = /^(new chat|new conversation|settings|search|home|feed|ideas|goals|library|more|menu|history|chats|conversations|sign in|log in|profile|account|upgrade|help|close|back)$/i;
+  function labelOf(el) {
+    var t = '';
+    try { t = String(el.innerText || el.textContent || ''); } catch (e) {}
+    return t.replace(/\\s+/g, ' ').trim();
+  }
+  function inSidebar(el) {
+    var n = el, hops = 0;
+    while (n && hops++ < 12) {
+      var tg = tagOf(n);
+      if (tg === 'nav' || tg === 'aside') return true;
+      var c = (attr(n, 'class') + ' ' + attr(n, 'data-testid') + ' ' + attr(n, 'aria-label')).toLowerCase();
+      if (/(sidebar|side-bar|drawer|history|chat-list|conversation-list|recent)/.test(c)) return true;
+      n = n.parentElement || (n.parentNode && n.parentNode.host) || null;
+    }
+    return false;
+  }
+  function candidates() {
+    var els = deepAll();
+    var out = [], seenHref = {};
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      var tg = tagOf(el);
+      var role = attr(el, 'role').toLowerCase();
+      var clickable = tg === 'a' || tg === 'button' || role === 'link' || role === 'button'
+        || role === 'listitem' || role === 'menuitem' || role === 'option';
+      if (!clickable) continue;
+      var href = hrefOf(el);
+      if (!href) {
+        // Button/list entry with no href: only inside a sidebar/history
+        // container, with a real (non-control) label — click fallback.
+        if (!inSidebar(el)) continue;
+        var lab = labelOf(el);
+        if (lab.length < 3 || lab.length > 160 || CONTROL_LABEL.test(lab)) continue;
+      } else if (seenHref[href]) {
+        continue;
+      }
+      if (href) seenHref[href] = true;
+      var c = centre(el);
+      out.push({ el: el, href: href || null, visible: isVisible(el), x: c.x, y: c.y });
+      if (out.length >= 24) break;
+    }
+    // Visible first, href (navigable) before click-only, DOM order kept.
+    out = out.map(function (o, idx) { o.ord0 = idx; return o; })
+      .sort(function (a, b) {
+        var sa = (a.visible ? 0 : 2) + (a.href ? 0 : 1);
+        var sb = (b.visible ? 0 : 2) + (b.href ? 0 : 1);
+        return sa - sb || a.ord0 - b.ord0;
+      }).slice(0, 8);
+    out.forEach(function (o, idx) { o.ord = idx; });
+    return out;
+  }
+  function sidebarOpener() {
+    var els = deepAll();
+    var best = null;
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      var tg = tagOf(el);
+      var role = attr(el, 'role').toLowerCase();
+      if (!(tg === 'button' || tg === 'a' || role === 'button' || role === 'link')) continue;
+      var lab = (attr(el, 'aria-label') + ' ' + attr(el, 'title') + ' ' + labelOf(el))
+        .replace(/\\s+/g, ' ').trim().toLowerCase();
+      var cls = (attr(el, 'class') + ' ' + attr(el, 'data-testid')).toLowerCase();
+      var hit = lab.length <= 60 && /(^|\\b)(menu|sidebar|history|chats|conversations|recent chats|open menu|open sidebar|show sidebar|toggle sidebar|navigation)(\\b|$)/.test(lab)
+        || /(hamburger|menu-button|sidebar-toggle|drawer-toggle)/.test(cls);
+      if (!hit) continue;
+      if (/close|hide/.test(lab)) continue;
+      var cand = { el: el, visible: isVisible(el) };
+      var c = centre(el); cand.x = c.x; cand.y = c.y;
+      if (cand.visible && cand.x != null) return cand;
+      if (!best) best = cand;
+    }
+    return best;
+  }
+  `;
+}
+function recentScanScript() {
+  return `(() => { ${recentScanCore()}
+  var cands = candidates();
+  var side = sidebarOpener();
+  return {
+    links: cands.map(function (o) {
+      return { href: o.href, visible: !!o.visible, x: o.x, y: o.y, ord: o.ord };
+    }),
+    sidebar: side ? { visible: !!side.visible, x: side.x, y: side.y } : null,
+  };
+})()`;
+}
+// Locate (and optionally DOM-click) the sidebar/menu/history opener.
+// Main prefers a real input click at the returned centre; DOM click
+// is the fallback when the opener has no usable geometry.
+function recentSidebarScript(doClick) {
+  return `(() => { ${recentScanCore()}
+  var side = sidebarOpener();
+  if (!side) return { found: false, clicked: false, x: null, y: null, visible: false };
+  var clicked = false;
+  if (${doClick ? 'true' : 'false'}) {
+    try { if (side.el.scrollIntoView) side.el.scrollIntoView({ block: 'center' }); } catch (e) {}
+    try { side.el.click(); clicked = true; } catch (e) {}
+  }
+  return { found: true, clicked: clicked, x: side.x, y: side.y, visible: !!side.visible };
+})()`;
+}
+// Re-find candidate #ord (same scan/sort as recentScanScript),
+// scroll it into view and return its centre for a real input click.
+// DOM-clicks only when there is no usable geometry (hidden entry).
+function recentClickScript(ord) {
+  const n = Math.max(0, Math.min(7, Number(ord) || 0));
+  return `(async () => { ${recentScanCore()}
+  var cands = candidates();
+  var o = cands[${n}];
+  if (!o) return { found: false, x: null, y: null, domClicked: false };
+  try { if (o.el.scrollIntoView) o.el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) {}
+  await new Promise(function (r) { setTimeout(r, 300); });
+  var c = centre(o.el);
+  if (c.x != null && c.y != null) return { found: true, x: c.x, y: c.y, domClicked: false };
+  var clicked = false;
+  try { o.el.click(); clicked = true; } catch (e) {}
+  return { found: true, x: null, y: null, domClicked: clicked };
+})()`;
+}
+
+module.exports = { recentChatGuard, axFallbackAllowed, recentScanScript, recentSidebarScript, recentClickScript, validateRecentHref, normalizeRecentDiag, coarsePathClass, isConversationPath, RECENT_METHODS, RECENT_RESULTS, FetchThrottle, extractorScript, normalizeExtraction, dedupeMessages, validTimeLabel, normalizeDomShape, formatDomShape, normalizeParity, formatParity, HistoryStore, messageKey, axMessages, MAX_MESSAGES, MAX_TEXT, REASONS, STRATEGIES, DOM_TAGS, DOM_ROLES, DOM_ARIA_WORDS, DOM_CLASS_WORDS, PARITY_EXCLUDED, PARITY_HEIGHTS };
