@@ -8506,10 +8506,17 @@ async function extractHistoryInner(id, { wake = false, source = 'timer' } = {}) 
             const el = links.find(a => a.offsetParent !== null) || links[0];
             if (!el) return false; el.click(); return true; })()`);
           if (clicked) {
-            await sleep(2500);
-            const raw2 = await view.webContents.executeJavaScript(mirrorHistory.extractorScript());
-            const read2 = mirrorHistory.normalizeExtraction(raw2);
-            if (scoreOf(read2) > scoreOf(norm)) norm = { ...read2, recentGuard: guard.reason };
+            // v1.0.68: conversation fetch + virtual-list render after
+            // opening the recent chat can take >2.5s; retry reads
+            // until assistant messages appear (best read wins).
+            for (const wait of [2500, 2000, 3000]) {
+              await sleep(wait);
+              if (!views.has(id)) break;
+              const raw2 = await view.webContents.executeJavaScript(mirrorHistory.extractorScript());
+              const read2 = mirrorHistory.normalizeExtraction(raw2);
+              if (scoreOf(read2) > scoreOf(norm)) norm = { ...read2, recentGuard: guard.reason };
+              if ((norm.messages || []).some(m => m.role === 'assistant')) break;
+            }
             logEvent('mirror-history', id, `Muse ${id} opened recent chat for history (guard=${guard.reason}), messages=${(norm.messages || []).length}`);
           }
         } catch {}

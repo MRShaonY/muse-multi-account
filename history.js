@@ -1780,11 +1780,22 @@ function recentChatGuard(norm, opts = {}) {
   if (opts.userThreadKey && opts.userThreadKey !== 'main') return no('user-thread');
   if (opts.tileVisible) return no('tile-visible');
   if (opts.busy) return no('busy');
-  if ((n.messageBlocks || 0) > 0 || n.populatedLooking) return no('conversation-visible');
-  const counts = n.counts && typeof n.counts === 'object' ? n.counts : {};
-  if (Object.values(counts).some(v => Number(v) > 0)) return no('conversation-visible');
-  const mainChars = n.domShape && Number(n.domShape.mainChars) || 0;
-  if (mainChars > 1500) return no('conversation-visible');
+  if ((n.messageBlocks || 0) > 0) return no('conversation-visible');
+  // v1.0.68: live diag path=/ composer/container=yes blocks=0 yet
+  // recentGuard=conversation-visible — the tile was on HOME (greeting/
+  // suggestions make mainChars>1500, populatedLooking and strategy
+  // counts fire on home chrome), so the fallback never opened the
+  // recent chat and history stayed empty. On a home path with zero
+  // blocks and zero messages those three signals are home chrome, not
+  // a visible conversation: skip them. Off-home they still guard.
+  const homePath = !n.path || ['/', '/chat', ''].includes(n.path);
+  if (!homePath) {
+    if (n.populatedLooking) return no('conversation-visible');
+    const counts = n.counts && typeof n.counts === 'object' ? n.counts : {};
+    if (Object.values(counts).some(v => Number(v) > 0)) return no('conversation-visible');
+    const mainChars = n.domShape && Number(n.domShape.mainChars) || 0;
+    if (mainChars > 1500) return no('conversation-visible');
+  }
   if ((n.signInButtons || 0) > 0) return no('needs-login');
   // Home / new-chat surfaces only: root, bare /chat, or unknown-empty.
   // Feed/Goals/Library/Settings etc. ('/other') are the owner's

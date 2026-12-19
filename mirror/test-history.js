@@ -1213,8 +1213,20 @@ const mainWrap = kids => el('main', {}, kids);
       && recentChatGuard({ ...home, threadKey: 'abc123XYZ' }, {}).allow === false
       && recentChatGuard({ ...home, messageBlocks: 4, populatedLooking: true }, {}).reason === 'conversation-visible'
       && recentChatGuard({ ...home, messages: [{ role: 'user', text: 'hi' }] }, {}).allow === false
-      && recentChatGuard({ ...home, counts: { prose: 2 } }, {}).allow === false
-      && recentChatGuard({ ...home, domShape: { mainChars: 4000 } }, {}).allow === false);
+      && recentChatGuard({ ...home, path: '/other', counts: { prose: 2 } }, {}).allow === false
+      && recentChatGuard({ ...home, path: '/other', domShape: { mainChars: 4000 } }, {}).allow === false);
+    // v1.0.68 live diag shape: path=/ composer/container yes blocks=0
+    // but home chrome (populated/counts/mainChars) misclassified as
+    // conversation-visible, so recent chat never opened.
+    ok('v68 guard allows home chrome with zero blocks (live diag shape)',
+      recentChatGuard({ path: '/', threadKey: 'main', messages: [], messageBlocks: 0,
+        hasComposer: true, hasChatContainer: true, populatedLooking: true,
+        counts: { prose: 3, broad: 2 }, domShape: { mainChars: 6000 } }, {}).allow === true
+      && recentChatGuard({ path: '/chat', threadKey: 'main', messages: [], messageBlocks: 0,
+        populatedLooking: true, domShape: { mainChars: 6000 } }, {}).allow === true
+      && recentChatGuard({ ...home, messageBlocks: 1, populatedLooking: true }, {}).allow === false
+      && recentChatGuard({ ...home, populatedLooking: true }, { tileVisible: true }).allow === false
+      && recentChatGuard({ ...home, populatedLooking: true, needsLogin: true }, {}).allow === false);
     ok('v67 guard respects user thread / visible tile / other surface / login',
       recentChatGuard(home, { userThreadKey: 'abc123XYZ' }).reason === 'user-thread'
       && recentChatGuard(home, { tileVisible: true }).reason === 'tile-visible'
