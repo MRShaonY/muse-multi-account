@@ -931,7 +931,7 @@ function createMirror(actions, version, opts = {}) {
           extracted: Math.max(0, Math.min(99999, Number(a.historyDiag.extracted) || 0)),
           assistant: Math.max(0, Math.min(99999, Number(a.historyDiag.assistant) || 0)),
           axUsed: !!a.historyDiag.axUsed,
-          recentGuard: ['home-new-chat','needs-login','assistant-present','conversation-visible','conversation-open','user-thread','tile-visible','busy','other-surface']
+          recentGuard: ['home-new-chat','needs-login','assistant-present','conversation-visible','conversation-open','user-thread','tile-visible','busy','other-surface','other-zero-blocks']
             .includes(a.historyDiag.recentGuard) ? a.historyDiag.recentGuard : null,
           // v1.0.69 counts-only recent-open diag, strict allowlists
           recentAttempt: a.historyDiag.recentAttempt && typeof a.historyDiag.recentAttempt === 'object' ? {

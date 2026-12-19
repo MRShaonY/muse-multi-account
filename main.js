@@ -8464,6 +8464,17 @@ async function openRecentChat(id, view, norm, scoreOf) {
     view.webContents.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
   };
   try {
+    // v1.0.73 return home first: route probes/opener clicks may have
+    // stranded this hidden tile on /other (guard now allows zero-
+    // block tiles there). Home is where Search/Chat/sidebar openers
+    // live; never navigate a tile in front of the owner or login.
+    if (!['/', '/chat', ''].includes(currentPathClass())
+        && currentPathClass() !== '/login' && currentPathClass() !== '/settings'
+        && !tileInFront() && !remoteLoginIds.has(id) && !best.needsLogin) {
+      diag.clickLog.push('home:clicked');
+      try { view.webContents.loadURL(museHomeUrl()); await sleep(2000); } catch {}
+      if (views.has(id)) await readOnce();
+    }
     let { links, sidebar } = await scan();
     let via = null;
     const clickOpener = async (kind) => {

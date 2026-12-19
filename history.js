@@ -1269,6 +1269,7 @@ function normalizeExtraction(raw) {
   const path = rawPath === '/' ? '/'
     : /\/(?:chat|c|conversation|thread)\//.test(rawPath) ? '/chat'
     : /\/(?:login|signin|sign-in|auth)(\/|$)/.test(rawPath) ? '/login'
+    : /\/(?:settings|profile|account)(\/|$)/.test(rawPath) ? '/settings'
     : rawPath ? '/other' : '';
   const conversationPath = threadKey !== 'main'
     || /\/(?:chat|c|conversation|thread)\/[A-Za-z0-9_-]{4,80}/.test(path);
@@ -1468,7 +1469,7 @@ class HistoryStore {
       blocks: extraction.messageBlocks || 0,
       composer: !!extraction.hasComposer, container: !!extraction.hasChatContainer,
       // coarse path class only — a raw /chat/<id> never enters diag
-      path: ['/', '/chat', '/login', '/other', ''].includes(extraction.path)
+      path: ['/', '/chat', '/login', '/settings', '/other', ''].includes(extraction.path)
         ? extraction.path : '/other',
       needsLogin: !!extraction.needsLogin,
       axUsed: !!extraction.axUsed, recentGuard: extraction.recentGuard || null,
@@ -1792,27 +1793,22 @@ function recentChatGuard(norm, opts = {}) {
   if (opts.tileVisible) return no('tile-visible');
   if (opts.busy) return no('busy');
   if ((n.messageBlocks || 0) > 0) return no('conversation-visible');
-  // v1.0.68: live diag path=/ composer/container=yes blocks=0 yet
-  // recentGuard=conversation-visible — the tile was on HOME (greeting/
-  // suggestions make mainChars>1500, populatedLooking and strategy
-  // counts fire on home chrome), so the fallback never opened the
-  // recent chat and history stayed empty. On a home path with zero
-  // blocks and zero messages those three signals are home chrome, not
-  // a visible conversation: skip them. Off-home they still guard.
-  const homePath = !n.path || ['/', '/chat', ''].includes(n.path);
-  if (!homePath) {
-    if (n.populatedLooking) return no('conversation-visible');
-    const counts = n.counts && typeof n.counts === 'object' ? n.counts : {};
-    if (Object.values(counts).some(v => Number(v) > 0)) return no('conversation-visible');
-    const mainChars = n.domShape && Number(n.domShape.mainChars) || 0;
-    if (mainChars > 1500) return no('conversation-visible');
-  }
+  // v1.0.73: live diag path=/other blocks=0 guard=conversation-
+  // visible. The v70 route probes (and opener clicks) can strand a
+  // hidden tile on /other (feed/activity/list route that yielded
+  // nothing); populated/counts/mainChars there are that surface's
+  // chrome, not a visible conversation, and the old off-home guard
+  // then blocked every later attempt forever. With zero blocks and
+  // zero messages there is no conversation to hijack on ANY path —
+  // allow, and openRecentChat returns home first. Only login and
+  // settings/profile/account surfaces stay off-limits (owner may be
+  // mid-login or editing settings), plus all guards above
+  // (assistant/messages/blocks/user-thread/tile-visible/busy).
   if ((n.signInButtons || 0) > 0) return no('needs-login');
-  // Home / new-chat surfaces only: root, bare /chat, or unknown-empty.
-  // Feed/Goals/Library/Settings etc. ('/other') are the owner's
-  // browsing — never click away from them.
-  if (n.path && !['/', '/chat', ''].includes(n.path)) return no('other-surface');
-  return { allow: true, reason: 'home-new-chat' };
+  if (n.path === '/login') return no('needs-login');
+  if (n.path === '/settings') return no('other-surface');
+  const homePath = !n.path || ['/', '/chat', ''].includes(n.path);
+  return { allow: true, reason: homePath ? 'home-new-chat' : 'other-zero-blocks' };
 }
 
 // v1.0.67 AX fallback gate: composer-INDEPENDENT (v1.0.66 required
@@ -1861,6 +1857,7 @@ function coarsePathClass(raw) {
   if (path === '/' || path === '') return '/';
   if (/\/(?:chat|c|conversation|thread|chats|conversations|threads)(\/|$)/i.test(path)) return '/chat';
   if (/\/(?:login|signin|sign-in|auth)(\/|$)/i.test(path)) return '/login';
+  if (/\/(?:settings|profile|account)(\/|$)/i.test(path)) return '/settings';
   return '/other';
 }
 function normalizeRecentDiag(raw) {
@@ -1869,7 +1866,7 @@ function normalizeRecentDiag(raw) {
     links: Math.max(0, Math.min(999, Number(raw.links) || 0)),
     method: RECENT_METHODS.includes(raw.method) ? raw.method : 'none',
     result: RECENT_RESULTS.includes(raw.result) ? raw.result : 'error',
-    finalPath: ['/', '/chat', '/login', '/other', ''].includes(raw.finalPath)
+    finalPath: ['/', '/chat', '/login', '/settings', '/other', ''].includes(raw.finalPath)
       ? raw.finalPath : coarsePathClass(raw.finalPath),
     navButtons: Math.max(0, Math.min(999, Number(raw.navButtons) || 0)),
     navLabels: normalizeNavLabels(raw.navLabels),
@@ -1886,7 +1883,7 @@ function normalizeRecentDiag(raw) {
     hostClass: ['muse','muse-sub','other','blank'].includes(raw.hostClass) ? raw.hostClass : 'other',
     clickLog: (Array.isArray(raw.clickLog) ? raw.clickLog : [])
       .map(v => String(v || ''))
-      .filter(v => /^(search|chat|more|activity|hamburger|sidebar|body):(found|missing|clicked|links\d{1,3}|dom\d{1,6}|segs\d{1,3}|msgs\d{1,3})$/.test(v))
+      .filter(v => /^(search|chat|more|activity|hamburger|sidebar|body|home):(found|missing|clicked|links\d{1,3}|dom\d{1,6}|segs\d{1,3}|msgs\d{1,3})$/.test(v))
       .slice(0, 24),
     bodySegs: Math.max(0, Math.min(999, Number(raw.bodySegs) || 0)),
     bodyMsgs: Math.max(0, Math.min(999, Number(raw.bodyMsgs) || 0)),

@@ -1213,8 +1213,7 @@ const mainWrap = kids => el('main', {}, kids);
       && recentChatGuard({ ...home, threadKey: 'abc123XYZ' }, {}).allow === false
       && recentChatGuard({ ...home, messageBlocks: 4, populatedLooking: true }, {}).reason === 'conversation-visible'
       && recentChatGuard({ ...home, messages: [{ role: 'user', text: 'hi' }] }, {}).allow === false
-      && recentChatGuard({ ...home, path: '/other', counts: { prose: 2 } }, {}).allow === false
-      && recentChatGuard({ ...home, path: '/other', domShape: { mainChars: 4000 } }, {}).allow === false);
+      && recentChatGuard({ ...home, path: '/other', messageBlocks: 2, counts: { prose: 2 } }, {}).allow === false);
     // v1.0.68 live diag shape: path=/ composer/container yes blocks=0
     // but home chrome (populated/counts/mainChars) misclassified as
     // conversation-visible, so recent chat never opened.
@@ -1227,10 +1226,28 @@ const mainWrap = kids => el('main', {}, kids);
       && recentChatGuard({ ...home, messageBlocks: 1, populatedLooking: true }, {}).allow === false
       && recentChatGuard({ ...home, populatedLooking: true }, { tileVisible: true }).allow === false
       && recentChatGuard({ ...home, populatedLooking: true, needsLogin: true }, {}).allow === false);
+    // v1.0.73 live shape: route probes stranded tile on /other,
+    // blocks=0, populated/counts/mainChars chrome -> guard said
+    // conversation-visible forever. Zero blocks/messages = nothing
+    // to hijack on any path except login/settings; return home first.
+    ok('v73 guard allows /other zero-blocks (live diag shape)',
+      recentChatGuard({ path: '/other', threadKey: 'main', messages: [], messageBlocks: 0,
+        populatedLooking: true, counts: { prose: 5 }, domShape: { mainChars: 9000 } }, {}).reason === 'other-zero-blocks'
+      && recentChatGuard({ ...home, path: '/other', messageBlocks: 1 }, {}).allow === false
+      && recentChatGuard({ ...home, path: '/other', messages: [{ role: 'user', text: 'x' }] }, {}).allow === false
+      && recentChatGuard({ ...home, path: '/other' }, { tileVisible: true }).allow === false
+      && recentChatGuard({ ...home, path: '/other' }, { userThreadKey: 'abc123XYZ' }).allow === false
+      && recentChatGuard({ ...home, path: '/settings', populatedLooking: true }, {}).allow === false
+      && recentChatGuard({ ...home, path: '/login' }, {}).reason === 'needs-login');
+    ok('v73 main returns home first + settings coarse path',
+      mainSrc.includes("diag.clickLog.push('home:clicked')")
+      && normalizeExtraction({ path: '/settings/account', messages: [] }).path === '/settings'
+      && normalizeExtraction({ path: '/feed', messages: [] }).path === '/other');
     ok('v67 guard respects user thread / visible tile / other surface / login',
       recentChatGuard(home, { userThreadKey: 'abc123XYZ' }).reason === 'user-thread'
       && recentChatGuard(home, { tileVisible: true }).reason === 'tile-visible'
-      && recentChatGuard({ ...home, path: '/other' }, {}).reason === 'other-surface'
+      && recentChatGuard({ ...home, path: '/settings' }, {}).reason === 'other-surface'
+      && recentChatGuard({ ...home, path: '/login' }, {}).allow === false
       && recentChatGuard({ ...home, needsLogin: true }, {}).allow === false
       && recentChatGuard({ ...home, signInButtons: 1 }, {}).allow === false);
     // (3) AX composer-independent, intro/needs-login still guarded
