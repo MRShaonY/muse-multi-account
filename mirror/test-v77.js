@@ -59,12 +59,12 @@ async function post(base, p, tok, body) {
 }
 
 (async () => {
-  await t('version 1.0.78 + android 1078 + engine-logic packaged', async () => {
-    assert.strictEqual(require('../package.json').version, '1.0.78');
-    assert.ok(src('package.json').includes('Muse Multi v1.0.78'));
+  await t('version 1.0.79 + android 1079 + engine-logic packaged', async () => {
+    assert.strictEqual(require('../package.json').version, '1.0.79');
+    assert.ok(src('package.json').includes('Muse Multi v1.0.79'));
     assert.ok(src('package.json').includes('"engine-logic.js"'));
-    assert.ok(src('android/app/build.gradle').includes('versionCode 1078'));
-    assert.ok(src('android/app/build.gradle').includes("versionName '1.0.78'"));
+    assert.ok(src('android/app/build.gradle').includes('versionCode 1079'));
+    assert.ok(src('android/app/build.gradle').includes("versionName '1.0.79'"));
   });
 
   // 1 tier starvation + measured cycle
@@ -232,7 +232,7 @@ async function post(base, p, tok, body) {
       { markerVersion: '1.0.77', targetVersion: '1.0.77', appProcessCount: 0 }), 'relaunch-new');
     assert.strictEqual(updater.watchdogDecision(
       { markerVersion: '1.0.76', targetVersion: '1.0.77', appProcessCount: 0 }), 'relaunch-old');
-    assert.ok(main.includes('spawnNsisWatchdog'));
+    assert.ok(main.includes('spawnNsisInstallHelper')); // v1.0.79 cscript helper replaces exe watchdog (locked install folder)
     assert.ok(src('updater.js').includes('One-shot NSIS update watchdog'));
   });
 

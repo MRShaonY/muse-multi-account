@@ -169,6 +169,7 @@ let trayDefaultV55 = false; // v1.0.55 owner: desktop tray-only by default
 let autoApprovePaused = false;
 let tray = null;
 let quitting = false;
+let updateQuitting = false; // v1.0.79 force-exit for NSIS install (no quit delays)
 let windowHiddenSince = 0;
 let idleSleptShown = new Set(); // shown tiles slept for RAM while hidden
 // v1.0.37 PRIVATE TEST: tray hide unloads shown views immediately so
@@ -8203,8 +8204,7 @@ async function applyStagedUpdate(version, stagingRoot, installDir, opts) {
     return false;
   }
   logEvent('updater', null, `apply heartbeat seen (attempt ${result.attempts}, helper pid ${result.prepared.childPid || 'none'}, script source: ${result.prepared.source}) — quitting so v${version} can install`);
-  flushSaveState();
-  setTimeout(() => app.quit(), 600);
+  quitForUpdateInstall(); // v1.0.79 force-exit, no quit delays
   return true;
 }
 // v1.0.18 install identity for Settings -> Diagnostics: which copy is
@@ -8228,6 +8228,27 @@ function installInfo() {
   };
 }
 
+// v1.0.79: force-exit every app process for the NSIS install. The
+// old app.quit() could be delayed (before-quit upload wait, tray
+// engine, tile views) while the installer was already trying to
+// uninstall locked old files. Flush state, close companion/tray/
+// windows, then app.exit(0) — child renderer/GPU processes die with
+// the main process. The cscript install helper additionally waits
+// for (and if needed kills) any leftover Muse Multi.exe process
+// before it runs the installer.
+function quitForUpdateInstall() {
+  quitting = true;
+  updateQuitting = true;
+  try { flushSaveState(); } catch {}
+  try { saveEventStore(); } catch {}
+  try { companionServer && companionServer.close(); } catch {}
+  try { if (tray) { tray.destroy(); tray = null; } } catch {}
+  try {
+    for (const w of BrowserWindow.getAllWindows()) { try { w.destroy(); } catch {} }
+  } catch {}
+  setTimeout(() => { try { app.exit(0); } catch { app.quit(); } }, 300);
+}
+
 // v1.0.18 NSIS apply: spawn the downloaded installer detached, VERIFY
 // it is alive, only then quit. Resume token + pending version are
 // written before quit so the relaunched app skips login and the next
@@ -8248,48 +8269,42 @@ async function applyNsisUpdate(version, installerPath, opts) {
   // is confirmed started — it waits for this app to close.
   const installDir = currentInstallDir();
   const args = ['/S', '--force-run'];
+  let installDirArg = null;
   if (!/\\program files/i.test(installDir) && updater.isInstallDirWritable(installDir).ok) {
-    args.push(`/D=${installDir}`);
+    installDirArg = `/D=${installDir}`;
   }
-  // v1.0.60: 5s spawn gate (was 800ms) + exit code/signal logged —
-  // an AV-slowed installer must not be declared failed before it has
-  // had a fair chance to start, and its cause must survive in the log.
-  const waitMs = Number(updateEnvHook('MUSE_MULTI_INSTALLER_WAIT_MS')) || 5000;
-  const res = await updater.spawnInstaller(installerPath, {
-    waitMs, args,
-    onLog: (m) => logEvent('updater', null, m),
+  // v1.0.79: do NOT spawn the installer while the app is alive, and
+  // no watchdog running this exe as Node (that locked the install
+  // folder and NSIS failed to uninstall old files, v1.0.78). Hand
+  // over to the cscript install helper: it heartbeats first, waits
+  // for every Muse Multi.exe process to exit (killing leftovers
+  // after a grace period), then runs the installer with up to 3
+  // attempts and relaunches the app. Helper not confirmed = abort,
+  // stay open, plain failure — never a silent close.
+  const waitMs = Number(updateEnvHook('MUSE_MULTI_INSTALLER_WAIT_MS')) || 8000;
+  const res = await updater.spawnNsisInstallHelper({
+    installerPath, args, installDirArg,
+    exePath: app.getPath('exe'), version,
+    logPath: logFilePath(), attempts: 3, waitMs,
+    onLog: (msg) => logEvent('updater', null, msg),
   });
   if (!res.alive) {
     deleteResumeToken();
     eventStore.pendingUpdateVersion = null;
     saveEventStore();
-    lastUpdateRouteError = `the installer did not start${res.error ? `: ${res.error}` : ''}`
-      + `${res.exitCode != null ? ` (exit code ${res.exitCode})` : ''}`;
-    logEvent('updater', null, `NSIS installer not started for v${version} (${lastUpdateRouteError}) — aborting update, app NOT quitting`);
+    lastUpdateRouteError = `the install helper did not start${res.error ? `: ${res.error}` : ''}`;
+    logEvent('updater', null, `NSIS install helper not started for v${version} (${lastUpdateRouteError}) — aborting update, app NOT quitting`);
     if (!deferFailure) {
       noteUpdateInstallFailure(version, lastUpdateRouteError);
       const msg = updateFailureMessage(version, updateInstallFailure.count, updateInstallFailure.error);
       setUpdateState({ message: msg, progress: null, status: 'install-failed', version });
-      scheduleUpdateAutoRetry('installer not started');
+      scheduleUpdateAutoRetry('install helper not started');
     }
     recordEvents(['update_fail', 'update_install_fail']);
     return false;
   }
-  logEvent('updater', null, `NSIS installer running (pid ${res.pid}${res.exitedZero ? ', exited 0 in spawn gate' : ''}) — quitting so v${version} can install and relaunch`);
-  // v1.0.77 one-shot watchdog: if the new version never appears (or
-  // installs but does not relaunch), bring the app back once. No loop.
-  try {
-    const wd = updater.spawnNsisWatchdog({
-      exePath: app.getPath('exe'), installDir, version,
-      logPath: logFilePath(),
-      waitMs: Number(updateEnvHook('MUSE_MULTI_NSIS_WATCHDOG_MS')) || 90000,
-    });
-    logEvent('updater', null, `NSIS watchdog armed (pid ${wd.pid}, checks in ${Math.round(wd.waitMs / 1000)}s, relaunches once only if needed)`);
-  } catch (e) {
-    logEvent('updater', null, `NSIS watchdog could not start (${(e && e.message) || e}) — installer relaunch still expected`);
-  }
-  flushSaveState();
-  setTimeout(() => app.quit(), 600);
+  logEvent('updater', null, `NSIS install helper running (pid ${res.pid}) — force-exiting all app processes so v${version} can install and relaunch`);
+  quitForUpdateInstall();
   return true;
 }
 
@@ -10343,6 +10358,7 @@ app.on('window-all-closed', () => {
 });
 app.on('before-quit', (event) => {
   quitting = true;
+  if (updateQuitting) return; // v1.0.79 install in progress — exit now, no upload wait
   if (!appCloseCounted) { appCloseCounted = true; recordEvent('app_close'); }
   flushSaveState(); // v1.0.77 debounced state must land before exit
   saveEventStore();

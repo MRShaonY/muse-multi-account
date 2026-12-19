@@ -549,7 +549,7 @@ function prepareApply(opts) {
 
 function appendApplyLog(logPath, msg) {
   try {
-    fs.appendFileSync(logPath, `${new Date().toISOString()} [updater] ${msg}\n`);
+    fs.appendFileSync(logPath, `${new Date().toString()} [updater] ${msg}\n`);
   } catch {}
 }
 
@@ -845,6 +845,134 @@ async function spawnInstaller(installerPath, opts) {
   };
 }
 
+// v1.0.79 NSIS install helper — root cause of the v1.0.78 failure
+// ("Failed to uninstall old application files...: 2", owner screenshot
+// 2026-12-19): the installer was spawned while the app was still
+// alive, AND the v1.0.77 watchdog ran "Muse Multi.exe" itself as
+// Node for 90s, locking the exe/DLLs in the install folder, so the
+// old-version uninstall could not delete them. Fix: a detached
+// helper under cscript.exe (Windows System32 — never locks the
+// install folder) that (1) writes a heartbeat, (2) waits for every
+// Muse Multi.exe process to exit, killing leftovers only after a
+// grace period, (3) only then runs the NSIS installer, retrying up
+// to 3 attempts with a kill+wait between them, and (4) relaunches
+// the app (new version on success, existing copy if all attempts
+// fail) so the owner is never stranded with no app.
+function nsisInstallHelperScript(payload) {
+  const a = {
+    installerPath: String(payload.installerPath || ''),
+    args: Array.isArray(payload.args) ? payload.args.map(String) : ['/S', '--force-run'],
+    installDirArg: payload.installDirArg ? String(payload.installDirArg) : null,
+    exePath: String(payload.exePath || ''),
+    version: String(payload.version || ''),
+    logPath: payload.logPath ? String(payload.logPath) : null,
+    heartbeatPath: String(payload.heartbeatPath || ''),
+    attempts: Math.max(1, Math.min(5, Number(payload.attempts) || 3)),
+  };
+  return [
+    '// Muse Multi NSIS install helper (generated v1.0.79, JScript/cscript).',
+    'var A = ' + JSON.stringify(a) + ';',
+    'var shell = WScript.CreateObject("WScript.Shell");',
+    'var fso = WScript.CreateObject("Scripting.FileSystemObject");',
+    'function log(m) { try { if (A.logPath) { var f = fso.OpenTextFile(A.logPath, 8, true); f.WriteLine(new Date().toString() + " [updater] install-helper: " + m); f.Close(); } } catch (e) {} }',
+    'function heartbeat() { try { if (A.heartbeatPath) { var f = fso.CreateTextFile(A.heartbeatPath, true); f.WriteLine("ok"); f.Close(); } } catch (e) {} }',
+    'function q(s) { return "\\"" + String(s).replace(/"/g, "") + "\\""; }',
+    'function appCount() {',
+    '  try {',
+    '    var ex = shell.Exec("tasklist /FI \\"IMAGENAME eq Muse Multi.exe\\" /NH");',
+    '    var out = ex.StdOut.ReadAll();',
+    '    var n = 0; var idx = 0;',
+    '    while ((idx = out.toLowerCase().indexOf("muse multi.exe", idx)) >= 0) { n++; idx += 14; }',
+    '    return n;',
+    '  } catch (e) { return -1; }',
+    '}',
+    'function killApp() { try { shell.Run("taskkill /IM \\"Muse Multi.exe\\" /T /F", 0, true); } catch (e) {} }',
+    'function waitAppGone(seconds) {',
+    '  var waited = 0;',
+    '  while (waited < seconds * 1000) { if (appCount() === 0) return true; WScript.Sleep(500); waited += 500; }',
+    '  return appCount() === 0;',
+    '}',
+    'function ensureAppGone() {',
+    '  if (waitAppGone(20)) return true;',
+    '  log("app still running after grace period — closing leftover Muse Multi processes");',
+    '  killApp();',
+    '  if (waitAppGone(10)) return true;',
+    '  killApp();',
+    '  return waitAppGone(10);',
+    '}',
+    'function launchApp() {',
+    '  try { if (A.exePath && fso.FileExists(A.exePath)) { shell.Run(q(A.exePath), 1, false); log("relaunched " + A.exePath); return true; } } catch (e) { log("relaunch failed: " + e.message); }',
+    '  return false;',
+    '}',
+    'heartbeat();',
+    'log("started for v" + A.version + " (attempts=" + A.attempts + ") — waiting for app processes to exit before installing");',
+    'var installed = false;',
+    'for (var attempt = 1; attempt <= A.attempts && !installed; attempt++) {',
+    '  if (!ensureAppGone()) log("warning: app processes may still be present on attempt " + attempt);',
+    '  var cmd = q(A.installerPath);',
+    '  for (var i = 0; i < A.args.length; i++) cmd += " " + A.args[i];',
+    '  if (A.installDirArg) cmd += " " + A.installDirArg;', // /D= must be last, unquoted (NSIS)
+    '  log("running installer attempt " + attempt + "/" + A.attempts);',
+    '  var code = -1;',
+    '  try { code = shell.Run(cmd, 0, true); } catch (e) { log("installer run error: " + e.message); }',
+    '  log("installer attempt " + attempt + " exited code " + code);',
+    '  if (code === 0) { installed = true; break; }',
+    '  if (attempt < A.attempts) { killApp(); WScript.Sleep(3000 * attempt); }',
+    '}',
+    'if (installed) {',
+    '  var waited2 = 0;',
+    '  while (waited2 < 25000 && appCount() === 0) { WScript.Sleep(1000); waited2 += 1000; }',
+    '  if (appCount() === 0) launchApp(); else log("new version running — done");',
+    '} else {',
+    '  log("all installer attempts failed — relaunching existing app so the owner is not stranded");',
+    '  if (appCount() === 0) launchApp();',
+    '}',
+  ].join('\r\n') + '\r\n';
+}
+async function spawnNsisInstallHelper(opts) {
+  const o = opts || {};
+  const onLog = typeof o.onLog === 'function' ? o.onLog : () => {};
+  const waitMs = Number(o.waitMs) || 8000;
+  const tmp = fs.mkdtempSync(path.join(require('os').tmpdir(), 'muse-multi-install-'));
+  const scriptPath = path.join(tmp, 'install-helper.js');
+  const heartbeatPath = path.join(tmp, 'heartbeat.txt');
+  fs.writeFileSync(scriptPath, nsisInstallHelperScript({ ...o, heartbeatPath }));
+  const systemRoot = process.env.SystemRoot || process.env.windir || 'C:\\Windows';
+  const cscript = path.join(systemRoot, 'System32', 'cscript.exe');
+  const runner = o.runnerCommand || envHook('MUSE_MULTI_CSCRIPT_CMD') || cscript;
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
+  let child;
+  try {
+    child = spawn(runner, ['//nologo', '//E:JScript', scriptPath], {
+      detached: true, env, stdio: 'ignore', windowsHide: true,
+    });
+  } catch (e) {
+    const error = (e && e.message) || String(e);
+    onLog(`NSIS install helper spawn failed: ${error}`);
+    return { pid: null, alive: false, heartbeat: false, error, scriptPath };
+  }
+  let spawnError = null; let exited = null;
+  child.on('error', (e) => { spawnError = (e && e.message) || String(e); });
+  child.on('exit', (code) => { exited = code; });
+  child.unref();
+  const pid = child.pid || null;
+  const deadline = Date.now() + waitMs;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(heartbeatPath)) {
+      onLog(`NSIS install helper heartbeat seen (pid ${pid || 'none'}) — it waits for app exit, then installs with retries`);
+      return { pid, alive: true, heartbeat: true, error: null, scriptPath };
+    }
+    if (spawnError || exited !== null) break;
+    await new Promise(r => setTimeout(r, 100));
+  }
+  const error = spawnError || (exited !== null
+    ? `install helper exited before heartbeat (code ${exited})`
+    : 'install helper heartbeat not seen');
+  onLog(`NSIS install helper not confirmed: ${error}`);
+  return { pid, alive: false, heartbeat: false, error, scriptPath };
+}
+
 // v1.0.77 NSIS exit-0 watchdog: an installer that exits 0 inside the
 // spawn gate may have handed off (good) or done nothing (fake/no-op:
 // app quits, no new version, nothing relaunches — owner stranded).
@@ -869,7 +997,7 @@ function spawnNsisWatchdog(opts) {
 const fs = require('fs'); const path = require('path');
 const { spawn, execFileSync } = require('child_process');
 const a = JSON.parse(process.argv[2] || '{}');
-function log(m) { try { if (a.logPath) fs.appendFileSync(a.logPath, new Date().toISOString() + ' [updater] watchdog: ' + m + '\n'); } catch {} }
+function log(m) { try { if (a.logPath) fs.appendFileSync(a.logPath, new Date().toString() + ' [updater] watchdog: ' + m + '\n'); } catch {} }
 setTimeout(() => {
   try {
     let marker = null;
@@ -916,7 +1044,7 @@ module.exports = {
   combineRouteErrors, downloadAsset, extractAsarFile, extractZip, isInstallDirWritable,
   isUsableApplyScript, findStagingRoot, isNewer, parseSemver, pickAsset, pickExeAsset,
   prepareApply, prepareFreshDirSync, removeTreeRobustSync, spawnApply,
-  spawnApplyWithHeartbeat, spawnInstaller, spawnNsisWatchdog, validateInstaller, validateStaging,
+  spawnApplyWithHeartbeat, spawnInstaller, spawnNsisInstallHelper, nsisInstallHelperScript, spawnNsisWatchdog, validateInstaller, validateStaging,
   watchdogDecision,
   waitForHeartbeat,
 };

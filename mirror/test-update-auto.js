@@ -12,7 +12,7 @@ const comp = fs.readFileSync(path.join(__dirname, '..', 'companion.js'), 'utf8')
 const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
 
 (async () => {
-  await t('version 1.0.78', async () => assert.strictEqual(pkg.version, '1.0.78'));
+  await t('version 1.0.79', async () => assert.strictEqual(pkg.version, '1.0.79'));
   await t('periodic check every 5 min, env override kept', async () => {
     assert.ok(main.includes("updateEnvHook('MUSE_MULTI_UPDATE_CHECK_MS')) || 5 * 60 * 1000"), '5min interval');
     assert.ok(main.includes("'periodic 5 min'"), 'periodic reason');
@@ -71,7 +71,7 @@ const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'
   await t('v1.0.55 NSIS: exit-0 = started, /D current folder, plain reason', async () => {
     const upd = fs.readFileSync(path.join(__dirname, '..', 'updater.js'), 'utf8');
     assert.ok(upd.includes('exitedZero: true'));
-    assert.ok(main.includes('args.push(`/D=${installDir}`)'));
+    assert.ok(main.includes('installDirArg = `/D=${installDir}`')); // v1.0.79 helper /D= last, unquoted
     assert.ok(main.includes('the installer ran but the app reopened on the old version'));
     assert.ok(main.includes('It will retry automatically in about'));
     const ren = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'renderer.js'), 'utf8');
@@ -318,8 +318,8 @@ const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'
   await t('v1.0.60 main wiring: 30s heartbeat, NSIS 5s wait, both route errors kept', async () => {
     assert.ok(main.includes("updateEnvHook('MUSE_MULTI_APPLY_HEARTBEAT_MS')) || 30000"), '30s heartbeat wait');
     assert.ok(!main.includes("MUSE_MULTI_APPLY_HEARTBEAT_MS')) || 5000"), 'old 5s wait gone');
-    assert.ok(main.includes("updateEnvHook('MUSE_MULTI_INSTALLER_WAIT_MS')) || 5000"), 'NSIS 5s spawn gate');
-    assert.ok(!main.includes("MUSE_MULTI_INSTALLER_WAIT_MS')) || 800"), 'old 800ms gate gone');
+    assert.ok(main.includes("updateEnvHook('MUSE_MULTI_INSTALLER_WAIT_MS')) || 8000"), 'v1.0.79 install-helper heartbeat gate');
+    assert.ok(!main.includes("MUSE_MULTI_INSTALLER_WAIT_MS')) || 800)"), 'old 800ms gate gone');
     assert.ok(main.includes('spawnApplyWithHeartbeat'), 'retry-once helper');
     assert.ok(main.includes('deferFailure: true'), 'first route deferred');
     assert.ok((main.match(/combineRouteErrors/g) || []).length >= 3, 'both causes combined');
