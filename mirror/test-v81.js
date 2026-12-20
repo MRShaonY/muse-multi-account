@@ -56,11 +56,11 @@ function runApply(fx, extraEnv) {
 }
 
 (async () => {
-  await t('version 1.0.81 + android 1081', async () => {
-    assert.strictEqual(require('../package.json').version, '1.0.81');
-    assert.ok(src('package.json').includes('Muse Multi v1.0.81'));
-    assert.ok(src('android/app/build.gradle').includes('versionCode 1081'));
-    assert.ok(src('android/app/build.gradle').includes("versionName '1.0.81'"));
+  await t('version 1.0.83 + android 1083', async () => {
+    assert.strictEqual(require('../package.json').version, '1.0.83');
+    assert.ok(src('package.json').includes('Muse Multi v1.0.83'));
+    assert.ok(src('android/app/build.gradle').includes('versionCode 1083'));
+    assert.ok(src('android/app/build.gradle').includes("versionName '1.0.83'"));
   });
   await t('assetUrls: Installer exe renamed (Setup exe 404s), Setup zip portable', async () => {
     const u = updater.assetUrls('1.0.81');

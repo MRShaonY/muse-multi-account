@@ -160,9 +160,17 @@ const staggerTimers = new Map(); // v1.0.62 id -> timer (light startup tile stag
 // while the window is hidden and join the hidden rotation, so auto
 // approve never stops. autoApprovePaused is runtime-only (tray/Settings)
 // so a restart never silently stays paused.
-let engineMode = true;
-let startInTray = true;
-let autoStartEngine = true; // v1.0.64 auto-start tray engine on Windows login (per-user)
+// v1.0.83 owner 2026-12-20: FOREGROUND ALWAYS, NO tray hidden.
+// MD 02 approval only approved when the app was brought foreground;
+// background/tray failed. So the window is shown+focused on enter,
+// update and autostart, minimize/hide/close restore it foreground,
+// there is no tray icon and no start-in-tray/autostart-hidden path.
+// engineMode/startInTray are kept only as persisted false flags so
+// older state/profile restores can never re-enable tray behaviour.
+let engineMode = false;
+let startInTray = false;
+let foregroundV83 = false; // v1.0.83 migration marker (persisted)
+let autoStartEngine = true; // auto-start FOREGROUND on Windows login (per-user)
 let engineAutostartLaunch = false; // launched by the Windows login item (--engine-autostart)
 let engineWatchdogTimer = null;
 let idleSleepMinutes = 10; // 0 = never, else 5|10|30
@@ -367,15 +375,27 @@ function noteLastGoodUrl(id, raw, source) {
   }
   return true;
 }
-function noteLastGoodChatUrl(id, raw, source) {
+function noteLastGoodChatUrl(id, raw, source, opts) {
   if (!isGoodMuseUrl(raw)) return false;
-  lastGoodChatUrl[id] = normalizeUrl(raw);
+  // v1.0.82: home/new-chat has a composer too — recording it poisoned
+  // the return target to muse.ai/ and history read zero forever.
+  // Only conversation-shaped URLs, or a URL where assistant messages
+  // were actually extracted, may become the chat return target.
+  if (!mirrorHistory.shouldRecordChatUrl(raw, !!(opts && opts.assistantFound))) {
+    return noteLastGoodUrl(id, raw, source || 'chat verified');
+  }
+  const clean = normalizeUrl(raw);
+  if (lastGoodChatUrl[id] !== clean) {
+    lastGoodChatUrl[id] = clean;
+    try { saveState(); } catch {}
+  }
   return noteLastGoodUrl(id, raw, source || 'chat verified');
 }
 function lastGoodOrHome(id) {
-  if (lastGoodChatUrl[id] && isGoodMuseUrl(lastGoodChatUrl[id])) return lastGoodChatUrl[id];
-  return (lastGoodMuseUrl[id] && isGoodMuseUrl(lastGoodMuseUrl[id]))
-    ? lastGoodMuseUrl[id] : museHomeUrl();
+  // v1.0.82 prefer a conversation-shaped URL over a remembered root.
+  const chat = lastGoodChatUrl[id] && isGoodMuseUrl(lastGoodChatUrl[id]) ? lastGoodChatUrl[id] : null;
+  const muse = lastGoodMuseUrl[id] && isGoodMuseUrl(lastGoodMuseUrl[id]) ? lastGoodMuseUrl[id] : null;
+  return mirrorHistory.pickChatReturnUrl(chat, muse, museHomeUrl());
 }
 // Sanitize a remembered/original target: a good muse.ai URL stays, any
 // internal/error/non-muse URL is replaced by last-good/home and logged.
@@ -1466,12 +1486,18 @@ function applyStateObject(s) {
   if ([0, 5, 10, 30].includes(s.idleSleepMinutes)) idleSleepMinutes = s.idleSleepMinutes;
   if (typeof s.engineNoticeShown === 'boolean') engineNoticeShown = s.engineNoticeShown;
   if (typeof s.trayDefaultV55 === 'boolean') trayDefaultV55 = s.trayDefaultV55;
-  // v1.0.55 owner final: desktop UI not used — EXE is terminal/engine,
-  // main use browser/mobile. One-time migration: engine + start hidden
-  // in tray after login ON (saved OFF from older builds superseded);
-  // tray Open is the only way the desktop window appears. Engine,
-  // auto-approve and sync keep running hidden.
-  if (!trayDefaultV55) { trayDefaultV55 = true; engineMode = true; startInTray = true; }
+  if (typeof s.foregroundV83 === 'boolean') foregroundV83 = s.foregroundV83;
+  // v1.0.83 foreground migration (supersedes v1.0.55 tray-default):
+  // force tray/engine-hidden OFF on every load, whatever older state
+  // or a restored profile says. Shown tiles stay live (no idle
+  // shown-tile sleep), so foreground auto-approve/sweep see them.
+  if (!foregroundV83) {
+    foregroundV83 = true;
+    logEvent('engine', null,
+      'foregroundV83 migration: engineMode=false startInTray=false idleSleep=never — window foreground always, no tray hidden (owner 2026-12-20)');
+  }
+  engineMode = false; startInTray = false; idleSleepMinutes = 0;
+  inTray = false; shownTilesDeferred = false; trayHideInProgress = false;
   if (s.accountTiers && typeof s.accountTiers === 'object') {
     accountTiers = {};
     for (const [k, v] of Object.entries(s.accountTiers)) {
@@ -1496,10 +1522,14 @@ function applyStateObject(s) {
   // restart tiles returned to muse.ai home (new-chat, no conversation
   // in DOM) instead of the conversation, so history read zero.
   if (s.lastGoodUrls && typeof s.lastGoodUrls === 'object') {
-    for (const [k, v] of Object.entries(s.lastGoodUrls.chat || {})) {
+    // v1.0.82 migration: drop persisted chat entries that are not
+    // conversation-shaped (home root poisoned by the composer check
+    // in <=1.0.81); the next saveState persists the cleaned map.
+    const migrated = mirrorHistory.migrateLastGoodUrls(s.lastGoodUrls.chat, s.lastGoodUrls.muse);
+    for (const [k, v] of Object.entries(migrated.chat)) {
       if (known.has(Number(k)) && isGoodMuseUrl(v)) lastGoodChatUrl[Number(k)] = normalizeUrl(v);
     }
-    for (const [k, v] of Object.entries(s.lastGoodUrls.muse || {})) {
+    for (const [k, v] of Object.entries(migrated.muse)) {
       if (known.has(Number(k)) && isGoodMuseUrl(v)) lastGoodMuseUrl[Number(k)] = normalizeUrl(v);
     }
   }
@@ -1560,7 +1590,7 @@ function flushSaveState() {
       mirrorHistory: historyStore.serializeHistory(), // v1.0.65 local only
       lastGoodUrls: { chat: lastGoodChatUrl, muse: lastGoodMuseUrl },
       accountNames: ACCOUNTS.map(a => ({ id: a.id, name: a.name, autoName: a.autoName || null, nameSource: a.nameSource || null })),
-      engineMode, startInTray, autoStartEngine, idleSleepMinutes, engineNoticeShown, trayDefaultV55,
+      engineMode, startInTray, autoStartEngine, idleSleepMinutes, engineNoticeShown, trayDefaultV55, foregroundV83,
       accountTiers, accountPrevTiers, allAutoApproveOn, lowTierHours, tierLastSyncAt,
       nextAccountIdFloor,
     }, null, 2);
@@ -2636,7 +2666,10 @@ function ensureView(acc, reason) {
   view.webContents.on('did-navigate-in-page', (_e, url, isMainFrame) => {
     if (!isMainFrame) return;
     if (viewLoadState(acc.id).status !== 'loaded') return;
-    if (noteLastGoodUrl(acc.id, url, 'in-page navigation')) {
+    // v1.0.82 SPA nav into a conversation updates the chat return
+    // target too (it only updated last-good, so wake/reload could
+    // still return to a stale root/other page).
+    if (noteLastGoodChatUrl(acc.id, url, 'in-page navigation')) {
       viewLoad.set(acc.id, { ...viewLoadState(acc.id), url: normalizeUrl(url) });
     }
   });
@@ -2877,6 +2910,7 @@ function engineStatus() {
   const lite = liteStats();
   return {
     engineMode, startInTray, autoStartEngine, idleSleepMinutes, autoApprovePaused,
+    foreground: true, foregroundV83,
     windowVisible: !!(win && win.isVisible() && !win.isMinimized()),
     saved: lite.saved, shown: lite.shown, live: lite.live,
     sleeping: lite.sleeping, maxLive: lite.maxLive, tiers: tierCounts(),
@@ -2911,17 +2945,10 @@ function refreshTray() {
   ]));
 }
 function createTray() {
-  if (tray || !engineMode) return;
-  try {
-    tray = new Tray(trayIcon());
-    tray.on('click', () => showEngineWindow('tray-click'));
-    tray.on('double-click', () => showEngineWindow('tray-double-click'));
-    refreshTray();
-    logEvent('engine', null, 'tray icon created — close hides to tray, engine keeps running');
-  } catch (e) {
-    logEvent('engine', null, `tray unavailable (${(e && e.message) || e}) — close will quit normally`);
-    tray = null;
-  }
+  // v1.0.83: NO tray icon, ever. Any legacy call just destroys a
+  // leftover tray object; the window stays foreground instead.
+  destroyTray();
+  return null;
 }
 function destroyTray() {
   if (tray) { try { tray.destroy(); } catch {} tray = null; }
@@ -2934,7 +2961,7 @@ function destroyTray() {
 // no login record still shows the create-login gate, never bypassed.
 const ENGINE_AUTOSTART_ARG = '--engine-autostart';
 function registerAutoStartEngine(reason) {
-  const want = !!(engineMode && autoStartEngine);
+  const want = !!autoStartEngine; // v1.0.83 autostart opens FOREGROUND, never hidden
   if (process.platform !== 'win32' || !app.isPackaged) {
     logEvent('engine', null,
       `auto-start on Windows login ${want ? 'ON' : 'OFF'} (registration skipped: ${process.platform}${app.isPackaged ? '' : ', unpackaged'}; marker=autostart-${want ? 'on' : 'off'})`);
@@ -2965,7 +2992,11 @@ function startEngineWatchdog() {
   engineWatchdogTimer = setInterval(() => {
     if (quitting || !loggedIn) return;
     try {
-      if (engineMode && !tray) { createTray(); if (tray) logEvent('engine', null, 'watchdog: tray icon recreated — engine alive in tray'); }
+      destroyTray(); // v1.0.83 no tray icon
+      if (win && (!win.isVisible() || win.isMinimized())) {
+        logEvent('engine', null, 'watchdog: window hidden/minimized — restoring foreground (no tray)');
+        showForegroundWindow('watchdog');
+      }
       startApprovalSweepTimer();
       startTileScanTimer();
       startTierScheduler();
@@ -3087,16 +3118,18 @@ async function unloadShownForTray(reason) {
   ensureHiddenAlwaysAllowViews('tray-unload');
   pushState(); refreshTray();
 }
-function showEngineWindow(reason) {
-  if (!win) return;
-  if (trayHideInProgress) { trayShowQueued = true; return; }
+function showForegroundWindow(reason) {
+  if (!win || quitting || updateQuitting) return;
+  trayHideInProgress = false; trayShowQueued = false;
   // v1.0.38: leaving tray — shown tiles (incl. start-in-tray deferred
   // ones, created now for the first time) wake together as before.
   inTray = false;
   shownTilesDeferred = false;
   windowHiddenSince = 0;
   if (win.isMinimized()) win.restore();
-  win.show(); win.focus();
+  win.show();
+  try { win.moveTop(); } catch {}
+  win.focus();
   // Wake idle-slept shown tiles together (instant model preserved).
   idleSleptShown.clear();
   trayUnloadedShown.clear();
@@ -3106,43 +3139,25 @@ function showEngineWindow(reason) {
   restoreCapturedDrafts(); // drafts back into the same tiles
   noteEngineLive('window-shown');
   setTimeout(() => recoverAllTileViews('engine-show'), 300);
-  logEvent('engine', null, `window shown (${reason || 'open'}) — shown tiles waking`);
+  logEvent('engine', null, `window foreground shown+focused (${reason || 'open'}) — shown tiles live, auto-approve sweep foreground`);
   maybeCheckUpdatesOnTrayShow(reason); // v1.0.53 tray open = update check
   pushState(); refreshTray();
 }
-function notifyEngineTrayOnce() {
-  if (engineNoticeShown) return;
-  engineNoticeShown = true; saveState();
-  notify('Muse Multi engine is running',
-    'Control from your phone/browser. Click the tray icon to open, pause auto approve, or quit.');
-}
+function showEngineWindow(reason) { showForegroundWindow(reason); }
+function notifyEngineTrayOnce() { /* v1.0.83: no tray notice — window is foreground */ }
 // v1.0.38: unload shown views BEFORE tray state is marked, so
 // peakTrayLive accounting starts only once live <= MAX_TRAY_LIVE
 // (or a logged deferral is the sole reason it is over). The window
 // hides first for the user; trayHideInProgress already enforces the
 // cap on any new wake while the unload runs.
 async function hideToTray(reason) {
-  if (!win || inTray || trayHideInProgress) return;
-  createTray();
-  if (!tray) return; // no tray = never strand the user without a window
-  trayHideInProgress = true;
-  try {
-    win.hide();
-    windowHiddenSince = Date.now();
-    await unloadShownForTray(reason || 'close');
-    inTray = true;
-    shownTilesDeferred = false;
-    lastEngineLiveSig = '';
-    noteEngineLive('entered-tray');
-    logEvent('engine', null,
-      `window hidden to tray (${reason || 'close'}) — engine keeps running: auto approve, sweep, mirror, history; `
-      + `live=${liteStats().live} peakTrayLive=${peakTrayLiveViews} maxTrayLive=${MAX_TRAY_LIVE}`);
-  } finally {
-    trayHideInProgress = false;
-  }
-  notifyEngineTrayOnce();
-  pushState(); refreshTray();
-  if (trayShowQueued) { trayShowQueued = false; showEngineWindow('queued during hide'); }
+  // v1.0.83: hiding to tray is REFUSED — foreground always. Any
+  // legacy caller (close/settings/test) gets the window restored
+  // shown+focused instead; shown tiles are never unloaded for tray.
+  logEvent('engine', null,
+    `hide-to-tray refused (${reason || 'close'}) — foreground always, no tray hidden; window restored shown+focused`);
+  inTray = false; shownTilesDeferred = false; trayHideInProgress = false;
+  showForegroundWindow('hide-refused');
 }
 function setAutoApprovePaused(value, source) {
   autoApprovePaused = !!value;
@@ -3169,6 +3184,8 @@ function startIdleSleepTimer() {
   const tickMs = Number(process.env.MUSE_MULTI_IDLE_TICK_MS) || 30000;
   idleSleepTimer = setInterval(() => {
     if (!loggedIn || !win) return;
+    // v1.0.83 foreground: shown tiles stay live, never idle-sleep.
+    windowHiddenSince = 0; return;
     const hidden = !win.isVisible() || win.isMinimized();
     if (!hidden) { windowHiddenSince = 0; return; }
     if (!windowHiddenSince) windowHiddenSince = Date.now();
@@ -3416,44 +3433,26 @@ function enterApp(enterReason) {
         `lastSeenVersion=${vs.lastSeenVersion} written locally on entry; just-installed marker cleared`);
     }
   } catch {}
-  // v1.0.38 start-in-tray: shown tile views are NEVER created before
-  // the first window show. Login screen shows, then straight to
-  // tray: shown ids are marked unloaded/idle-slept (so auto-tier
-  // shown profiles join the rotation), tray state is marked while
-  // live=0, and only the rotation batch (<=2 total) ever wakes.
-  // If no tray icon can be created, fall back to normal shown tiles
-  // — never strand the user without a window.
-  let startTrayActive = false;
-  if (engineMode && (startInTray || engineAutostartLaunch) && !engineStartHideDone) {
-    engineStartHideDone = true;
-    createTray();
-    if (tray) {
-      startTrayActive = true;
-      shownTilesDeferred = true;
-      inTray = true;
-      for (const id of visibleIds()) {
-        idleSleptShown.add(id);
-        trayUnloadedShown.add(id);
-      }
-      if (win) win.hide();
-      windowHiddenSince = Date.now();
-      lastEngineLiveSig = '';
-      noteEngineLive('start-in-tray login');
-      logEvent('engine', null,
-        `start-in-tray after login — shown tile creation deferred until first window show; `
-        + `no shown views created, rotation only live<=${MAX_TRAY_LIVE} peakTrayLive=${peakTrayLiveViews}`);
-      notifyEngineTrayOnce();
-    } else {
-      logEvent('engine', null,
-        'start-in-tray skipped — tray unavailable, shown tiles load normally');
-    }
+  // v1.0.83 foreground entry: window shown+focused on EVERY enter
+  // (login, update-landed auto-entry, Windows autostart). No
+  // start-in-tray, no deferred shown tiles — shown tiles load live.
+  inTray = false; shownTilesDeferred = false; trayHideInProgress = false;
+  idleSleptShown.clear(); trayUnloadedShown.clear(); trayUnloadDeferred.clear();
+  destroyTray();
+  if (win) {
+    if (win.isMinimized()) win.restore();
+    win.show();
+    try { win.moveTop(); } catch {}
+    win.focus();
   }
+  windowHiddenSince = 0;
+  logEvent('engine', null,
+    `foreground entry (${enterReason || 'enter'}) — window shown+focused, shown tiles live, no tray`);
   // v1.0.6: shown tiles load together, instantly, like v1.0.2;
   // background accounts load when first shown.
   try { if (eventCounts.recordLayout(eventStore, app.getVersion(), layout, eventCounts.localDateKey(), null, false)) scheduleEventSave(); } catch {}
-  logEvent('app-entered', null, startTrayActive
-    ? `entered app v${app.getVersion()} in tray — ${visibleIds().length} shown tiles deferred until first window show; rotation batch only (live<=${MAX_TRAY_LIVE})`
-    : `entered app v${app.getVersion()} — ${visibleIds().length} tiles shown, loading staggered 1.8s apart (light startup); ${ACCOUNTS.length - visibleIds().length} accounts load when shown`);
+  logEvent('app-entered', null,
+    `entered app v${app.getVersion()} FOREGROUND — ${visibleIds().length} tiles shown live, loading staggered 1.8s apart (light startup); ${ACCOUNTS.length - visibleIds().length} accounts load when shown`);
   // v1.0.62: companion/mirror server starts BEFORE tile loads so the
   // fixed link answers at once while tiles stagger in.
   startCompanion();
@@ -3476,8 +3475,8 @@ function enterApp(enterReason) {
   startTileScanTimer();
   startAccountNameTimer(); // v1.0.24 name re-scan
   startApprovalSweepTimer();
-  registerAutoStartEngine('app entered'); // v1.0.64 Windows-login autostart
-  startEngineWatchdog(); // v1.0.64 tray engine never silently dies
+  registerAutoStartEngine('app entered'); // Windows-login autostart, foreground
+  startEngineWatchdog(); // foreground watchdog: window never stays hidden
   startTileViewWatchdog(); // v1.0.23 bounds/visibility drift repair
   ensureHiddenAlwaysAllowViews('enter-app');
   // Update-restart / first entry: re-assert every shown tile once the
@@ -3505,17 +3504,10 @@ function enterApp(enterReason) {
   }, 0);
   startScheduler();
   scheduleAutoRotation('enter-app');
-  createTray(); // v1.0.36 engine tray (Open / Pause auto approve / Quit)
+  destroyTray(); // v1.0.83 no tray icon
   startIdleSleepTimer();
   startTierScheduler();
-  refreshTray();
-  // v1.0.38: start-in-tray already handled at the top of enterApp
-  // (no shown views created, straight to tray). Log the proof line.
-  if (startTrayActive) {
-    lastEngineLiveSig = '';
-    noteEngineLive('start-in-tray entered');
-    refreshTray();
-  }
+  showForegroundWindow(enterReason || 'app entered');
   // Auto-update: also check right after login (debounced; the startup
   // pre-login check usually covers it, this catches long login screens).
   if (Date.now() - lastUpdateCheckStartedAt >= UPDATE_ONLINE_DEBOUNCE_MS) {
@@ -3579,7 +3571,7 @@ function createWindow() {
   if (!ACCOUNTS.some(a => a.id === focusedId)) focusedId = priorityOrder[0];
   engineAutostartLaunch = process.argv.includes(ENGINE_AUTOSTART_ARG);
   win = new BrowserWindow({
-    height: 900, width: 1600, show: !engineAutostartLaunch,
+    height: 900, width: 1600, show: true, // v1.0.83 foreground always, incl. autostart
     webPreferences: { backgroundThrottling: false, contextIsolation: true, nodeIntegration: false, preload: path.join(__dirname, 'preload-ui.js') },
   });
   win.loadFile(shellIndexPath()); // v1.0.22 bundled or cached UI bundle
@@ -3646,7 +3638,7 @@ function createWindow() {
   if (engineAutostartLaunch && !loggedIn) {
     if (authEntry.hasLoginRecord(loginRecord)) {
       logEvent('auth-entry', null,
-        'ENTRY VIA WINDOWS AUTOSTART (--engine-autostart): entering tray engine with existing local login, no password typed, window hidden — owner tray-engine rule');
+        'ENTRY VIA WINDOWS AUTOSTART (--engine-autostart): entering FOREGROUND with existing local login, no password typed, window shown+focused — owner foreground rule v1.0.83');
       enterWithExistingLocalLogin('Windows login auto-start');
     } else {
       logEvent('engine', null, 'Windows login auto-start but no local login yet — showing create-login gate');
@@ -3680,16 +3672,28 @@ function createWindow() {
     }
   });
   win.on('close', (event) => {
-    flushSaveState(); // v1.0.77 write must land before close/hide
-    // v1.0.36 engine mode: close = hide to tray, engine keeps running.
-    // Quit is explicit (tray Quit / engine mode OFF).
-    if (engineMode && !quitting && loggedIn) {
+    flushSaveState(); // v1.0.77 write must land before close
+    // v1.0.83 foreground always: close NEVER hides to tray and does
+    // not quit by accident while logged in (auto-approve would
+    // stop). The window is restored foreground; quitting is the
+    // explicit Quit button in Settings (or app quit/update).
+    if (!quitting && !updateQuitting && loggedIn) {
       event.preventDefault();
-      hideToTray('window close');
+      logEvent('engine', null,
+        'window close refused — foreground always, no tray; use Quit in Settings to quit');
+      showForegroundWindow('close-refused');
     }
   });
-  win.on('hide', () => { if (!windowHiddenSince) windowHiddenSince = Date.now(); layoutViews({ push: false }); });
-  win.on('minimize', () => { if (!windowHiddenSince) windowHiddenSince = Date.now(); layoutViews({ push: false }); });
+  win.on('hide', () => {
+    if (quitting || updateQuitting) return;
+    logEvent('engine', null, 'window hide — restoring foreground (no tray hidden)');
+    setImmediate(() => showForegroundWindow('hide-restore'));
+  });
+  win.on('minimize', () => {
+    if (quitting || updateQuitting) return;
+    logEvent('engine', null, 'window minimize — restoring foreground (no tray hidden)');
+    setImmediate(() => showForegroundWindow('minimize-restore'));
+  });
   win.on('show', () => { windowHiddenSince = 0; layoutViews({ push: false }); maybeCheckUpdatesOnTrayShow('window show'); });
   win.on('restore', () => { windowHiddenSince = 0; layoutViews({ push: false }); maybeCheckUpdatesOnTrayShow('window restore'); });
 }
@@ -7502,8 +7506,8 @@ async function handleAllow(id, simulated, fingerprint) {
     // v1.0.36 tray pause: flag it, never auto-click while paused.
     acc.needsAllow = true;
     if (!queue.some(q => q.id === id)) queue.push({ at: new Date().toISOString(), id, snoozedUntil: null });
-    logEvent('allow-paused', id, `${acc.name}: approval waiting — auto approve is PAUSED from the tray/Settings`);
-    notify(`${acc.name} needs Allow`, 'Auto approve is paused. Resume it from the tray or approve manually.');
+    logEvent('allow-paused', id, `${acc.name}: approval waiting — auto approve is PAUSED in Settings`);
+    notify(`${acc.name} needs Allow`, 'Auto approve is paused. Resume it in Settings or approve manually.');
     layoutViews();
     return;
   }
@@ -8890,9 +8894,19 @@ async function openRecentChat(id, view, norm, scoreOf) {
     const raw = await execJsTimeout(view, mirrorHistory.extractorScript());
     const read = mirrorHistory.normalizeExtraction(raw);
     if (scoreOf(read) > scoreOf(best)) best = read;
+    // v1.0.82 assistant actually extracted here: this URL (even SPA
+    // root) is a proven conversation return target.
+    if ((read.messages || []).some(m => m.role === 'assistant')) {
+      try { noteLastGoodChatUrl(id, view.webContents.getURL(), 'assistant extracted', { assistantFound: true }); } catch {}
+    }
     return read;
   };
-  const settled = () => (best.messages || []).some(m => m.role === 'assistant')
+  // v1.0.82 a conversation is FOUND when assistant messages or any
+  // message blocks are visible — stop hunting at once; never
+  // route-probe or return home away from a found conversation.
+  const foundConversation = () => (best.messages || []).some(m => m.role === 'assistant')
+    || (best.messageBlocks || 0) > 0;
+  const settled = () => foundConversation()
     || !['/', ''].includes(currentPathClass());
   const scan = async () => {
     const raw = await execJsTimeout(view, mirrorHistory.recentScanScript());
@@ -8992,8 +9006,17 @@ async function openRecentChat(id, view, norm, scoreOf) {
     // v1.0.72: click an opener, re-scan, log links-after (counts only).
     const tryOpener = async (kind) => {
       if (!views.has(id) || tileInFront() || remoteLoginIds.has(id)) return null;
+      if (foundConversation()) return [];
       if (!await clickOpener(kind)) return null;
       let again = await scan();
+      // v1.0.82 re-extract after EVERY opener click: the click itself
+      // may open the recent conversation directly (links=0 because we
+      // are already in it) — continuing to click/route-probe/home
+      // navigated away from the found chat.
+      await readOnce();
+      diag.clickLog.push('extract:' + ((best.messages || []).some(m => m.role === 'assistant')
+        ? 'assistant' : (best.messageBlocks || 0) > 0 ? 'blocks' : 'none'));
+      if (foundConversation()) return [];
       // v1.0.75 real click had no effect on the parked view (no
       // links, overlay still 0): fall back to a DOM click on the
       // same opener and re-scan.
@@ -9003,11 +9026,25 @@ async function openRecentChat(id, view, norm, scoreOf) {
           diag.clickLog.push(kind + ':dom');
           await sleep(2200);
           again = await scan();
+          await readOnce();
+          diag.clickLog.push('extract:' + ((best.messages || []).some(m => m.role === 'assistant')
+            ? 'assistant' : (best.messageBlocks || 0) > 0 ? 'blocks' : 'none'));
+          if (foundConversation()) return [];
         } catch {}
       }
       diag.clickLog.push(kind + ':links' + again.links.length);
       if (kind === 'search') diag.clickLog.push('search:ov' + (diag.searchOverlay.items + diag.searchOverlay.options + diag.searchOverlay.links));
       return again.links;
+    };
+    // v1.0.82 standalone opener (more/hamburger/sidebar): click,
+    // re-extract, report whether a conversation is now visible.
+    const clickAndExtract = async (kind) => {
+      if (foundConversation()) return true;
+      if (!await clickOpener(kind)) return false;
+      await readOnce();
+      diag.clickLog.push('extract:' + ((best.messages || []).some(m => m.role === 'assistant')
+        ? 'assistant' : (best.messageBlocks || 0) > 0 ? 'blocks' : 'none'));
+      return foundConversation();
     };
     const pressEsc = async () => {
       try {
@@ -9027,13 +9064,14 @@ async function openRecentChat(id, view, norm, scoreOf) {
       // toggle is never clicked twice shut. 'new chat' no longer
       // matches 'chat' (longest-label-first in navLabelOf).
       let got = await tryOpener('search');
-      if (got && got.length) { links = got; via = 'search'; }
+      if (foundConversation()) { via = 'search'; }
+      else if (got && got.length) { links = got; via = 'search'; }
       // v1.0.75 keyboard shortcuts: search click produced no overlay
       // on the parked view — try Ctrl+K / Ctrl+Shift+K (command
       // palette) with the view focused, Esc between attempts.
-      if (!links.length && !tileInFront() && !remoteLoginIds.has(id)) {
+      if (!links.length && !foundConversation() && !tileInFront() && !remoteLoginIds.has(id)) {
         for (const [token, mods] of [['ctrlk', ['control']], ['ctrlshiftk', ['control', 'shift']]]) {
-          if (links.length || !views.has(id)) break;
+          if (links.length || foundConversation() || !views.has(id)) break;
           try {
             await activateParkedView(id, view, null);
             view.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'K', modifiers: mods });
@@ -9044,29 +9082,41 @@ async function openRecentChat(id, view, norm, scoreOf) {
             const again = await scan();
             diag.clickLog.push('key:links' + again.links.length);
             diag.clickLog.push('key:ov' + (diag.searchOverlay.items + diag.searchOverlay.options + diag.searchOverlay.links));
+            // v1.0.82 re-extract after keyboard too; stop if found.
+            await readOnce();
+            diag.clickLog.push('extract:' + ((best.messages || []).some(m => m.role === 'assistant')
+              ? 'assistant' : (best.messageBlocks || 0) > 0 ? 'blocks' : 'none'));
+            if (foundConversation()) { via = 'key'; break; }
             if (again.links.length) { links = again.links; via = 'key'; break; }
             await pressEsc();
           } catch {}
         }
       }
-      if (!links.length) {
+      if (!links.length && !foundConversation()) {
         await pressEsc();
         got = await tryOpener('chat');
-        if (got && got.length) { links = got; via = 'chat'; }
+        if (foundConversation()) { via = 'chat'; }
+        else if (got && got.length) { links = got; via = 'chat'; }
       }
-      if (!links.length && await clickOpener('more')) {
+      if (!links.length && !foundConversation() && await clickAndExtract('more')) {
+        via = 'more';
+      } else if (!links.length && !foundConversation()) {
         got = await tryOpener('activity');
-        if (got && got.length) { links = got; via = 'more'; }
+        if (foundConversation()) { via = 'more'; }
+        else if (got && got.length) { links = got; via = 'more'; }
         else { const again = await scan(); diag.clickLog.push('more:links' + again.links.length);
           if (again.links.length) { links = again.links; via = 'more'; } }
       }
-      if (!links.length && await clickOpener('hamburger')) {
+      if (!links.length && !foundConversation() && await clickAndExtract('hamburger')) {
+        via = 'menu';
+      } else if (!links.length && !foundConversation()) {
         got = await tryOpener('activity');
-        if (got && got.length) { links = got; via = 'menu'; }
+        if (foundConversation()) { via = 'menu'; }
+        else if (got && got.length) { links = got; via = 'menu'; }
         else { const again = await scan(); diag.clickLog.push('hamburger:links' + again.links.length);
           if (again.links.length) { links = again.links; via = 'menu'; } }
       }
-      if (!links.length && sidebar) {
+      if (!links.length && !foundConversation() && sidebar) {
         diag.clickLog.push('sidebar:found');
         if (sidebar.x != null && sidebar.y != null) await realClick(sidebar.x, sidebar.y);
         else await execJsTimeout(view, mirrorHistory.recentSidebarScript(true));
@@ -9074,14 +9124,18 @@ async function openRecentChat(id, view, norm, scoreOf) {
         await sleep(1200);
         const again = await scan();
         diag.clickLog.push('sidebar:links' + again.links.length);
-        if (again.links.length) { links = again.links; via = 'sidebar'; }
+        await readOnce(); // v1.0.82 re-extract; stop if found
+        diag.clickLog.push('extract:' + ((best.messages || []).some(m => m.role === 'assistant')
+          ? 'assistant' : (best.messageBlocks || 0) > 0 ? 'blocks' : 'none'));
+        if (foundConversation()) { via = 'sidebar'; }
+        else if (again.links.length) { links = again.links; via = 'sidebar'; }
       }
     }
     // Validated route probes: same-origin allowlisted list routes
     // only. A route counts only if it yields conversation links or
     // assistant messages; login/other/no-link routes are abandoned
     // and the tile returns home if nothing works.
-    if (!links.length && !tileInFront() && !remoteLoginIds.has(id) && !best.needsLogin) {
+    if (!links.length && !foundConversation() && !tileInFront() && !remoteLoginIds.has(id) && !best.needsLogin) {
       for (const route of mirrorHistory.RECENT_ROUTES) {
         if (!views.has(id) || tileInFront() || remoteLoginIds.has(id)) break;
         const url = mirrorHistory.validateRecentRoute(route, museHomeUrl());
@@ -9098,14 +9152,16 @@ async function openRecentChat(id, view, norm, scoreOf) {
         }
         if (again.links.length) { links = again.links; via = 'route'; diag.routeHit = route; break; }
       }
-      if (!links.length && !(best.messages || []).some(m => m.role === 'assistant')
+      if (!links.length && !foundConversation()
           && views.has(id) && !tileInFront()) {
         try { view.webContents.loadURL(museHomeUrl()); await sleep(1200); } catch {}
       }
     }
     if (!links.length) {
-      diag.method = diag.method === 'route' ? 'route' : 'none';
-      diag.result = (best.messages || []).some(m => m.role === 'assistant') ? 'navigated' : 'no-links';
+      // v1.0.82 found via opener/keyboard: navigated, method names it.
+      if (foundConversation() && via) diag.method = via + '+click';
+      else if (diag.method !== 'route') diag.method = 'none';
+      diag.result = foundConversation() ? 'navigated' : 'no-links';
       diag.finalPath = currentPathClass();
       return { norm: best, diag };
     }
@@ -9376,6 +9432,11 @@ async function extractHistoryInner(id, { wake = false, source = 'timer', recentF
       } catch (e) {
         logEvent('mirror-history', id, `Muse ${id} ax-fallback failed (${(e && e.message) || e})`);
       }
+    }
+    // v1.0.82 assistant extracted: remember this URL as the chat
+    // return target (conversation-shaped or proven SPA-root chat).
+    if ((norm.messages || []).some(m => m.role === 'assistant')) {
+      try { noteLastGoodChatUrl(id, view.webContents.getURL(), 'assistant extracted', { assistantFound: true }); } catch {}
     }
     snap = historyStore.update(pid, norm);
     // v1.0.65 persist extracted history locally when it changes, so
@@ -10211,23 +10272,29 @@ if (process.env.MUSE_MULTI_TEST_HOOKS === '1') {
   onApp('test-restore', () => { if (win) { win.restore(); win.show(); } });
 }
 onApp('get-companion-info', () => { sendCompanionInfo(); });
-onApp('toggle-engine-mode', (_e, value) => {
-  engineMode = !!value; saveState();
-  logEvent('engine', null, engineMode
-    ? 'engine mode ON — close hides to tray, phone/browser is main'
-    : 'engine mode OFF — close quits the app');
-  if (engineMode) createTray(); else destroyTray();
-  registerAutoStartEngine('engine mode toggle');
-  pushState(); refreshTray();
+onApp('toggle-engine-mode', () => {
+  // v1.0.83: tray engine mode retired — forced OFF, foreground only.
+  engineMode = false; startInTray = false; saveState(); destroyTray();
+  logEvent('engine', null, 'engine/tray mode refused — foreground always, no tray hidden');
+  showForegroundWindow('engine-toggle-refused');
+  pushState();
 });
-onApp('toggle-start-in-tray', (_e, value) => { startInTray = !!value; saveState(); pushState(); });
+onApp('toggle-start-in-tray', () => {
+  startInTray = false; saveState();
+  logEvent('engine', null, 'start-in-tray refused — foreground always');
+  pushState();
+});
+onApp('quit-app', () => {
+  logEvent('engine', null, 'explicit Quit from Settings — quitting');
+  quitting = true; flushSaveState(); app.quit();
+});
 onApp('toggle-auto-start-engine', (_e, value) => {
   autoStartEngine = !!value; saveState();
   registerAutoStartEngine('settings toggle');
   pushState();
 });
-onApp('set-idle-sleep-minutes', (_e, value) => {
-  if ([0, 5, 10, 30].includes(Number(value))) { idleSleepMinutes = Number(value); saveState(); pushState(); }
+onApp('set-idle-sleep-minutes', () => {
+  idleSleepMinutes = 0; saveState(); pushState(); // v1.0.83 shown tiles stay live
 });
 onApp('toggle-auto-approve-paused', (_e, value) => setAutoApprovePaused(!!value, 'settings'));
 onApp('set-tier', (_e, d) => { if (d) setTier(Number(d.id), d.tier, 'settings'); });
@@ -10239,7 +10306,7 @@ onApp('set-low-tier-hours', (_e, value) => {
     pushState();
   }
 });
-onApp('engine-hide', () => hideToTray('settings'));
+onApp('engine-hide', () => hideToTray('settings')); // v1.0.83 refused: foreground restore
 onApp('toggle-companion', (_e, value) => {
   companionEnabled = !!value; saveState();
   logEvent('companion', null, `mirror/companion ${companionEnabled ? 'enabled' : 'disabled'} in Settings`);
@@ -10398,7 +10465,7 @@ app.on('second-instance', (_event, argv) => {
   if (!loggedIn && (argv || []).includes(ENGINE_AUTOSTART_ARG)
       && authEntry.hasLoginRecord(loginRecord)) {
     engineAutostartLaunch = true;
-    logEvent('auth-entry', null, 'ENTRY VIA WINDOWS AUTOSTART (second launch): entering tray engine hidden with existing local login, no password typed');
+    logEvent('auth-entry', null, 'ENTRY VIA WINDOWS AUTOSTART (second launch): entering FOREGROUND with existing local login, no password typed, window shown+focused');
     if (enterWithExistingLocalLogin('Windows login auto-start')) return;
   }
   if (!loggedIn && authEntry.qaEnterRequested(process.env, argv || [])) {
@@ -10419,7 +10486,7 @@ app.whenReady().then(() => {
   } catch {}
 });
 app.on('window-all-closed', () => {
-  if (engineMode && tray && !quitting) return; // engine lives in tray
+  // v1.0.83: no tray to live in — all windows closed means quit.
   if (process.platform !== 'darwin') app.quit();
 });
 app.on('before-quit', (event) => {

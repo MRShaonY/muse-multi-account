@@ -109,15 +109,12 @@
         <p class="hint" data-i18n="advancedHint">Simple mode shows only accounts, Always Allow, layout and updates. Turn on Advanced for priority, comments, companion and other extras.</p>
       </section>
       <section id="engineSection">
-        <h3>Engine (phone/browser is main)</h3>
-        <p class="hint">This desktop app just holds the profiles/logins and always runs auto approve. Chat and controls live on your phone/browser mirror. Closing this window hides it to the tray — the engine keeps running.</p>
-        <label class="check"><input type="checkbox" id="engineModeOn" checked /> Engine mode (tray icon; close hides to tray)</label>
-        <label class="check"><input type="checkbox" id="startInTrayOn" checked /> Start in tray after login</label>
-        <label class="check"><input type="checkbox" id="autoStartEngineOn" checked /> Auto-start engine on Windows login (tray, approves in background)</label>
+        <h3>Foreground app (always shown)</h3>
+        <p class="hint">This desktop app holds the profiles/logins and runs auto approve in the foreground. It never hides to the tray: minimize/close restores this window, and shown tiles stay live. Chat and controls also live on your phone/browser mirror. Use Quit below to actually quit.</p>
+        <label class="check"><input type="checkbox" id="autoStartEngineOn" checked /> Auto-start on Windows login (opens foreground, shown + focused)</label>
         <label class="check"><input type="checkbox" id="autoApprovePausedOn" /> Pause auto approve</label>
-        <div class="row"><span>Idle shown tiles sleep after</span>
-          <select id="idleSleepSel"><option value="0">Never</option><option value="5">5 min</option><option value="10">10 min</option><option value="30">30 min</option></select>
-          <span class="hint">(window hidden; they join the check rotation)</span></div>
+        <div class="row"><span>Shown tiles</span>
+          <span class="hint">Always live in the foreground (never idle-sleep, never tray-hidden)</span></div>
         <div class="row"><span>Auto-approve rotation cycle</span>
           <select id="autoCycleSel"><option value="1">1 minute</option><option value="2">2 minutes</option></select>
           <span class="hint">(hidden auto profiles wake/check/sleep in batches of 2; full cycle covers all)</span></div>
@@ -126,7 +123,7 @@
         <div class="row"><button id="bulkTop5Btn">Top 5 = Auto-approve tier</button>
           <button id="bulkTop10Btn">Top 10 = Auto-approve tier</button></div>
         <p class="hint">Tiers: <b>Auto-approve</b> (top 5–10, frequent checks, Always Allow ON) · <b>Active</b> (working, regular sync) · <b>Low</b> (brief wake every 10/24h or chosen interval, check/sync once, sleep again; engine keeps running after phone/browser closes — Muse keeps working server-side). Per-profile tier is in Controls on phone/browser.</p>
-        <div class="row"><button id="engineHideBtn">Hide to tray now</button><span class="hint" id="engineInfo"></span></div>
+        <div class="row"><button id="quitAppBtn">Quit Muse Multi</button><span class="hint" id="engineInfo"></span></div>
       </section>
       <section id="cloudSetupSection" class="hidden">
         <h3>Cloud login not set up</h3>
@@ -229,7 +226,7 @@
         <div class="row"><span id="loggedInAs"></span></div>
         <label class="check"><input type="checkbox" id="autoDownloadUpdatesOn" checked /> <span data-i18n="autoDownloadUpdates">Download updates automatically (in background)</span></label>
         <label class="check"><input type="checkbox" id="autoInstallUpdatesOn" checked /> <span data-i18n="autoInstallUpdates">Install updates automatically (restart by itself)</span></label>
-        <p class="hint">Force update is always on: the app checks every 5 minutes (and when opened from the tray or your phone/browser connects), downloads, installs and restarts by itself — no click needed. Turning the two boxes above off only pauses it until the next start.</p>
+        <p class="hint">Force update is always on: the app checks every 5 minutes (and when the window is shown or your phone/browser connects), downloads, installs and restarts by itself in the foreground — no click needed. Turning the two boxes above off only pauses it until the next start.</p>
         <label class="check"><input type="checkbox" id="instantUiUpdatesOn" checked /> <span data-i18n="instantUiUpdates">Instant UI updates (no restart)</span></label>
         <p class="hint" data-i18n="instantUiHint">Small UI changes (layout, buttons, text) arrive inside the app without restarting. Bigger engine updates still install and restart by themselves, with no login.</p>
         <div class="row"><span class="hint" id="uiVersionInfo"></span></div>

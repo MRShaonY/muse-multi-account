@@ -2068,7 +2068,7 @@ function normalizeRecentDiag(raw) {
     hostClass: ['muse','muse-sub','other','blank'].includes(raw.hostClass) ? raw.hostClass : 'other',
     clickLog: (Array.isArray(raw.clickLog) ? raw.clickLog : [])
       .map(v => String(v || ''))
-      .filter(v => /^(search|chat|more|activity|hamburger|sidebar|home|activate|key|focus|body|reload):(found|missing|clicked|dom|ok|fail|ctrlk|ctrlshiftk|esc|links\d{1,3}|dom\d{1,6}|ov\d{1,3}|\d{1,7})$/.test(v))
+      .filter(v => /^(search|chat|more|activity|hamburger|sidebar|home|activate|key|focus|body|reload|extract):(found|missing|clicked|dom|ok|fail|ctrlk|ctrlshiftk|esc|assistant|blocks|none|links\d{1,3}|dom\d{1,6}|ov\d{1,3}|\d{1,7})$/.test(v))
       .slice(0, 32),
     // v1.0.74 search-overlay DOM inspection, counts ONLY.
     searchOverlay: (() => { const o = (raw.searchOverlay && typeof raw.searchOverlay === 'object') ? raw.searchOverlay : {};
@@ -2103,6 +2103,43 @@ function validateRecentHref(href, homeUrl) {
   if (!isConversationPath(u.pathname, u.search)) return null;
   u.hash = '';
   return u.href;
+}
+// v1.0.82 last-good chat URL gate. The home/new-chat page also has a
+// composer, so "composer seen" recorded muse.ai/ as the chat URL and
+// every wake/reload returned home (no conversation in DOM, history
+// zero — AiSolution). Record a chat URL ONLY when it is conversation-
+// shaped, or assistant messages were actually extracted there (SPA
+// root rendering a conversation). Pure + fixture-tested.
+function isConversationUrl(raw) {
+  try { const u = new URL(String(raw || '')); return isConversationPath(u.pathname, u.search); }
+  catch { return false; }
+}
+function shouldRecordChatUrl(raw, assistantFound) {
+  let u;
+  try { u = new URL(String(raw || '')); } catch { return false; }
+  if (isConversationPath(u.pathname, u.search)) return true;
+  if (!assistantFound) return false;
+  const cls = coarsePathClass(u.pathname);
+  return cls !== '/login' && cls !== '/settings';
+}
+// Prefer a conversation-shaped URL over a remembered root/other page.
+function pickChatReturnUrl(chat, muse, home) {
+  if (chat && isConversationUrl(chat)) return chat;
+  if (muse && isConversationUrl(muse)) return muse;
+  return chat || muse || home;
+}
+// Migration: persisted chat entries that are not conversation-shaped
+// (poisoned home root from <=1.0.81) are dropped; muse entries kept.
+function migrateLastGoodUrls(chatMap, museMap) {
+  const chat = {}; let dropped = 0;
+  for (const [k, v] of Object.entries(chatMap && typeof chatMap === 'object' ? chatMap : {})) {
+    if (v && isConversationUrl(v)) chat[k] = v; else dropped++;
+  }
+  const muse = {};
+  for (const [k, v] of Object.entries(museMap && typeof museMap === 'object' ? museMap : {})) {
+    if (v) muse[k] = v;
+  }
+  return { chat, muse, dropped };
 }
 // Shared in-tile deep scan, returned as a script string. Kept to a
 // small DOM surface so VM fixtures run the exact same code. Returns
@@ -2318,7 +2355,29 @@ function recentScanCore() {
     var t = '';
     try { t = String(el.innerText || ''); } catch (e) {}
     if (!t.trim()) t = textOf(el);
+    // v1.0.82 first line only: a recent-chat row is title + preview +
+    // time; the joined label blew the old 160-char cap and the row was
+    // rejected. The title (first line) is the label that matters.
+    var lines = t.split(/\\r?\\n/);
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].replace(/\\s+/g, ' ').trim();
+      if (line) return line;
+    }
     return t.replace(/\\s+/g, ' ').trim();
+  }
+  function cursorPointer(el) {
+    // v1.0.82: Tailwind cursor-pointer class, inline style, or the
+    // computed cursor — SPA list rows are often plain divs.
+    var cls = ' ' + attr(el, 'class') + ' ';
+    if (/ cursor-pointer /.test(cls)) return true;
+    if (attr(el, 'style').toLowerCase().indexOf('pointer') >= 0) return true;
+    try {
+      if (typeof getComputedStyle === 'function') {
+        var cs = getComputedStyle(el);
+        if (cs && String(cs.cursor || '') === 'pointer') return true;
+      }
+    } catch (e) {}
+    return false;
   }
   function inSidebar(el) {
     var n = el, hops = 0;
@@ -2326,14 +2385,20 @@ function recentScanCore() {
       var tg = tagOf(n);
       if (tg === 'nav' || tg === 'aside') return true;
       var c = (attr(n, 'class') + ' ' + attr(n, 'data-testid') + ' ' + attr(n, 'aria-label')).toLowerCase();
-      if (/(sidebar|side-bar|drawer|history|chat-list|conversation-list|recent|search|dialog|overlay|modal|palette|results)/.test(c) || attr(n,'role').toLowerCase()==='dialog' || attr(n,'aria-modal')==='true') return true;
+      var nr = attr(n, 'role').toLowerCase();
+      // v1.0.82 listbox/dialog/menu ancestry: search palettes and
+      // recent lists render as role=listbox/dialog/menu containers.
+      if (/(sidebar|side-bar|drawer|history|chat-list|conversation-list|recent|search|dialog|overlay|modal|palette|results|listbox)/.test(c) || nr==='dialog' || nr==='alertdialog' || nr==='listbox' || nr==='menu' || attr(n,'aria-modal')==='true') return true;
       n = n.parentElement || (n.parentNode && n.parentNode.host) || null;
     }
     return false;
   }
   function candidates() {
     var els = deepAll();
-    var out = [], seenHref = {};
+    // v1.0.82 href first pass: collect navigable candidates over the
+    // WHOLE DOM before click-only rows can fill the 24 cap (DOM-order
+    // break used to starve real conversation links later in the tree).
+    var hrefOut = [], clickOut = [], seenHref = {}, seenLabel = {};
     for (var i = 0; i < els.length; i++) {
       var el = els[i];
       var tg = tagOf(el);
@@ -2344,23 +2409,37 @@ function recentScanCore() {
       var clickable = tg === 'a' || tg === 'button' || tg === 'li' || role === 'link' || role === 'button'
         || role === 'listitem' || role === 'menuitem' || role === 'option'
         || (tab !== '' && Number(tab) >= 0)
-        || attr(el, 'style').toLowerCase().indexOf('pointer') >= 0
         || !!href;
+      if (!clickable && !href) {
+        // Plain-div row: only worth a computed-style probe inside a
+        // sidebar/list/dialog container with a plausible title line.
+        if (!inSidebar(el)) continue;
+        var lab0 = labelOf(el);
+        if (lab0.length < 3 || lab0.length > 300 || CONTROL_LABEL.test(lab0)) continue;
+        if (!cursorPointer(el)) continue;
+        clickable = true;
+      }
       if (!clickable) continue;
       if (!href) {
         // Button/list entry with no href: only inside a sidebar/history
-        // container, with a real (non-control) label — click fallback.
+        // container, with a real (non-control) first-line label.
         if (!inSidebar(el)) continue;
         var lab = labelOf(el);
-        if (lab.length < 3 || lab.length > 160 || CONTROL_LABEL.test(lab)) continue;
+        if (lab.length < 3 || lab.length > 300 || CONTROL_LABEL.test(lab)) continue;
+        var r0 = rectOf(el);
+        if (r0 && r0.height > 240) continue; // whole-list container, not a row
+        if (seenLabel[lab]) continue;
+        seenLabel[lab] = true;
       } else if (seenHref[href]) {
         continue;
       }
       if (href) seenHref[href] = true;
       var c = centre(el);
-      out.push({ el: el, href: href || null, visible: isVisible(el), x: c.x, y: c.y });
-      if (out.length >= 24) break;
+      var cand = { el: el, href: href || null, visible: isVisible(el), x: c.x, y: c.y };
+      if (href) { if (hrefOut.length < 24) hrefOut.push(cand); }
+      else if (clickOut.length < 24) clickOut.push(cand);
     }
+    var out = hrefOut.concat(clickOut).slice(0, 24);
     // Visible first, href (navigable) before click-only, DOM order kept.
     out = out.map(function (o, idx) { o.ord0 = idx; return o; })
       .sort(function (a, b) {
@@ -2541,4 +2620,4 @@ function activateScript() {
   })()`;
 }
 
-module.exports = { activateScript, isScriptLikeText, purgeScriptMessages, NAV_LABELS, RECENT_ROUTES, normalizeNavLabels, validateRecentRoute, recentNavScript, recentChatGuard, axFallbackAllowed, recentScanScript, recentSidebarScript, recentClickScript, validateRecentHref, normalizeRecentDiag, normalizeHistoryDiag, reloadGuard, RELOAD_COOLDOWN_MS, RELOAD_TOKENS, RECENT_GUARDS, coarsePathClass, isConversationPath, RECENT_METHODS, RECENT_RESULTS, FetchThrottle, extractorScript, normalizeExtraction, dedupeMessages, validTimeLabel, normalizeDomShape, formatDomShape, normalizeParity, formatParity, HistoryStore, messageKey, axMessages, MAX_MESSAGES, MAX_TEXT, PERSIST_MAX_MESSAGES, PERSIST_MAX_TEXT, PERSIST_MAX_TOTAL_CHARS, REASONS, STRATEGIES, DOM_TAGS, DOM_ROLES, DOM_ARIA_WORDS, DOM_CLASS_WORDS, PARITY_EXCLUDED, PARITY_HEIGHTS };
+module.exports = { activateScript, isScriptLikeText, purgeScriptMessages, NAV_LABELS, RECENT_ROUTES, normalizeNavLabels, validateRecentRoute, recentNavScript, recentChatGuard, axFallbackAllowed, recentScanScript, recentSidebarScript, recentClickScript, validateRecentHref, isConversationUrl, shouldRecordChatUrl, pickChatReturnUrl, migrateLastGoodUrls, normalizeRecentDiag, normalizeHistoryDiag, reloadGuard, RELOAD_COOLDOWN_MS, RELOAD_TOKENS, RECENT_GUARDS, coarsePathClass, isConversationPath, RECENT_METHODS, RECENT_RESULTS, FetchThrottle, extractorScript, normalizeExtraction, dedupeMessages, validTimeLabel, normalizeDomShape, formatDomShape, normalizeParity, formatParity, HistoryStore, messageKey, axMessages, MAX_MESSAGES, MAX_TEXT, PERSIST_MAX_MESSAGES, PERSIST_MAX_TEXT, PERSIST_MAX_TOTAL_CHARS, REASONS, STRATEGIES, DOM_TAGS, DOM_ROLES, DOM_ARIA_WORDS, DOM_CLASS_WORDS, PARITY_EXCLUDED, PARITY_HEIGHTS };

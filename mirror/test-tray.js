@@ -10,7 +10,7 @@ const ok = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(`${
 (async () => {
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
-  ok('version 1.0.81', pkg.version === '1.0.81', pkg.version);
+  ok('version 1.0.83', pkg.version === '1.0.83', pkg.version);
   ok('MAX_TRAY_LIVE = 2 total in tray', main.includes('const MAX_TRAY_LIVE = 2'));
   ok('hide unloads shown immediately', main.includes('unloadShownForTray(reason')
     && main.includes('tray hide unload shown view'));
@@ -40,10 +40,10 @@ const ok = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(`${
   ok('explicit tray state, not window visibility',
     main.includes('let inTray = false') && main.includes('return inTray;')
     && !main.includes('return !win || !win.isVisible() || win.isMinimized();'));
-  ok('start-in-tray defers shown creation until first show',
-    main.includes('shownTilesDeferred = true')
-    && main.includes('shown tile creation deferred until first window show')
-    && main.includes('no shown views created, rotation only'));
+  ok('v1.0.83 no start-in-tray: shown tiles live foreground on enter',
+    !main.includes('shownTilesDeferred = true')
+    && main.includes('foreground entry (')
+    && main.includes('shown tiles live, no tray'));
   ok('no delayed start hide (old 2.5s path gone)',
     !main.includes("hideToTray('start-in-tray after login')"));
   ok('syncTileLoading never creates shown views in tray',
@@ -51,8 +51,9 @@ const ok = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(`${
     && main.includes("ensureHiddenAlwaysAllowViews('sync-tray')"));
   ok('recover never recreates shown tile in tray',
     main.includes('if (trayCapActive()) return false;'));
-  ok('hide unloads BEFORE marking tray state',
-    main.indexOf('await unloadShownForTray(reason') < main.indexOf('inTray = true;', main.indexOf('async function hideToTray')));
+  ok('v1.0.83 hide-to-tray refused, foreground restored',
+    main.includes('hide-to-tray refused (')
+    && !main.includes('inTray = true'));
   ok('parallel draft capture + one sync sleep pass',
     main.includes('await Promise.all(ids.map(async (id)'));
   ok('tray slot guard at view creation',
@@ -124,26 +125,27 @@ const ok = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(`${
   ok('stuck rotation entry cleared; live hidden AA checked in place',
     main.includes('stuck rotation entry with no view')
     && main.includes("viewLoadState(id).status === 'loaded') continue;"));
-  ok('engine watchdog re-asserts tray/sweep/companion/rotation',
+  ok('foreground watchdog re-asserts window/sweep/companion/rotation',
     main.includes('function startEngineWatchdog()')
     && main.includes("ensureHiddenAlwaysAllowViews('engine-watchdog')")
-    && main.includes('watchdog: companion not listening')
-    && main.includes('startEngineWatchdog(); // v1.0.64'));
+    && main.includes('watchdog: window hidden/minimized — restoring foreground')
+    && main.includes('startEngineWatchdog(); // foreground watchdog'));
   ok('autostart registration per-user login item + marker',
     main.includes('app.setLoginItemSettings({ openAtLogin: want, path: process.execPath, args: [ENGINE_AUTOSTART_ARG] })')
     && main.includes('marker=autostart-')
     && main.includes('per-user, no admin'));
-  ok('autostart launch enters tray engine hidden, gate never bypassed fresh',
+  ok('autostart launch enters FOREGROUND shown, gate never bypassed fresh',
     main.includes("const ENGINE_AUTOSTART_ARG = '--engine-autostart'")
-    && main.includes('show: !engineAutostartLaunch')
+    && main.includes('show: true, // v1.0.83 foreground always, incl. autostart')
     && main.includes('ENTRY VIA WINDOWS AUTOSTART')
     && main.includes('no local login yet — showing create-login gate'));
   ok('autostart setting persisted + settings checkbox wired',
     main.includes('autoStartEngine') && main.includes("onApp('toggle-auto-start-engine'")
     && preload.includes('toggleAutoStartEngine')
     && renderer.includes('autoStartEngineOn') && indexHtml.includes('autoStartEngineOn'));
-  ok('window hide/minimize/show re-parks AA views',
-    main.includes("win.on('minimize'") && main.includes('layoutViews({ push: false }); });'));
+  ok('window hide/minimize restores foreground (v1.0.83)',
+    main.includes("win.on('minimize'") && main.includes("showForegroundWindow('minimize-restore')")
+    && main.includes("showForegroundWindow('hide-restore')"));
   // Parking predicate simulation (same shape as layoutViews).
   const parks = ({ aa, leased, tier, remote, idx, idleSlept, hidden, settings }) =>
     remote || leased || tier || (aa && (idx === -1 || idleSlept || hidden || settings));

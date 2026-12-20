@@ -23,11 +23,15 @@ const listen = srv => new Promise(r => srv.listening ? r() : srv.once('listening
 (async () => {
   // --- static engine markers in main.js (tray/pool/idle/tier wiring)
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
-  ok('tray created with Open/Pause/Quit menu',
-    main.includes('new Tray(') && main.includes("'Open Muse Multi'")
-    && main.includes('Pause auto approve') && main.includes("'Quit Muse Multi'"));
-  ok('close hides to tray in engine mode', main.includes("hideToTray('window close')"));
-  ok('start-in-tray after login only, shown deferred (v1.0.38)', main.includes('start-in-tray after login — shown tile creation deferred') && !main.includes("hideToTray('start-in-tray after login')"));
+  ok('v1.0.83 no tray icon, foreground always',
+    !main.includes('new Tray(') && main.includes('foregroundV83')
+    && main.includes('function showForegroundWindow'));
+  ok('close refused foreground, explicit Quit in Settings',
+    main.includes('window close refused — foreground always, no tray')
+    && main.includes("onApp('quit-app'"));
+  ok('no start-in-tray, shown tiles live on enter (v1.0.83)',
+    main.includes('foreground entry (') && !main.includes('shownTilesDeferred = true')
+    && !main.includes('inTray = true'));
   ok('hard live pool cap shown5+hidden2',
     main.includes('const MAX_HIDDEN_WAKE = engineLogic.MAX_HIDDEN_WAKE') && main.includes('maxLive: engineLogic.MAX_LIVE_VIEWS'));
   ok('idle shown sleep joins rotation', main.includes('idleSleptShown') && main.includes("ensureHiddenAlwaysAllowViews('idle-sleep')"));

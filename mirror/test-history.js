@@ -1472,7 +1472,8 @@ const mainWrap = kids => el('main', {}, kids);
     const main70 = require('fs').readFileSync(require('path').join(__dirname,'..','main.js'),'utf8');
     const comp70 = require('fs').readFileSync(require('path').join(__dirname,'..','companion.js'),'utf8');
     ok('v70 main hamburger/more/activity/route wiring',
-      main70.includes("clickOpener('hamburger')") && main70.includes("clickOpener('more')")
+      (main70.includes("clickOpener('hamburger')") || main70.includes("clickAndExtract('hamburger')"))
+      && (main70.includes("clickOpener('more')") || main70.includes("clickAndExtract('more')"))
       && (main70.includes("clickOpener('activity')") || main70.includes("tryOpener('activity')")) && main70.includes('RECENT_ROUTES')
       && main70.includes('validateRecentRoute(route, museHomeUrl())'));
     const page70 = (await req('/mirror')).text;

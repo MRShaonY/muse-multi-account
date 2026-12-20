@@ -12,7 +12,7 @@ const comp = fs.readFileSync(path.join(__dirname, '..', 'companion.js'), 'utf8')
 const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
 
 (async () => {
-  await t('version 1.0.81', async () => assert.strictEqual(pkg.version, '1.0.81'));
+  await t('version 1.0.83', async () => assert.strictEqual(pkg.version, '1.0.83'));
   await t('periodic check every 5 min, env override kept', async () => {
     assert.ok(main.includes("updateEnvHook('MUSE_MULTI_UPDATE_CHECK_MS')) || 5 * 60 * 1000"), '5min interval');
     assert.ok(main.includes("'periodic 5 min'"), 'periodic reason');
@@ -29,12 +29,12 @@ const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'
     assert.ok(comp.includes('pokeUpdateCheck(); // v1.0.53'));
     assert.ok(comp.includes('updateHookThrottleMs'));
   });
-  await t('tray show/open/restore triggers check', async () => {
+  await t('foreground show/restore triggers check', async () => {
     assert.ok(main.includes('function maybeCheckUpdatesOnTrayShow(reason)'));
     assert.ok(main.includes('maybeCheckUpdatesOnTrayShow(reason); // v1.0.53'));
     assert.ok(main.includes("maybeCheckUpdatesOnTrayShow('window show')"));
     assert.ok(main.includes("maybeCheckUpdatesOnTrayShow('window restore')"));
-    assert.ok(main.includes("showEngineWindow('tray-click')"));
+    assert.ok(main.includes('function showForegroundWindow(reason)'));
   });
   await t('force flags: saved OFF migrated ON at startup + persisted + logged', async () => {
     assert.ok(main.includes("logEvent('update-force-on'"));

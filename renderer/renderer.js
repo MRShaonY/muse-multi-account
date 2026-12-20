@@ -178,11 +178,8 @@ function applyI18n() {
   if ($('companionOn')) $('companionOn').checked = state.companionEnabled !== false;
   if ($('companionLanOn')) $('companionLanOn').checked = !!state.companionLan;
   if ($('companionTestOn')) $('companionTestOn').checked = !!state.companionTestMode;
-  if ($('engineModeOn')) $('engineModeOn').checked = state.engineMode !== false;
-  if ($('startInTrayOn')) $('startInTrayOn').checked = state.startInTray !== false;
   if ($('autoStartEngineOn')) $('autoStartEngineOn').checked = state.autoStartEngine !== false;
   if ($('autoApprovePausedOn')) $('autoApprovePausedOn').checked = !!state.autoApprovePaused;
-  if ($('idleSleepSel')) $('idleSleepSel').value = String(state.idleSleepMinutes != null ? state.idleSleepMinutes : 10);
   if ($('lowTierSel')) $('lowTierSel').value = String(state.lowTierHours || 3);
   if ($('autoCycleSel')) $('autoCycleSel').value = String(state.approvalSweepMinutes === 1 ? 1 : 2);
   if ($('engineStatus') && state.engine) {
@@ -872,16 +869,13 @@ if ($('advancedModeOn')) $('advancedModeOn').onchange = (e) => window.museMulti.
 if ($('companionOn')) $('companionOn').onchange = (e) => window.museMulti.toggleCompanion(e.target.checked);
 if ($('companionLanOn')) $('companionLanOn').onchange = (e) => window.museMulti.toggleCompanionLan(e.target.checked);
 if ($('companionTestOn')) $('companionTestOn').onchange = (e) => window.museMulti.toggleCompanionTest(e.target.checked);
-if ($('engineModeOn')) $('engineModeOn').onchange = (e) => window.museMulti.toggleEngineMode(e.target.checked);
-if ($('startInTrayOn')) $('startInTrayOn').onchange = (e) => window.museMulti.toggleStartInTray(e.target.checked);
 if ($('autoStartEngineOn')) $('autoStartEngineOn').onchange = (e) => window.museMulti.toggleAutoStartEngine(e.target.checked);
 if ($('autoApprovePausedOn')) $('autoApprovePausedOn').onchange = (e) => window.museMulti.toggleAutoApprovePaused(e.target.checked);
-if ($('idleSleepSel')) $('idleSleepSel').onchange = (e) => window.museMulti.setIdleSleepMinutes(Number(e.target.value));
 if ($('lowTierSel')) $('lowTierSel').onchange = (e) => window.museMulti.setLowTierHours(Number(e.target.value));
 if ($('autoCycleSel')) $('autoCycleSel').onchange = (e) => window.museMulti.setApprovalSweepMinutes(Number(e.target.value));
 if ($('bulkTop5Btn')) $('bulkTop5Btn').onclick = () => window.museMulti.bulkTopTier(5);
 if ($('bulkTop10Btn')) $('bulkTop10Btn').onclick = () => window.museMulti.bulkTopTier(10);
-if ($('engineHideBtn')) $('engineHideBtn').onclick = () => window.museMulti.engineHide();
+if ($('quitAppBtn')) $('quitAppBtn').onclick = () => { if (window.confirm('Quit Muse Multi? Auto approve will stop until you open it again.')) window.museMulti.quitApp(); };
 $('approvalSweepMinutes').onchange = (e) => window.museMulti.setApprovalSweepMinutes(Number(e.target.value));
 $('instantUiUpdatesOn').onchange = (e) => window.museMulti.toggleInstantUiUpdates(e.target.checked);
 $('copyTileScanBtn').onclick = async () => {
