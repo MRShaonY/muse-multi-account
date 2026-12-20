@@ -50,11 +50,11 @@ async function post(base, p, tok, body, useBearer) {
 }
 
 (async () => {
-  await t('version 1.0.80 + android 1080 (v76 suite)', async () => {
-    assert.strictEqual(require('../package.json').version, '1.0.80');
-    assert.ok(src('package.json').includes('Muse Multi v1.0.80'));
-    assert.ok(src('android/app/build.gradle').includes('versionCode 1080'));
-    assert.ok(src('android/app/build.gradle').includes("versionName '1.0.80'"));
+  await t('version 1.0.81 + android 1081 (v76 suite)', async () => {
+    assert.strictEqual(require('../package.json').version, '1.0.81');
+    assert.ok(src('package.json').includes('Muse Multi v1.0.81'));
+    assert.ok(src('android/app/build.gradle').includes('versionCode 1081'));
+    assert.ok(src('android/app/build.gradle').includes("versionName '1.0.81'"));
   });
   await t('safeColor whitelist', async () => {
     assert.strictEqual(safeColor('#AABBCC'), '#aabbcc');

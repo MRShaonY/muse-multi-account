@@ -137,6 +137,8 @@ let companionWatchdog = null;
 let companionLan = false;
 let companionTestMode = process.env.MUSE_MULTI_MIRROR_TEST === '1';
 let companionStatus = { listening: false, host: '127.0.0.1', port: 4780, error: '' };
+let companionRetryAttempt = 0; // v1.0.81 same-port backoff counter
+let companionRetryTimer = null;
 // v1.0.35 real chat history via the Surface host only.
 // v1.0.56 owner rule: history loads for ALL accounts by default in the
 // password-gated owner web/mobile UI. The old per-profile mirror-share
@@ -2968,7 +2970,7 @@ function startEngineWatchdog() {
       startTileScanTimer();
       startTierScheduler();
       startIdleSleepTimer();
-      if (companionEnabled && !companionStatus.listening) {
+      if (companionEnabled && !companionStatus.listening && !companionRetryTimer) {
         logEvent('engine', null, 'watchdog: companion not listening — restarting it');
         startCompanion();
       }
@@ -3457,7 +3459,17 @@ function enterApp(enterReason) {
   startCompanion();
   if (!companionWatchdog) {
     companionWatchdog = setInterval(() => {
-      if (loggedIn && companionEnabled && !companionStatus.listening) startCompanion();
+      if (!loggedIn || !companionEnabled) return;
+      // v1.0.81 health self-check: status claims listening but the
+      // socket is not (half-closed server) — restart on 4780 instead
+      // of sitting dark behind the tunnel forever.
+      if (companionStatus.listening && companionServer && !companionServer.listening) {
+        logEvent('companion', null, 'watchdog: companion socket not listening — restarting on port ' + COMPANION_PORT);
+        stopCompanion('watchdog health check');
+        startCompanion();
+        return;
+      }
+      if (!companionStatus.listening && !companionRetryTimer) startCompanion();
     }, 15000);
   }
   syncTileLoading();
@@ -9502,6 +9514,8 @@ function mirrorStatePayload() {
   };
 }
 function stopCompanion(reason) {
+  if (companionRetryTimer) { clearTimeout(companionRetryTimer); companionRetryTimer = null; }
+  companionRetryAttempt = 0;
   if (companionServer) {
     try { companionServer.close(); } catch {}
     // v1.0.76: drop live sockets too — close() alone waits for
@@ -9754,6 +9768,8 @@ function startCompanion(portTry) {
       testMode: companionTestMode,
       activeViewBudget: MAX_SHOWN_VIEWS, // v1.0.77 explicit leases = shown5
       onListening: (addr) => {
+        companionRetryAttempt = 0; // v1.0.81 backoff resets once listening
+        if (companionRetryTimer) { clearTimeout(companionRetryTimer); companionRetryTimer = null; }
         companionStatus = { listening: true, host: addr.address, port: addr.port, error: '' };
         startMirrorHistoryTimer();
         logEvent('companion', null, `listening ${addr.address}:${addr.port}${companionLan ? ' (LAN enabled by user)' : ' (localhost only)'}${companionTestMode ? ' TEST sample profiles' : ''}; pairing code in Settings -> Companion`);
@@ -9772,10 +9788,25 @@ function startCompanion(portTry) {
       mirrorPairing = { code: null, expiresAt: null };
       writePairingFile();
       sendCompanionInfo(); pushState();
-      // Port in use (old copy still closing): walk 4781-4785, show actual.
-      if (code === 'EADDRINUSE' && port < COMPANION_PORT + 5 && companionEnabled && loggedIn) {
-        const t = setTimeout(() => startCompanion(port + 1), 800);
-        if (t.unref) t.unref();
+      // v1.0.81: the tunnel is fixed to 4780 — walking to 4781-4785
+      // left the fixed link 502 while the app was open/logged in.
+      // Retry the SAME port with backoff (test mode still walks).
+      if (companionEnabled && loggedIn) {
+        const plan = mod.portRetryPlan({ code, port, basePort: COMPANION_PORT,
+          testMode: companionTestMode, attempt: companionRetryAttempt });
+        if (plan.action !== 'none') {
+          if (plan.action === 'retry-same') companionRetryAttempt += 1;
+          logEvent('companion', null,
+            `port ${port} in use — ${plan.action === 'retry-same'
+              ? `retrying SAME port ${plan.port} in ${Math.round(plan.delayMs / 1000)}s (attempt ${companionRetryAttempt}; tunnel is fixed to ${COMPANION_PORT}, not walking ports)`
+              : `test mode: trying port ${plan.port}`}`);
+          if (companionRetryTimer) clearTimeout(companionRetryTimer);
+          companionRetryTimer = setTimeout(() => {
+            companionRetryTimer = null;
+            startCompanion(plan.port);
+          }, plan.delayMs);
+          if (companionRetryTimer.unref) companionRetryTimer.unref();
+        }
       }
     });
     sendCompanionInfo();

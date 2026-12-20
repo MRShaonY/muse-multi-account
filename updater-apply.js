@@ -1,5 +1,6 @@
 // Muse Multi — update apply step (v1.0.6; Windows helper since
-// v1.0.60). Plain Node, no Electron APIs. main.js extracts this script
+// v1.0.60; self-re-exec + identical-skip since v1.0.81). Plain Node,
+// no Electron APIs. main.js extracts this script
 // from the STAGED update's app.asar (fallback: installed copy) to temp
 // and spawns it detached via the app's own Electron exe with
 // ELECTRON_RUN_AS_NODE=1 — no PowerShell (the v1.0.13 PowerShell
@@ -23,6 +24,7 @@
 'use strict';
 process.noAsar = true; // copying resources/app.asar must be a plain file copy,
 // not Electron's asar-archive-aware fs (which rejects it as 'Invalid package')
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
@@ -70,10 +72,65 @@ function walk(dir, base, out) {
   }
   return out;
 }
+// v1.0.81: chunked stream copy. On the owner's laptop the v1.0.80
+// zip apply died with UNKNOWN from copyFileSync (staging icudtl.dat
+// -> install icudtl.dat) and rolled back; a plain read/write loop
+// does not take the same Windows copy path and lands where
+// CopyFile refuses. Used as fallback on UNKNOWN only.
+function streamCopySync(src, dest) {
+  const inFd = fs.openSync(src, 'r');
+  try {
+    const outFd = fs.openSync(dest, 'w');
+    try {
+      const buf = Buffer.alloc(1024 * 1024);
+      let n;
+      while ((n = fs.readSync(inFd, buf, 0, buf.length, null)) > 0) {
+        let off = 0;
+        while (off < n) off += fs.writeSync(outFd, buf, off, n - off, null);
+      }
+      fs.fsyncSync(outFd);
+    } finally { fs.closeSync(outFd); }
+  } finally { fs.closeSync(inFd); }
+  if (fs.statSync(dest).size !== fs.statSync(src).size) {
+    throw new Error(`stream copy size mismatch: ${src} -> ${dest}`);
+  }
+}
 function copyFileEnsured(src, dest) {
   fs.mkdirSync(path.dirname(dest), { recursive: true });
-  fs.copyFileSync(src, dest);
+  try {
+    fs.copyFileSync(src, dest);
+  } catch (e) {
+    if (!e || e.code !== 'UNKNOWN') throw e;
+    log(`copyFileSync UNKNOWN for ${path.basename(dest)} — stream-copy fallback`);
+    streamCopySync(src, dest);
+    return;
+  }
   try { const fd = fs.openSync(dest, 'r+'); fs.fsyncSync(fd); fs.closeSync(fd); } catch {}
+}
+// v1.0.81: identical = same size + same sha256 (chunked, the exe is
+// ~186MB). Identical files are never backed up or copied, so locked
+// unchanged .dat/DLLs/exe cannot fail the apply (the v1.0.80 UNKNOWN
+// was exactly such a file). Any read error => not identical, the
+// rename-aside copy path handles it as before.
+function sha256FileSync(file) {
+  const hash = crypto.createHash('sha256');
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(1024 * 1024);
+    let n;
+    while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+      hash.update(buf.subarray(0, n));
+    }
+  } finally { fs.closeSync(fd); }
+  return hash.digest('hex');
+}
+function filesIdentical(src, dest) {
+  try {
+    const a = fs.statSync(src);
+    const b = fs.statSync(dest);
+    if (!a.isFile() || !b.isFile() || a.size !== b.size) return false;
+    return sha256FileSync(src) === sha256FileSync(dest);
+  } catch { return false; }
 }
 // v1.0.60: rename the destination aside BEFORE copying over it. The
 // helper runs as the install exe, so Muse Multi.exe / DLLs /
@@ -147,29 +204,37 @@ function main() {
     if (fs.existsSync(backupDir)) {
       try { fs.renameSync(backupDir, `${backupDir}.stale-${Date.now()}`); } catch {}
     }
-    for (const rel of files) {
+    // v1.0.81 plan first: preserved user config and identical files
+    // (size+sha256) are neither backed up nor copied.
+    const plan = files.map((rel) => {
       const dest = path.join(INSTALL, rel);
       const existed = fs.existsSync(dest);
-      if (existed) copyFileEnsured(dest, path.join(backupDir, rel));
-      replaced.push({ existed, rel });
+      const preservedFile = existed && PRESERVE.has(path.basename(rel)) && path.dirname(rel) === '.';
+      const identical = existed && !preservedFile
+        && filesIdentical(path.join(STAGING, rel), dest);
+      if (identical) log(`skipped identical file (not copied): ${rel}`);
+      return { rel, existed, preservedFile, identical };
+    });
+    for (const item of plan) {
+      if (item.preservedFile || item.identical) continue;
+      if (item.existed) copyFileEnsured(path.join(INSTALL, item.rel), path.join(backupDir, item.rel));
+      replaced.push({ existed: item.existed, rel: item.rel });
     }
     log(`backed up ${replaced.filter(r => r.existed).length} existing files to ${backupDir}`);
     // 2) Copy the new files over (preserving user config files).
     phase = 'copy';
     let copied = 0;
     let preserved = 0;
-    for (const rel of files) {
-      const dest = path.join(INSTALL, rel);
-      if (PRESERVE.has(path.basename(rel)) && path.dirname(rel) === '.' && fs.existsSync(dest)) {
-        preserved += 1;
-        continue;
-      }
-      copyWithRenameAside(path.join(STAGING, rel), dest, rel);
-      copiedFiles.push(replaced.find(r => r.rel === rel) || { rel, existed: false });
+    let skippedIdentical = 0;
+    for (const item of plan) {
+      if (item.preservedFile) { preserved += 1; continue; }
+      if (item.identical) { skippedIdentical += 1; continue; }
+      copyWithRenameAside(path.join(STAGING, item.rel), path.join(INSTALL, item.rel), item.rel);
+      copiedFiles.push({ rel: item.rel, existed: item.existed });
       copied += 1;
     }
     phase = 'verify';
-    log(`copied ${copied} files, preserved ${preserved} user config file(s)`);
+    log(`copied ${copied} files, skipped ${skippedIdentical} identical, preserved ${preserved} user config file(s)`);
     // Verify the installed package really is the new version before
     // declaring success (version marker in the installed asar).
     const asar = path.join(INSTALL, 'resources', 'app.asar');
@@ -227,9 +292,91 @@ function relaunch() {
   }
 }
 
-try { main(); } catch (e) {
-  log(`ERROR (uncaught): ${(e && e.message) || e}`);
-  writeResult(false, (e && e.message) || String(e));
-  relaunch();
-  process.exit(1);
+// v1.0.81 self-re-exec: this helper was spawned via the INSTALL exe
+// (v1.0.77's updater does that), so this process locks the install
+// exe/DLLs/.dat it must replace — the v1.0.80 apply died UNKNOWN
+// copying icudtl.dat over the locked install copy. The staged
+// updater-apply.js IS extracted from the staged asar by v1.0.77, so
+// this fix helps the transition itself: heartbeat first (main.js
+// quits only after seeing it), then re-exec THIS script via the
+// STAGED 'Muse Multi.exe' with ELECTRON_RUN_AS_NODE=1 and the same
+// args; the original exits, unlocking every install file. Env guard
+// MUSE_MULTI_APPLY_REEXEC=1 stops loops. If the staged exe cannot
+// start (spawn error / early exit with no result written), fall back
+// to applying in this process exactly as before.
+function resultWritten() {
+  if (!RESULT) return false;
+  try {
+    const rec = JSON.parse(fs.readFileSync(RESULT, 'utf8'));
+    return !!rec && String(rec.version) === String(VERSION);
+  } catch { return false; }
 }
+function runMain() {
+  try { main(); } catch (e) {
+    log(`ERROR (uncaught): ${(e && e.message) || e}`);
+    writeResult(false, (e && e.message) || String(e));
+    relaunch();
+    process.exit(1);
+  }
+}
+function maybeReexecFromStagedExe() {
+  // Heartbeat FIRST, before any re-exec: main.js quits on seeing it.
+  try { if (HEARTBEAT) fs.writeFileSync(HEARTBEAT, new Date().toISOString()); } catch {}
+  const forced = process.env.MUSE_MULTI_APPLY_REEXEC_FORCE === '1'; // VM test hook
+  if (process.env.MUSE_MULTI_APPLY_REEXEC === '1') return runMain();
+  if (!STAGING || (process.platform !== 'win32' && !forced)) return runMain();
+  const exeName = args.relaunch ? path.basename(args.relaunch) : 'Muse Multi.exe';
+  const stagedExe = path.join(STAGING, exeName);
+  const norm = (p) => path.resolve(String(p || '')).toLowerCase();
+  if (!fs.existsSync(stagedExe) || norm(stagedExe) === norm(process.execPath)) return runMain();
+  let child = null;
+  try {
+    child = spawn(stagedExe, process.argv.slice(1), {
+      detached: true,
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', MUSE_MULTI_APPLY_REEXEC: '1' },
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+  } catch (e) {
+    log(`re-exec from staged exe failed to spawn (${(e && e.message) || e}) — applying in this process`);
+    return runMain();
+  }
+  let settled = false;
+  // Error handler attached BEFORE any return path: a spawn failure
+  // emits 'error' asynchronously, and unhandled it would crash this
+  // process even after the in-process fallback applied the update.
+  child.on('error', (e) => {
+    if (settled) return;
+    log(`re-exec spawn error (${(e && e.message) || e}) — applying in this process`);
+    settled = true;
+    runMain();
+  });
+  if (!child.pid) {
+    log('re-exec from staged exe produced no pid — applying in this process');
+    settled = true;
+    return runMain();
+  }
+  log(`re-exec: staged exe helper pid=${child.pid} (${stagedExe}); original helper pid=${process.pid} exits to unlock install files`);
+  const grace = setTimeout(() => {
+    if (settled) return;
+    settled = true;
+    try { child.unref(); } catch {}
+    process.exit(0); // staged helper owns the apply now
+  }, 1500);
+  const childGone = (why) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(grace);
+    if (resultWritten()) {
+      // Child already handled the apply (success or rolled-back
+      // failure + relaunch): never apply twice.
+      log(`re-exec helper finished early (${why}) with result written — original exits`);
+      process.exit(0);
+    }
+    log(`re-exec helper died early (${why}) with no result — applying in this process`);
+    runMain();
+  };
+  child.on('exit', (code, signal) => childGone(`exit code ${code}${signal ? ` signal ${signal}` : ''}`));
+}
+
+maybeReexecFromStagedExe();

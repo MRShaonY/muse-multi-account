@@ -63,6 +63,28 @@ function clientIpFor(req) {
   return peer;
 }
 
+// v1.0.81 companion port retry plan. The fixed link's Cloudflare
+// Tunnel points at 127.0.0.1:4780 ONLY, so walking to 4781-4785 on
+// EADDRINUSE (old behaviour) left the app "listening" somewhere the
+// tunnel never reaches — fixed link 502 while the app sat open and
+// logged in. Real mode: retry the SAME port with backoff until the
+// old holder (closing copy / helper) releases it. Test mode keeps
+// the walk so parallel test servers never collide. Pure + exported
+// so the plan is unit-tested; main.js executes it.
+function portRetryPlan(opts) {
+  const o = opts || {};
+  const basePort = Number(o.basePort) || 4780;
+  const port = Number(o.port) || basePort;
+  const attempt = Math.max(0, Number(o.attempt) || 0);
+  if (o.code !== 'EADDRINUSE') return { action: 'none', port: basePort, delayMs: 0 };
+  if (o.testMode) {
+    if (port < basePort + 5) return { action: 'walk', port: port + 1, delayMs: 800 };
+    return { action: 'none', port: basePort, delayMs: 0 };
+  }
+  const delayMs = Math.min(1000 * Math.pow(2, attempt), 15000);
+  return { action: 'retry-same', port: basePort, delayMs };
+}
+
 // ---------------------------------------------------------------- legacy page
 function pageHtml(port, token, version) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -1908,4 +1930,4 @@ function start(port, token, actions, version, opts = {}) {
   return server;
 }
 
-module.exports = { start, createMirror, mirrorHtml, landingHtml, pageHtml, clampRatio, validateRemoteInput, staggerPlan, REMOTE_KEYS, safeColor, isAllowedHost, clientIpFor };
+module.exports = { start, createMirror, mirrorHtml, landingHtml, pageHtml, clampRatio, validateRemoteInput, staggerPlan, REMOTE_KEYS, safeColor, isAllowedHost, clientIpFor, portRetryPlan };
