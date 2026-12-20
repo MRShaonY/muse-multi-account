@@ -110,7 +110,10 @@
       </section>
       <section id="engineSection">
         <h3>Foreground app (always shown)</h3>
-        <p class="hint">This desktop app holds the profiles/logins and runs auto approve in the foreground. It never hides to the tray: minimize/close restores this window, and shown tiles stay live. Chat and controls also live on your phone/browser mirror. Use Quit below to actually quit.</p>
+        <p class="hint">This desktop app holds the profiles/logins and runs auto approve in the foreground. It never hides to the tray and cannot be minimized: close restores this window, and shown tiles stay live. Chat and controls also live on your phone/browser mirror. Use Quit below to actually quit.</p>
+        <p class="hint"><b>Slow startup:</b> the app opens loading nothing, then shown accounts connect slowly one by one; most accounts stay sleeping, so even 100 saved accounts start without hanging.</p>
+        <p class="hint"><b>Built-in approval agent (free):</b> inside this app — no external AI, no cost. It continuously watches all accounts, finds approval cards itself and approves them for Always-Allow-ON accounts only. OFF accounts are never checked, woken or clicked.</p>
+        <div class="row"><span>Approval agent</span><span class="hint" id="approvalAgentStatus">starting after slow startup…</span></div>
         <label class="check"><input type="checkbox" id="autoStartEngineOn" checked /> Auto-start on Windows login (opens foreground, shown + focused)</label>
         <label class="check"><input type="checkbox" id="autoApprovePausedOn" /> Pause auto approve</label>
         <div class="row"><span>Shown tiles</span>

@@ -16,11 +16,11 @@ async function t(n, f) { try { await f(); pass++; console.log('ok', n); } catch 
 const src = f => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
 
 (async () => {
-  await t('version 1.0.84 + android 1084', async () => {
-    assert.strictEqual(require('../package.json').version, '1.0.84');
-    assert.ok(src('package.json').includes('Muse Multi v1.0.84'));
-    assert.ok(src('android/app/build.gradle').includes('versionCode 1084'));
-    assert.ok(src('android/app/build.gradle').includes("versionName '1.0.84'"));
+  await t('version 1.0.86 + android 1086', async () => {
+    assert.strictEqual(require('../package.json').version, '1.0.86');
+    assert.ok(src('package.json').includes('Muse Multi v1.0.86'));
+    assert.ok(src('android/app/build.gradle').includes('versionCode 1086'));
+    assert.ok(src('android/app/build.gradle').includes("versionName '1.0.86'"));
   });
   await t('helper script: heartbeat, wait, kill, retry, relaunch', async () => {
     const s = updater.nsisInstallHelperScript({

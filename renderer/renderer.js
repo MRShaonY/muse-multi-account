@@ -180,6 +180,13 @@ function applyI18n() {
   if ($('companionTestOn')) $('companionTestOn').checked = !!state.companionTestMode;
   if ($('autoStartEngineOn')) $('autoStartEngineOn').checked = state.autoStartEngine !== false;
   if ($('autoApprovePausedOn')) $('autoApprovePausedOn').checked = !!state.autoApprovePaused;
+  if ($('approvalAgentStatus') && state.approvalAgent) {
+    const a = state.approvalAgent;
+    $('approvalAgentStatus').textContent = state.startup && state.startup.rampActive
+      ? 'slow startup in progress — accounts connecting one by one, agent starts after'
+      : (a.paused ? 'PAUSED — approvals wait, nothing auto-clicks'
+        : `ON (free, built-in) · watching ${a.watching} Always-Allow-ON account(s) · ${a.liveOn} live · ${a.sleepingOn} sleeping · ${a.offNeverChecked} OFF never checked`);
+  }
   if ($('lowTierSel')) $('lowTierSel').value = String(state.lowTierHours || 3);
   if ($('autoCycleSel')) $('autoCycleSel').value = String(state.approvalSweepMinutes === 1 ? 1 : 2);
   if ($('engineStatus') && state.engine) {

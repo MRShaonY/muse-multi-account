@@ -9,7 +9,7 @@ async function t(name, fn) { try { await fn(); pass++; console.log('ok', name); 
   catch (e) { fail++; console.log('FAIL', name, e.message); } }
 (async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
-  await t('version 1.0.84', () => assert.strictEqual(pkg.version, '1.0.84'));
+  await t('version 1.0.86', () => assert.strictEqual(pkg.version, '1.0.86'));
   await t('unknown message time stays unknown, real time/label kept (v1.0.61)', () => {
     const s = new HistoryStore();
     const ex = msgs => ({ connected: true, strategy: 'x', counts: {}, threadKey: 'main', messages: msgs });
@@ -67,7 +67,7 @@ async function t(name, fn) { try { await fn(); pass++; console.log('ok', name); 
     const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
     // rotation entry points exist and are NOT gated on window visibility
     for (const m of ['function ensureHiddenAlwaysAllowViews', 'function wakeHiddenAccount',
-      "ensureHiddenAlwaysAllowViews('tray-unload')", "scheduleAutoRotation('enter-app')",
+      "ensureHiddenAlwaysAllowViews('tray-unload')", "scheduleAutoRotation('startup-ramp-done')",
       'hiddenAlwaysAllowIds()', 'sweepApproval(id, \'hidden-rotation\')'])
       assert.ok(main.includes(m), 'missing ' + m);
     const fn = main.slice(main.indexOf('function ensureHiddenAlwaysAllowViews'),

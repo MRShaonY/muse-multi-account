@@ -19,11 +19,11 @@ const src = f => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
 const rec = { id: 'owner', salt: 's', hash: 'h' };
 
 (async () => {
-  await t('version 1.0.84 + android 1084', async () => {
-    assert.strictEqual(require('../package.json').version, '1.0.84');
-    assert.ok(src('package.json').includes('Muse Multi v1.0.84'));
-    assert.ok(src('android/app/build.gradle').includes('versionCode 1084'));
-    assert.ok(src('android/app/build.gradle').includes("versionName '1.0.84'"));
+  await t('version 1.0.86 + android 1086', async () => {
+    assert.strictEqual(require('../package.json').version, '1.0.86');
+    assert.ok(src('package.json').includes('Muse Multi v1.0.86'));
+    assert.ok(src('android/app/build.gradle').includes('versionCode 1086'));
+    assert.ok(src('android/app/build.gradle').includes("versionName '1.0.86'"));
   });
   await t('assetUrls: zip is Setup zip, exe renamed Installer (v77 NSIS name 404s)', async () => {
     const u = updater.assetUrls('1.0.80');

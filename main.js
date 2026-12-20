@@ -152,6 +152,22 @@ let mirrorShareOff = new Set();
 const mirrorLeasedIds = new Set(); // v1.0.50 accounts with a client lease: never sleep under a client
 const remoteLoginIds = new Set(); // v1.0.62 accounts in a web remote-login session: never sleep, park offscreen full-size for capturePage
 const staggerTimers = new Map(); // v1.0.62 id -> timer (light startup tile stagger)
+// v1.0.85 owner: staggered SLOW startup — app opens loading NOTHING,
+// then shown accounts connect slowly one by one; most stay sleeping,
+// no force at start (stable for 100 saved, no hang/white screen).
+// Background work (approval agent, rotation, tiers, tile scan,
+// diagnostics, scheduler) starts only after the ramp finishes.
+const STARTUP_QUIET_MS = Number(process.env.MUSE_MULTI_STARTUP_QUIET_MS) >= 0
+  && process.env.MUSE_MULTI_STARTUP_QUIET_MS !== undefined
+  ? Number(process.env.MUSE_MULTI_STARTUP_QUIET_MS) : engineLogic.STARTUP_QUIET_MS;
+const STARTUP_GAP_MS = Number(process.env.MUSE_MULTI_STARTUP_GAP_MS) > 0
+  ? Number(process.env.MUSE_MULTI_STARTUP_GAP_MS) : engineLogic.STARTUP_GAP_MS;
+let startupRamp = { active: false, queue: [], nextAt: 0, startedAt: 0,
+  lastLoadStartedAt: 0, loadedCount: 0, timer: null, enterReason: null };
+let startupSoftUntil = 0; // hidden wakes 1-at-a-time right after ramp
+// v1.0.85 built-in FREE approval agent status (inside this software,
+// no external AI, no cost): watches Always-Allow-ON accounts only.
+let approvalAgent = { startedAt: 0, lastTickAt: 0, checks: 0, dispatched: 0 };
 // v1.0.36 engine-first (user direction 2026-12-15): phone/browser is the
 // MAIN interface; this desktop app is the light engine/manage scope —
 // profiles + logins live here, auto approve always runs here, RAM stays
@@ -1158,9 +1174,27 @@ function startLoad(id, force, reason) {
   return beginTileLoad(id, lastGoodOrHome(id),
     { kind: 'load', reason: reason || (visibleIds().includes(id) ? 'shown' : 'background') });
 }
-// Wake every shown tile that has not loaded yet — all together, instantly.
-function syncTileLoading() {
+// Wake shown tiles that have not loaded yet. v1.0.85: during the
+// slow startup ramp a non-explicit sync only QUEUES shown tiles for
+// the one-by-one ramp — it never force-loads them and never wakes
+// hidden accounts. An explicit user action (click/layout) may load
+// at once: that is the owner asking, not startup force.
+function syncTileLoading(opts) {
   if (!loggedIn) return;
+  if (startupRamp.active && !(opts && opts.explicit)) {
+    for (const id of visibleIds()) {
+      if (viewLoadState(id).status === 'sleeping'
+          && !startupRamp.queue.includes(id)) startupRamp.queue.push(id);
+    }
+    for (const acc of ACCOUNTS) {
+      if (visibleIds().includes(acc.id) || !views.has(acc.id)) continue;
+      if (liteAwakeHidden.has(acc.id) || remoteLoginIds.has(acc.id)) continue;
+      sleepAccountView(acc.id, 'not shown (Lite)');
+    }
+    pushState();
+    layoutViews();
+    return;
+  }
   // v1.0.38: in tray (or hiding to it, or start-in-tray before the
   // first window show) shown tile views must NEVER be created here —
   // only the rotation batch (<= MAX_TRAY_LIVE total) may wake.
@@ -1220,6 +1254,13 @@ function defaultDelay(id) { return delays[id] || 5; }
 // actually be answered. Rotates at ~1 MB. Settings → Diagnostics shows
 // the path + recent entries; Copy diagnostics includes them.
 let recentLogLines = []; // ring buffer for Diagnostics (last 60)
+let logBuffer = []; let logFlushTimer = null; // v1.0.86 async log (sync fs per event blocked main)
+function flushLogBuffer() { logFlushTimer = null; if (!logBuffer.length) return;
+  const lines = logBuffer.splice(0).join('\n') + '\n';
+  try { const p = logFilePath();
+    fs.stat(p, (e, st) => { const write = () => fs.appendFile(p, lines, () => {});
+      if (!e && st.size > 1024 * 1024) fs.rename(p, p + '.old', write); else write(); });
+  } catch {} }
 function logFilePath() { return path.join(app.getPath('userData'), 'muse-multi.log'); }
 function writeLogLine(line) {
   recentLogLines.push(line);
@@ -1228,11 +1269,8 @@ function writeLogLine(line) {
   try { if (diagLog.isImportantLogLine(line)) scheduleDiagnosticsUpload('important log line'); } catch {}
   if (recentLogLines.length > 60) recentLogLines = recentLogLines.slice(-60);
   try {
-    const p = logFilePath();
-    try {
-      if (fs.statSync(p).size > 1024 * 1024) fs.renameSync(p, p + '.old');
-    } catch {}
-    fs.appendFileSync(p, line + '\n');
+    logBuffer.push(line);
+    if (!logFlushTimer) { logFlushTimer = setTimeout(flushLogBuffer, 1000); if (logFlushTimer.unref) logFlushTimer.unref(); }
   } catch {}
 }
 function logEvent(type, id, text) {
@@ -1684,10 +1722,21 @@ function statePayload() {
     uiVersion: currentUiVersion(), uiSource: activeUiSource, lastUiUpdate,
     diagnostics: { install: installInfo(), logPath: logFilePath(), recentLog: recentLogLines.slice(-30), tileScan: tileScanLatest, tileViews: visibleIds().map(id => tileViewState(id)), uploadStatus: diagUploadStatus, uploadInfo: { ...diagUploadInfo, configPresent: !!firebaseConfig, sessionPresent: !!firebaseSession, toggleOn: !!uploadDiagnostics, pending: !!diagState.pending }, ui: uiDiagnostics(), ram: lastRamMetrics },
     lite: liteStats(), // v1.0.27 saved/shown/live/sleeping counts
+    approvalAgent: approvalAgentStatusPayload(), // v1.0.85 built-in free agent
+    startup: { rampActive: startupRamp.active, queued: [...startupRamp.queue],
+      loadedCount: startupRamp.loadedCount }, // v1.0.85 slow startup
     viewLoad: Object.fromEntries([...viewLoad.entries()].map(([id, v]) => [id, { certInfo: v.certInfo, error: v.error, lastError: v.lastError, status: v.status, url: v.url }])),
   };
 }
-function pushState() { if (win) win.webContents.send('state', statePayload()); }
+let pushStateTimer = null;
+function pushState() { // v1.0.86 coalesce: bursts (layout/log/timers) -> 1 send/200ms, no renderer flood/hang
+  if (!win || pushStateTimer) return;
+  pushStateTimer = setTimeout(() => { pushStateTimer = null;
+    try { if (win && !win.isDestroyed()) win.webContents.send('state', statePayload()); } catch {} }, 200);
+  if (pushStateTimer.unref) pushStateTimer.unref();
+}
+function pushStateNow() { if (pushStateTimer) { clearTimeout(pushStateTimer); pushStateTimer = null; }
+  try { if (win && !win.isDestroyed()) win.webContents.send('state', statePayload()); } catch {} }
 
 // --------------------------------- hidden Always-Allow accounts
 // v1.0.23: hidden Always-Allow-ON accounts must still auto-approve
@@ -1905,6 +1954,9 @@ function scheduleAutoRotation(reason) {
 }
 function ensureHiddenAlwaysAllowViews(reason) {
   if (!loggedIn || autoApprovePaused) return; // v1.0.36 tray pause
+  // v1.0.85 slow startup: hidden accounts do not wake during the
+  // ramp at all — the approval agent rotation starts after it.
+  if (startupRamp.active) return;
   // Cleanup: an awake hidden account that became shown is just a tile
   // now; one turned OFF while hidden sleeps at once (RAM guard).
   for (const id of [...liteAwakeHidden]) {
@@ -1917,6 +1969,9 @@ function ensureHiddenAlwaysAllowViews(reason) {
   const hidden = hiddenAlwaysAllowIds();
   if (!hidden.length) return;
   let slots = liteSlots();
+  // v1.0.85 soft start: right after the ramp hidden wakes go one at
+  // a time for a while, never a batch pile-up on a cold machine.
+  if (Date.now() < startupSoftUntil) slots = Math.min(slots, 1);
   // v1.0.77: an active/low account overdue >2x its interval yields
   // ONE slot from rotation this tick (tray: 2 -> 1 rotation + 1 tier),
   // sleeping a non-busy rotation view if rotation already fills it.
@@ -2204,6 +2259,7 @@ function ensureShownTilesTopmost(reason) {
 }
 function layoutViews(opts) {
   if (!win) return;
+  if (startupRamp.active && views.size === 0) return; // v1.0.86 nothing to lay out yet
   const [w, h] = win.getContentSize();
   const ids = visibleIds();
   const { cols, rows } = gridDims(ids.length);
@@ -2363,7 +2419,7 @@ function logTileViewState(id, force) {
 }
 function tileViewProblems(id, t) {
   const problems = [];
-  if (!win || !loggedIn || settingsOpen) return problems;
+  if (!win || !loggedIn || settingsOpen || startupRamp.active) return problems; // v1.0.86 queued/sleeping is not a problem
   if (!visibleIds().includes(id)) return problems;
   const [w, h] = win.getContentSize();
   const ids = visibleIds();
@@ -2391,7 +2447,7 @@ function tileViewProblems(id, t) {
 // only a missing/crashed view is recreated (same partition), and
 // bounds/visibility problems are asserted in place.
 function recoverTileView(id, reason, _forceRepaintIgnored, opts) {
-  if (!win || !loggedIn || settingsOpen) return false;
+  if (!win || !loggedIn || settingsOpen || startupRamp.active) return false; // v1.0.86 ramp owns loads
   // v1.0.38: never recreate a shown tile while in tray / hiding /
   // start-in-tray deferred — shown tiles return on window show only.
   if (trayCapActive()) return false;
@@ -2424,7 +2480,7 @@ function recoverTileView(id, reason, _forceRepaintIgnored, opts) {
       && !problems.includes('crashed-or-destroyed') && !problems.includes('no-view')) {
     return false;
   }
-  if (st.status === 'sleeping' && !problems.includes('no-view')) return false;
+  if (st.status === 'sleeping') return false; // v1.0.86 sleeping never recreated by recovery
   const needsRecreate = problems.includes('no-view')
     || problems.includes('crashed-or-destroyed');
   const needsReattach = !needsRecreate
@@ -2492,7 +2548,7 @@ function recoverTileView(id, reason, _forceRepaintIgnored, opts) {
   return true;
 }
 function recoverAllTileViews(reason, _forceRepaintIgnored) {
-  if (!loggedIn) return;
+  if (!loggedIn || startupRamp.active) return; // v1.0.86 no recovery pile-up in ramp
   layoutViews({ push: false });
   for (const id of visibleIds()) recoverTileView(id, reason, false);
 }
@@ -2558,7 +2614,7 @@ const TILE_WATCHDOG_MS = Number(process.env.MUSE_MULTI_TILE_WATCHDOG_MS) || 1000
 function startTileViewWatchdog() {
   if (tileViewWatchdogTimer) return;
   tileViewWatchdogTimer = setInterval(() => {
-    if (!loggedIn || settingsOpen || !win) return;
+    if (!loggedIn || settingsOpen || !win || startupRamp.active) return; // v1.0.86
     if (!win.isVisible() || win.isMinimized() || inTray) {
       layoutViews({ push: false }); // keep hidden AA views parked full-size
       return;
@@ -2997,16 +3053,16 @@ function startEngineWatchdog() {
         logEvent('engine', null, 'watchdog: window hidden/minimized — restoring foreground (no tray)');
         showForegroundWindow('watchdog');
       }
-      startApprovalSweepTimer();
-      startTileScanTimer();
-      startTierScheduler();
+      if (!startupRamp.active) { // v1.0.86 watchdog must not defeat slow ramp
+        startApprovalSweepTimer(); startTileScanTimer(); startTierScheduler();
+      }
       startIdleSleepTimer();
       if (companionEnabled && !companionStatus.listening && !companionRetryTimer) {
         logEvent('engine', null, 'watchdog: companion not listening — restarting it');
         startCompanion();
       }
-      ensureHiddenAlwaysAllowViews('engine-watchdog');
-      layoutViews({ push: false });
+      if (!startupRamp.active) ensureHiddenAlwaysAllowViews('engine-watchdog');
+      if (!startupRamp.active) layoutViews({ push: false });
     } catch (e) {
       logEvent('engine', null, `watchdog tick failed (${(e && e.message) || e}) — retrying next tick`);
     }
@@ -3118,8 +3174,14 @@ async function unloadShownForTray(reason) {
   ensureHiddenAlwaysAllowViews('tray-unload');
   pushState(); refreshTray();
 }
+let lastForegroundAt = 0;
 function showForegroundWindow(reason) {
   if (!win || quitting || updateQuitting) return;
+  // v1.0.86 break show/hide/minimize restore loops + startup pile-up:
+  // already foreground during ramp = do nothing heavy.
+  if (startupRamp.active && win.isVisible() && !win.isMinimized()) return;
+  if (Date.now() - lastForegroundAt < 2000 && win.isVisible() && !win.isMinimized()) return;
+  lastForegroundAt = Date.now();
   trayHideInProgress = false; trayShowQueued = false;
   // v1.0.38: leaving tray — shown tiles (incl. start-in-tray deferred
   // ones, created now for the first time) wake together as before.
@@ -3127,6 +3189,7 @@ function showForegroundWindow(reason) {
   shownTilesDeferred = false;
   windowHiddenSince = 0;
   if (win.isMinimized()) win.restore();
+  try { win.setMinimizable(false); } catch {} // v1.0.85 no minimize, ever
   win.show();
   try { win.moveTop(); } catch {}
   win.focus();
@@ -3373,6 +3436,7 @@ async function tierWakeSync(id) {
 }
 function startTierScheduler() {
   if (tierTimer) return;
+  if (startupRamp.active) return; // v1.0.85 deferred until ramp done
   tierSchedulerStartedAt = Date.now(); // v1.0.77 overdue baseline
   const tickMs = Number(process.env.MUSE_MULTI_TIER_TICK_MS) || 30000;
   tierTimer = setInterval(() => {
@@ -3414,6 +3478,106 @@ function startTierScheduler() {
   if (tierTimer.unref) tierTimer.unref();
 }
 
+
+// ------------------------------------------------- v1.0.85 slow startup
+// Owner: app opens loading nothing initially, then slowly one by
+// one accounts connect/wake, most sleeping, no force at start,
+// stable for 100 accounts, no hang/white/Not Responding. The ramp
+// loads ONLY the shown tiles (<=5), one at a time, waiting for the
+// previous load to settle (or the stuck cap) plus the gap. Hidden
+// OFF accounts never load; hidden ON accounts wait for the built-in
+// approval agent rotation after the ramp. Explicit owner clicks
+// still load at once (syncTileLoading explicit).
+function startStartupRamp(enterReason) {
+  const plan = engineLogic.startupPlan(visibleIds(),
+    { quietMs: STARTUP_QUIET_MS, gapMs: STARTUP_GAP_MS });
+  startupRamp = {
+    active: true, queue: plan.map(x => x.id),
+    nextAt: Date.now() + STARTUP_QUIET_MS, startedAt: Date.now(),
+    lastLoadStartedAt: 0, loadedCount: 0, timer: null,
+    enterReason: enterReason || 'app-entered',
+  };
+  const sleeping = ACCOUNTS.length - visibleIds().length;
+  logEvent('startup-ramp', null,
+    `slow startup: loading nothing for ${Math.round(STARTUP_QUIET_MS / 1000)}s, `
+    + `then ${plan.length} shown account(s) one by one every `
+    + `${Math.round(STARTUP_GAP_MS / 1000)}s; ${sleeping} of ${ACCOUNTS.length} `
+    + `saved account(s) stay sleeping (hidden OFF never load; hidden ON `
+    + `join the approval-agent rotation after startup)`);
+  pushState(); layoutViews();
+  startupRamp.timer = setInterval(processStartupRamp, 1000);
+  if (startupRamp.timer.unref) startupRamp.timer.unref();
+}
+function processStartupRamp() {
+  if (!startupRamp.active || !loggedIn) return;
+  // Hard cap: the ramp always finishes, even if loads misbehave.
+  if (Date.now() - startupRamp.startedAt > 300000) {
+    logEvent('startup-ramp', null, 'startup ramp cap reached — finishing ramp');
+    finishStartupRamp();
+    return;
+  }
+  // Drop queued tiles the owner already opened explicitly / unshown.
+  startupRamp.queue = startupRamp.queue.filter(id =>
+    visibleIds().includes(id) && viewLoadState(id).status === 'sleeping');
+  const loadingCount = visibleIds()
+    .filter(id => viewLoadState(id).status === 'loading').length;
+  const step = engineLogic.startupNextAction({
+    queue: startupRamp.queue, now: Date.now(), nextAt: startupRamp.nextAt,
+    loadingCount, lastLoadStartedAt: startupRamp.lastLoadStartedAt,
+  });
+  if (step.action === 'done') { finishStartupRamp(); return; }
+  if (step.action !== 'load') return;
+  startupRamp.queue = startupRamp.queue.filter(id => id !== step.id);
+  startupRamp.lastLoadStartedAt = Date.now();
+  startupRamp.nextAt = Date.now() + STARTUP_GAP_MS;
+  startupRamp.loadedCount += 1;
+  logEvent('startup-ramp', step.id,
+    `connecting Muse ${step.id} (${startupRamp.loadedCount} of shown, `
+    + `${startupRamp.queue.length} still queued, rest sleeping)`);
+  startLoad(step.id);
+  pushState(); layoutViews();
+}
+function finishStartupRamp() {
+  if (!startupRamp.active) return;
+  const enterReason = startupRamp.enterReason;
+  if (startupRamp.timer) clearInterval(startupRamp.timer);
+  startupRamp.active = false;
+  startupRamp.queue = [];
+  startupSoftUntil = Date.now() + engineLogic.STARTUP_SOFT_MS;
+  logEvent('startup-ramp', null,
+    `slow startup done in ${Math.round((Date.now() - startupRamp.startedAt) / 1000)}s — `
+    + `${liteStats().live} live, ${liteStats().sleeping} sleeping of `
+    + `${ACCOUNTS.length} saved; approval agent + background work starting now, gently`);
+  // Deferred background systems, staggered so finishing the ramp is
+  // not itself a pile-up.
+  // v1.0.86 stagger every background system 10s apart: finishing
+  // the ramp must not itself be the pile-up that hangs the app.
+  const later = (ms, fn) => setTimeout(fn, ms).unref?.();
+  later(10000, () => startTileScanTimer());
+  later(20000, () => startAccountNameTimer());
+  later(30000, () => { startApprovalAgent(); scheduleAutoRotation('startup-ramp-done'); });
+  later(45000, () => ensureHiddenAlwaysAllowViews('startup-ramp-done'));
+  later(60000, () => recoverAllTileViews('enter-app'));
+  later(70000, () => startDiagnosticsTimer());
+  setTimeout(async () => {
+    await ensureFirebaseSession(enterReason || 'app entry');
+    const reasons = [enterReason || 'app-entered'];
+    if (diagVersionChanged) reasons.push(`version change to ${app.getVersion()}`);
+    if (diagState.pending) reasons.push('pending upload');
+    else if (!diagState.lastUploadAt || Date.now() - diagState.lastUploadAt > DIAG_HOURLY_MS) {
+      reasons.push('stale last upload');
+    }
+    logEvent('diagnostics-upload', null,
+      `attempt after startup ramp (${reasons.join(', ')}) — config ${firebaseConfig ? 'yes' : 'no'}, session ${firebaseSession ? 'yes' : 'no'}`);
+    uploadDiagnosticsLog(reasons.join(', '), { force: true });
+    setTimeout(() => { collectRamMetrics('app-entered'); pushState(); }, 5000);
+  }, 10000).unref?.();
+  later(80000, () => startScheduler());
+  later(90000, () => startTierScheduler());
+  later(15000, () => syncTileLoading()); // v1.0.86 missed shown tile, gently
+  pushState(); layoutViews();
+}
+
 function enterApp(enterReason) {
   if (appEntered) return;
   appEntered = true;
@@ -3452,7 +3616,10 @@ function enterApp(enterReason) {
   // background accounts load when first shown.
   try { if (eventCounts.recordLayout(eventStore, app.getVersion(), layout, eventCounts.localDateKey(), null, false)) scheduleEventSave(); } catch {}
   logEvent('app-entered', null,
-    `entered app v${app.getVersion()} FOREGROUND — ${visibleIds().length} tiles shown live, loading staggered 1.8s apart (light startup); ${ACCOUNTS.length - visibleIds().length} accounts load when shown`);
+    `entered app v${app.getVersion()} FOREGROUND — slow staggered startup: `
+    + `loading NOTHING first, then ${visibleIds().length} shown account(s) one by one `
+    + `every ${Math.round(STARTUP_GAP_MS / 1000)}s; `
+    + `${ACCOUNTS.length - visibleIds().length} account(s) stay sleeping`);
   // v1.0.62: companion/mirror server starts BEFORE tile loads so the
   // fixed link answers at once while tiles stagger in.
   startCompanion();
@@ -3471,47 +3638,24 @@ function enterApp(enterReason) {
       if (!companionStatus.listening && !companionRetryTimer) startCompanion();
     }, 15000);
   }
-  syncTileLoading();
-  startTileScanTimer();
-  startAccountNameTimer(); // v1.0.24 name re-scan
-  startApprovalSweepTimer();
+  // v1.0.85 slow staggered startup: NOTHING account-shaped loads
+  // here. The shell + companion (light, no accounts) are up; shown
+  // accounts then connect one by one via the ramp, and every heavy
+  // background system (approval agent, rotation, tiers, tile scan,
+  // diagnostics, scheduler) starts only in finishStartupRamp().
   registerAutoStartEngine('app entered'); // Windows-login autostart, foreground
   startEngineWatchdog(); // foreground watchdog: window never stays hidden
   startTileViewWatchdog(); // v1.0.23 bounds/visibility drift repair
-  ensureHiddenAlwaysAllowViews('enter-app');
-  // Update-restart / first entry: re-assert every shown tile once the
-  // renderer has reported rects, so no tile sits on its placeholder.
-  setTimeout(() => recoverAllTileViews('enter-app'), 1500);
-  startDiagnosticsTimer();
-  // v1.0.23: diagnostics upload on every app entry (login, resume,
-  // update restart), forced past debounce/change-hash; version-change
-  // and stale state are named in the reason.
-  setTimeout(async () => {
-    // v1.0.25: restore Firebase session first (stored encrypted
-    // refresh token), so the entry diagnostics upload can land.
-    await ensureFirebaseSession(enterReason || 'app entry');
-    const reasons = [enterReason || 'app-entered'];
-    if (diagVersionChanged) reasons.push(`version change to ${app.getVersion()}`);
-    if (diagState.pending) reasons.push('pending upload');
-    else if (!diagState.lastUploadAt || Date.now() - diagState.lastUploadAt > DIAG_HOURLY_MS) {
-      reasons.push('stale last upload');
-    }
-    logEvent('diagnostics-upload', null,
-      `attempt on entry (${reasons.join(', ')}) — config ${firebaseConfig ? 'yes' : 'no'}, session ${firebaseSession ? 'yes' : 'no'}`);
-    uploadDiagnosticsLog(reasons.join(', '), { force: true });
-    // RAM snapshot a few seconds in, once tile processes exist.
-    setTimeout(() => { collectRamMetrics('app-entered'); pushState(); }, 5000);
-  }, 0);
-  startScheduler();
-  scheduleAutoRotation('enter-app');
   destroyTray(); // v1.0.83 no tray icon
   startIdleSleepTimer();
-  startTierScheduler();
+  startStartupRamp(enterReason);
   showForegroundWindow(enterReason || 'app entered');
   // Auto-update: also check right after login (debounced; the startup
   // pre-login check usually covers it, this catches long login screens).
   if (Date.now() - lastUpdateCheckStartedAt >= UPDATE_ONLINE_DEBOUNCE_MS) {
-    setTimeout(() => checkUpdates(false, 'after login'), 1500);
+    // v1.0.85: after the slow ramp, never in the startup pile-up.
+    setTimeout(() => checkUpdates(false, 'after login'),
+      STARTUP_QUIET_MS + visibleIds().length * STARTUP_GAP_MS + 30000);
   }
   layoutViews();
   pushState();
@@ -3572,6 +3716,8 @@ function createWindow() {
   engineAutostartLaunch = process.argv.includes(ENGINE_AUTOSTART_ARG);
   win = new BrowserWindow({
     height: 900, width: 1600, show: true, // v1.0.83 foreground always, incl. autostart
+    minimizable: false, // v1.0.85 owner: no minimize — foreground always
+    backgroundColor: '#0b0e13', // v1.0.85 no white flash while shell paints
     webPreferences: { backgroundThrottling: false, contextIsolation: true, nodeIntegration: false, preload: path.join(__dirname, 'preload-ui.js') },
   });
   win.loadFile(shellIndexPath()); // v1.0.22 bundled or cached UI bundle
@@ -3594,7 +3740,7 @@ function createWindow() {
   // release exists, the Update button shows on the login screen.
   // v1.0.13: clear renamed-aside / stale backup leftovers from any
   // failed apply (best-effort; never blocks startup).
-  try {
+  setTimeout(() => { try { // v1.0.86 never sync-delete trees in createWindow
     const installDir = updateEnvHook('MUSE_MULTI_INSTALL_DIR')
       || (app.isPackaged ? path.dirname(app.getPath('exe')) : null);
     if (installDir) {
@@ -3603,6 +3749,7 @@ function createWindow() {
     }
   } catch {}
   try { restoreStagedUpdate(); } catch (e) { logEvent('update', null, `restoreStagedUpdate failed (${(e && e.message) || e}) — entry continues`); }
+  }, 120000).unref?.();
   try { startUpdateChecker(); } catch (e) { logEvent('update', null, `startUpdateChecker failed (${(e && e.message) || e}) — entry continues`); }
   startEventUploadTimer();
   // v1.0.15: one-time update-restart resume. Token is consumed
@@ -3729,7 +3876,7 @@ async function completeLogin(id, session) {
   }
   recordEvent('login_success');
   logEvent('auth-ok', null, `Logged in as ${id}${session ? ' (Firebase)' : ''}`);
-  if (session) await syncProfileOnLogin(); // never blocks entry on failure
+  if (session) syncProfileOnLogin().catch(()=>{}); // v1.0.86 enter first, sync behind
   saveAliasCache();
   sendAuthResult({ ok: true });
   if (wasRelogin && appEntered) {
@@ -4701,6 +4848,7 @@ async function scanAccountName(id, scanId) {
 let accountNameTimer = null;
 function startAccountNameTimer() {
   if (accountNameTimer) return;
+  if (startupRamp.active) return; // v1.0.85 deferred until ramp done
   const ms = Number(process.env.MUSE_MULTI_NAME_SCAN_MS) || 5 * 60 * 1000; // test hook
   accountNameTimer = setInterval(() => {
     if (!loggedIn) return;
@@ -5459,6 +5607,7 @@ async function runTileScan() {
 
 function startTileScanTimer() {
   if (tileScanTimer) return;
+  if (startupRamp.active) return; // v1.0.85 deferred until ramp done
   const firstDelay = Math.min(15000, TILE_SCAN_MS);
   const first = setTimeout(() => { runTileScan(); }, firstDelay);
   if (first.unref) first.unref();
@@ -6142,34 +6291,91 @@ function resetSweepSchedule(from = Date.now()) {
     }
   }
 }
+// v1.0.85 built-in FREE approval agent: this timer IS the agent.
+// It lives inside the software (no external AI, no cost), watches
+// every account continuously and finds approval cards itself —
+// direct in-page detection (preload MutationObserver + 3s scan),
+// the Activity/side-chats sweep below, and the hidden rotation
+// wake — then approves through the normal countdown/click-verify
+// flow. Always-Allow-ON accounts ONLY: approvalAgentPlan never
+// returns an OFF account, and sweepApproval/wakeHiddenAccount
+// re-guard ON-only themselves. OFF accounts get no check, no wake,
+// no click. Dispatch is capped (max 2 concurrent) so the agent can
+// never pile work onto the machine.
+function approvalAgentRows() {
+  return ACCOUNTS.map(acc => ({
+    id: acc.id,
+    alwaysAllow: alwaysAllow.has(acc.id),
+    live: views.has(acc.id),
+    loaded: viewLoadState(acc.id).status === 'loaded',
+    hidden: isHiddenAccount(acc.id) && !liteAwakeHidden.has(acc.id),
+    busy: accountBusy(acc.id) || liteAwakeHidden.has(acc.id),
+    countdown: pendingCountdowns.has(acc.id),
+    needsAllow: !!acc.needsAllow,
+    dueAt: isHiddenAccount(acc.id)
+      ? (liteWakeNextAt[acc.id] || 0) : (sweepNextAt[acc.id] || 0),
+  }));
+}
+function approvalAgentStatusPayload() {
+  return {
+    ...engineLogic.approvalAgentStatus(approvalAgentRows(),
+      { paused: autoApprovePaused, sweepEnabled: approvalSweep }),
+    startedAt: approvalAgent.startedAt || null,
+    lastTickAt: approvalAgent.lastTickAt || null,
+    checks: approvalAgent.checks, dispatched: approvalAgent.dispatched,
+    startupRampActive: startupRamp.active,
+  };
+}
+function startApprovalAgent() { startApprovalSweepTimer(); }
 function startApprovalSweepTimer() {
-  if (sweepTimer) return;
+  if (sweepTimer || startupRamp.active) return; // v1.0.85 after ramp
   resetSweepSchedule();
   hiddenRotationNextAt = Date.now() + 15000;
+  if (!approvalAgent.startedAt) {
+    approvalAgent.startedAt = Date.now();
+    const st = approvalAgentStatusPayload();
+    logEvent('approval-agent', null,
+      `built-in approval agent ON (free, inside this app, no external AI): `
+      + `watching ${st.watching} Always-Allow-ON account(s), `
+      + `${st.offNeverChecked} OFF account(s) never checked/woken/clicked`);
+  }
   const tick = () => {
-    if (!loggedIn) return;
+    if (!loggedIn || startupRamp.active) return;
     const now = Date.now();
-    // v1.0.27 Lite rotation runs even when the periodic sweep toggle
-    // is OFF: the wake itself is the hidden account's direct-detection
-    // check (load + tile-scan); only the navigating sweep places are
-    // gated by the toggle (inside wakeHiddenAccount).
-    ensureHiddenAlwaysAllowViews('sweep-timer');
-    if (!approvalSweep) return;
+    approvalAgent.lastTickAt = now;
+    approvalAgent.checks += 1;
+    // Seed first due times so a fresh live tile is not swept at once.
     for (const acc of ACCOUNTS) {
-      // v1.0.64: every LIVE Always-Allow view sweeps on schedule —
-      // shown, tray-hidden, minimized, web-leased or tier-awake.
-      // Rotation-wake views are swept by their wake, never twice.
-      if (!alwaysAllow.has(acc.id) || !views.has(acc.id)) continue;
-      if (liteAwakeHidden.has(acc.id)) continue;
-      if (viewLoadState(acc.id).status !== 'loaded') continue;
-      if (!sweepNextAt[acc.id]) {
+      if (alwaysAllow.has(acc.id) && views.has(acc.id)
+          && !isHiddenAccount(acc.id) && !sweepNextAt[acc.id]) {
         sweepNextAt[acc.id] = now + sweepIntervalMs();
-        continue;
       }
-      if (now >= sweepNextAt[acc.id]) {
-        sweepNextAt[acc.id] = now + sweepIntervalMs();
-        sweepApproval(acc.id, 'periodic');
+    }
+    // every LIVE Always-Allow view sweeps on schedule via the agent plan
+    const running = sweepInProgress.size + huntInProgress.size
+      + [...liteAwakeHidden].filter(id => views.has(id)).length;
+    const plan = engineLogic.approvalAgentPlan(approvalAgentRows(), {
+      now, paused: autoApprovePaused, sweepEnabled: approvalSweep,
+      maxConcurrent: 2, runningCount: running,
+    });
+    for (const step of plan) {
+      approvalAgent.dispatched += 1;
+      logEvent('approval-agent', step.id,
+        `agent found work: ${step.action} for Muse ${step.id} (Always Allow ON)`);
+      if (step.action === 'wake-hidden') {
+        // Rotation wake: load + direct detection + sweep + history
+        // read, then sleep. ensureHidden re-checks slots/dues/ON.
+        ensureHiddenAlwaysAllowViews('approval-agent');
+      } else {
+        sweepNextAt[step.id] = now + sweepIntervalMs();
+        sweepApproval(step.id,
+          step.action === 'approve-flagged' ? 'approval-agent-flagged' : 'periodic');
       }
+    }
+    // Rotation also runs when the plan is empty but a hidden ON
+    // account became due between ticks (dues move as wakes finish).
+    if (!plan.some(x => x.action === 'wake-hidden')) {
+      ensureHiddenAlwaysAllowViews('approval-agent');
     }
   };
   sweepTimer = setInterval(tick, Math.max(250, Math.min(5000, sweepIntervalMs() / 4)));
@@ -6915,6 +7121,7 @@ async function uploadDiagnosticsLog(reason, opts) {
 
 function startDiagnosticsTimer() {
   if (diagHourlyTimer) return;
+  if (startupRamp.active) return; // v1.0.85 deferred until ramp done
   diagHourlyTimer = setInterval(() => {
     // Persisted last-upload survives restarts: stale/pending/version
     // uploads force through; otherwise the normal change-only check.
@@ -7659,7 +7866,10 @@ function flushOfflineQueue(id) {
   }
   if (pending.length) saveState();
 }
+let schedulerStarted = false;
 function startScheduler() {
+  if (schedulerStarted || startupRamp.active) return; // v1.0.85 deferred
+  schedulerStarted = true;
   setInterval(() => {
     const now = Date.now();
     let changed = false;
@@ -8105,7 +8315,7 @@ function startUpdateChecker() {
   // are automatic too (10s grace countdown, Cancel postpones).
   if (updateCheckerStarted) return;
   updateCheckerStarted = true;
-  setTimeout(() => checkUpdates(false, 'app start (before login)'), 1000);
+  setTimeout(() => checkUpdates(false, 'app start (before login)'), 30000); // v1.0.86 shell paints first
   // v1.0.53: every 5 min (was 30 min in v1.0.17, 6h before that).
   updateCheckTimer = setInterval(() => checkUpdates(false, 'periodic 5 min'), UPDATE_CHECK_INTERVAL_MS);
   // Network-online: poll net.isOnline(); an offline -> online
@@ -8259,7 +8469,8 @@ async function applyStagedUpdate(version, stagingRoot, installDir, opts) {
 // running, from where. Multiple installs (Program Files + portable +
 // per-user) confused every update diagnosis on 2026-12-14 — show it
 // plainly, with a warning for the known bad locations.
-function installInfo() {
+let installInfoCache=null;
+function installInfo() { if (installInfoCache) return installInfoCache; // v1.0.86 no probe write per push
   const exePath = app.getPath('exe');
   const dir = currentInstallDir();
   const lower = String(dir).toLowerCase();
@@ -8269,11 +8480,12 @@ function installInfo() {
   } else if (lower.includes('portable') || lower.includes('\\downloads\\')) {
     warning = 'This looks like a portable/extracted copy. The NSIS update installs the per-user copy; afterwards delete this portable folder so only one Muse Multi remains.';
   }
-  return {
+  installInfoCache = {
     exePath, installDir: dir, packaged: app.isPackaged,
     version: app.getVersion(), warning,
     writable: updater.isInstallDirWritable(dir).ok,
   };
+  return installInfoCache;
 }
 
 // v1.0.79: force-exit every app process for the NSIS install. The
@@ -9530,7 +9742,7 @@ async function extractHistoryInner(id, { wake = false, source = 'timer', recentF
 // idle traffic and RAM stay flat. Full history is fetched per-thread on
 // open, not in every state poll.
 async function refreshMirrorHistory() {
-  if (!loggedIn || companionTestMode || !companionServer || !companionStatus.listening) return;
+  if (!loggedIn || startupRamp.active || companionTestMode || !companionServer || !companionStatus.listening) return; // v1.0.86
   const paired = companionServer.mirror && companionServer.mirror.pairedDevices
     ? companionServer.mirror.pairedDevices().length : 0;
   if (!paired) return;
@@ -9554,7 +9766,7 @@ async function refreshMirrorHistory() {
 // without an extraction attempt. Sleeping tiles are not woken for a
 // poll (tray/RAM caps); they stay honestly tile-asleep, thread fetch wakes.
 async function refreshMirrorHistoryForStateFetch() {
-  if (!loggedIn || companionTestMode) return;
+  if (!loggedIn || startupRamp.active || companionTestMode) return; // v1.0.86
   const jobs = [];
   for (const acc of ACCOUNTS) {
     if (!views.has(acc.id) || viewLoadState(acc.id).status !== 'loaded') continue;
@@ -9949,7 +10161,7 @@ onApp('set-layout', (_e, n) => {
   try { if (eventCounts.recordLayout(eventStore, app.getVersion(), layout)) scheduleEventSave(); } catch {}
   if (layout === 1 && !wasFullscreen) recordEvent('fullscreen_enter', focusedId);
   if (layout !== 1 && wasFullscreen) recordEvent('fullscreen_exit', focusedId);
-  saveState(); syncTileLoading(); layoutViews();
+  saveState(); syncTileLoading({ explicit: true }); layoutViews();
   setTimeout(() => recoverAllTileViews('layout-change'), 300); // v1.0.23
 });
 onApp('toggle-event-recording', (_e, value) => {
@@ -10058,7 +10270,7 @@ onApp('focus-account', (_e, id) => {
       saveState();
     }
   }
-  syncTileLoading(); // wake it if it was sleeping (v1.0.6)
+  syncTileLoading({ explicit: true }); // owner clicked: wake it now (v1.0.85 explicit)
   layoutViews();
   clearAllow(id);
   if (win) win.webContents.send('allow-cleared', id);
