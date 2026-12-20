@@ -122,7 +122,7 @@ function matchesKind(el, kind) {
   for (const v of textsOf(el)) {
     const t = (v || '').trim().replace(/\s+/g, ' ').toLowerCase();
     if (kind === 'review') {
-      if (t === 'review') return t; // exact — "Review" is a common word
+      if (/^(review|review request|review approval|review this request|review the request)$/.test(t.replace(/[.!]+$/, ''))) return t; // v1.0.88 exact-ish variants, approval context required above
     } else if (isApprovalLabel(t)) {
       return t;
     }
@@ -219,7 +219,7 @@ function collectIndicatorLabels(root, out) {
       // The known approval card itself is allow-detected's job, and an
       // Always-allow toggle is part of that card — neither is an
       // "outside the card" indicator.
-      if (low === 'review' || isApprovalLabel(low)) continue;
+      if (/^(review|review request|review approval|review this request|review the request)$/.test(low) || isApprovalLabel(low)) continue; // v1.0.88
       if (/^always (allow|approve)/.test(low)) continue;
       const label = t.slice(0, 60);
       if (!out.includes(label)) out.push(label);

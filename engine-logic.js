@@ -1,4 +1,4 @@
-// Muse Multi v1.0.77 — pure engine decisions (no Electron deps), so
+// Muse Multi v1.0.88 — pure engine decisions (no Electron deps), so
 // tier starvation / live-cap admission / All-Auto-Approve tier
 // preservation / command dedupe scoping are unit-testable inertly.
 // Live-cap numbers are coherent everywhere: shown 5 + hidden 2 = 7
@@ -194,19 +194,34 @@ function approvalAgentPlan(rows, opts) {
   if (!room) return [];
   const candidates = (Array.isArray(rows) ? rows : [])
     .filter(r => r && r.alwaysAllow) // OFF: never, no exceptions
-    .filter(r => !r.busy && !r.countdown)
+    .filter(r => !r.countdown)
     .map(r => {
       const due = now >= (Number(r.dueAt) || 0);
-      if (r.needsAllow && r.live && r.loaded) {
+      // v1.0.88: history extraction alone must not starve approval.
+      // A flagged card / direct probe is read-or-click-in-place and
+      // preempts history (extraction yields at its checkpoints);
+      // navigation work (sweep/wake) still waits for a free tile.
+      const historyOnly = !!r.busy && !!r.historyOnlyBusy;
+      if (r.needsAllow && r.live && r.loaded && (!r.busy || historyOnly)) {
         return { id: r.id, action: 'approve-flagged', prio: 0, dueAt: Number(r.dueAt) || 0 };
       }
+      if (r.busy && !historyOnly) return null;
+      // v1.0.88 direct main-process probe: do not depend solely on
+      // the preload scan flagging the card. Live loaded ON tiles are
+      // probed on their own short cadence (probeDueAt).
+      if (r.live && r.loaded && !r.hidden
+          && now >= (Number(r.probeDueAt) || 0)) {
+        return { id: r.id, action: 'probe-live', prio: 1,
+          dueAt: Number(r.probeDueAt) || 0 };
+      }
+      if (r.busy) return null; // sweep/wake need a fully free tile
       if (!due) return null;
       if (r.live && r.loaded && !r.hidden) {
         return o.sweepEnabled === false ? null
-          : { id: r.id, action: 'sweep-live', prio: 1, dueAt: Number(r.dueAt) || 0 };
+          : { id: r.id, action: 'sweep-live', prio: 2, dueAt: Number(r.dueAt) || 0 };
       }
       if (r.hidden && !r.live) {
-        return { id: r.id, action: 'wake-hidden', prio: 2, dueAt: Number(r.dueAt) || 0 };
+        return { id: r.id, action: 'wake-hidden', prio: 3, dueAt: Number(r.dueAt) || 0 };
       }
       return null;
     })
@@ -214,6 +229,77 @@ function approvalAgentPlan(rows, opts) {
     .sort((a, b) => a.prio - b.prio || a.dueAt - b.dueAt || a.id - b.id);
   return candidates.slice(0, room)
     .map(({ id, action }) => ({ id, action }));
+}
+
+// ---------------------------------------------------------------- v1.0.88
+// Approval reliability (MD 02 pending live, Always Allow ON): a sweep
+// that never actually ran must not earn a full interval, a leaked
+// navigation lock must not block approval forever, and label matching
+// stays strict (never a long chat label, never lone Allow w/o context
+// — context is checked by the DOM matchers, labels are decided here).
+const NAV_LOCK_STALE_MS = 180000; // > sweep 90s+return 20s, hunt 45+20+20
+const SWEEP_RETRY_MS = 15000; // skipped/aborted sweep retries soon
+const SWEEP_PENDING_RETRY_MS = 60000; // ran, pending left unapproved
+const PROBE_INTERVAL_MS = 20000; // direct main-process card probe
+
+function navLockStale(lock, now, staleMs) {
+  if (!lock || !(Number(lock.since) > 0)) return false;
+  const limit = Number(staleMs) > 0 ? Number(staleMs) : NAV_LOCK_STALE_MS;
+  return (Number(now) || Date.now()) - Number(lock.since) > limit;
+}
+
+// outcome: 'completed' (full pass done) earns the full interval;
+// 'pending' (ran, approval left unapproved) retries in 60s; anything
+// else (skipped guard, typing, bad page, abort, timeout, lock) is a
+// sweep that did not complete a pass and retries in ~15s. Never
+// longer than the configured interval itself.
+function sweepRetryDelayMs(outcome, intervalMs) {
+  const interval = Number(intervalMs) > 0 ? Number(intervalMs) : 120000;
+  if (outcome === 'completed') return interval;
+  if (outcome === 'pending') return Math.min(SWEEP_PENDING_RETRY_MS, interval);
+  return Math.min(SWEEP_RETRY_MS, interval);
+}
+
+// Short approval labels only: "Allow", "Allow once", "Approve
+// request", "Always allow", "Approve for this task". Long labels and
+// mid-sentence allow/approve never match (keep in sync with the DOM
+// copies in main.js / preload-allow.js).
+function isApprovalLabel(s) {
+  const t = String(s || '').trim().replace(/\s+/g, ' ').toLowerCase();
+  if (!t || t.length > 32) return false;
+  const core = t.replace(/^[\s\S]*?(?=(?:always )?(?:allow|approve)(?: |$))/,
+    (m) => (/^[a-z]/.test(m) ? m : ''));
+  if (core !== t && /^[a-z]/.test(t)) return false;
+  const bare = core.replace(/[.!]+$/, '');
+  if (/[,;:!?]/.test(bare)) return false;
+  if (bare.split(' ').length > 5) return false;
+  return /^(always )?(allow|approve)( |$)/.test(bare);
+}
+
+// Review variants, exact-ish only: "Review", "Review request",
+// "Review approval", "Review this request". Never "Review the long
+// document about ..." chat labels.
+function isReviewLabel(s) {
+  const t = String(s || '').trim().replace(/\s+/g, ' ').toLowerCase()
+    .replace(/[.!]+$/, '');
+  return /^(review|review request|review approval|review this request|review the request)$/.test(t);
+}
+
+const ROW_EXCLUDE = /invite|settings|preferences|sign out|log out|\bfeed\b|\bideas\b|library|profile|new chat|new message|\bsearch\b|\bmenu\b|more options|\bgrid\b|apps\b|\bback\b|\bclose\b|\bdone\b|\bcancel\b|\bdecline\b|\bdeny\b|dismiss/i;
+// Is this row a plausible pending entry to OPEN (never to approve —
+// approval still requires a real card + context after opening)?
+// Marker rows always qualify; on a VERIFIED approval/activity page a
+// plain task-title row qualifies too; in the chats list an unread /
+// badge row qualifies. Nav/invite/settings/etc never qualify.
+function plausiblePendingRow(text, opts) {
+  const o = opts || {};
+  const t = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!t || t.length > 320) return false;
+  if (ROW_EXCLUDE.test(t)) return false;
+  if (/needs approval|needs review|pending approval|awaiting approval|approval needed|review needed|\bpending\b/i.test(t)) return true;
+  if (o.badge || o.unread) return t.length >= 3;
+  if (o.verifiedPage) return t.length >= 8;
+  return false;
 }
 
 function approvalAgentStatus(rows, opts) {
@@ -239,4 +325,7 @@ module.exports = {
   STARTUP_QUIET_MS, STARTUP_GAP_MS, STARTUP_MAX_LOADING,
   STARTUP_LOAD_STUCK_MS, STARTUP_SOFT_MS, startupPlan, startupNextAction,
   approvalAgentPlan, approvalAgentStatus,
+  NAV_LOCK_STALE_MS, SWEEP_RETRY_MS, SWEEP_PENDING_RETRY_MS,
+  PROBE_INTERVAL_MS, navLockStale, sweepRetryDelayMs,
+  isApprovalLabel, isReviewLabel, plausiblePendingRow,
 };

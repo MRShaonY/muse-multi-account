@@ -1,5 +1,5 @@
 'use strict';
-// v1.0.86 foreground history: shown tiles always visible under
+// v1.0.87 foreground history: shown tiles always visible under
 // foreground-always, so tile-visible blocked recent-chat open and
 // history never loaded (live v83 diag). Explicit web thread open
 // may navigate zero-block home tile foreground; guards preserved.
@@ -14,9 +14,9 @@ async function t(n,f){try{await f();pass++;console.log('ok',n);}catch(e){fail++;
 const src=f=>fs.readFileSync(path.join(__dirname,'..',f),'utf8');
 (async()=>{
   const main=src('main.js');
-  await t('version 1.0.86 + android 1086',async()=>{
-    assert.strictEqual(require('../package.json').version,'1.0.86');
-    assert.ok(src('android/app/build.gradle').includes('versionCode 1086'));
+  await t('version 1.0.86 + android 1087',async()=>{
+    assert.strictEqual(require('../package.json').version,'1.0.88');
+    assert.ok(src('android/app/build.gradle').includes('versionCode 1088'));
   });
   const home={path:'/',messages:[],messageBlocks:0,hasComposer:true};
   await t('foreground explicit home allowed',async()=>{
@@ -58,9 +58,9 @@ const src=f=>fs.readFileSync(path.join(__dirname,'..',f),'utf8');
     assert.ok(src('companion.js').includes("'foreground-home','foreground-other'"));
   });
   await t('update zip-first asset names 1.0.86',async()=>{
-    const u=updater.assetUrls('1.0.86');
-    assert.strictEqual(u.zipAsset.name,'Muse-Multi-Setup-1.0.86.zip');
-    assert.strictEqual(u.exeAsset.name,'Muse-Multi-Installer-1.0.86.exe');
+    const u=updater.assetUrls('1.0.88');
+    assert.strictEqual(u.zipAsset.name,'Muse-Multi-Setup-1.0.88.zip');
+    assert.strictEqual(u.exeAsset.name,'Muse-Multi-Installer-1.0.88.exe');
   });
   await t('auto-login 1.0.83->1.0.86 no password, same asks',async()=>{
     const fn=authEntry.decideEntry||authEntry.entryDecision||Object.values(authEntry).find(v=>typeof v==='function');

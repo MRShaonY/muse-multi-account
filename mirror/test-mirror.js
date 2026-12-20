@@ -184,6 +184,7 @@ const listen = srv => new Promise(r => srv.listening ? r() : srv.once('listening
     ok('draft is per-thread (other thread empty)', r.els.msg.value === '');
     r.sandbox.selectProfile('sample-1', true);
     ok('draft restored per-thread', r.els.msg.value === 'draft for one');
+    r.sandbox.showTab('controls'); // v1.0.87 tab-scoped render paints on switch
     ok('controls separate from chat (aa only in controls pane)',
       r.els.controlsList.innerHTML.includes('data-aa') && !r.els.messages.innerHTML.includes('data-aa')
       && page34.includes('tabControls') && page34.includes('controlsPane'));

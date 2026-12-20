@@ -325,12 +325,12 @@ function backToList(){document.body.classList.remove('chat-open');showTab('chats
 // v1.0.49: listing = inventory (wakes zero views); opening a chat takes
 // a host lease (wakes ONE shared view); back/switch/unpair releases it
 // (last client draft-safe-sleeps on the host). No Muse login here.
-function loadInventory(){return api('/api/mirror/inventory').then(function(j){
+function loadInventory(){return api('/api/mirror/inventory','GET',null,null,8000).then(function(j){
  if(j&&!j.error){inventoryInfo=j;if(lastState)renderList(lastState);}return j;}).catch(function(){});}
 function openLease(pid){if(openLeaseProfile===pid)return Promise.resolve();
  var prev=openLeaseProfile;openLeaseProfile=pid;
  var chain=(prev&&openSet.indexOf(prev)<0)?api('/api/mirror/close','POST',{profileId:prev}).catch(function(){}):Promise.resolve();
- return chain.then(function(){return api('/api/mirror/open','POST',{profileId:pid});})
+ return chain.then(function(){return api('/api/mirror/open','POST',{profileId:pid},null,60000);})
  .then(function(j){if(j&&(j._status===429||j._status===503)){
    document.getElementById('conn').textContent=j._status===429?t('budgetFull'):(j.error||t('offline'));
    if(openLeaseProfile===pid)openLeaseProfile='';}
@@ -359,7 +359,7 @@ function addAccountMirror(count){if(addBusy)return;var name='';
  .finally(function(){addBusy=false;
   ['addOneBtn','addTenBtn'].forEach(function(id){var b=document.getElementById(id);if(b)b.disabled=false;});});}
 function openSelected(){if(!openSet.length)return;var first=openSet[0];
- Promise.all(openSet.map(function(pid){return api('/api/mirror/open','POST',{profileId:pid}).catch(function(){});}))
+ Promise.all(openSet.map(function(pid){return api('/api/mirror/open','POST',{profileId:pid},null,60000).catch(function(){});}))
  .then(function(rs){var full=rs.some(function(j){return j&&j._status===429;});
   if(full)document.getElementById('conn').textContent=t('budgetFull');
   openLeaseProfile=first;selectProfile(first,true);stateHash='';loadInventory();refresh();});}
@@ -382,7 +382,8 @@ function showTab(tab,keepChat){activeTab=tab;
  document.getElementById('chatPane').style.display=tab==='chats'?'':'none';
  document.getElementById('controlsPane').style.display=tab==='controls'?'':'none';
  document.body.classList.toggle('controls-open',tab==='controls');
- if(tab==='controls'&&!keepChat)document.body.classList.remove('chat-open');}
+ if(tab==='controls'&&!keepChat)document.body.classList.remove('chat-open');
+ if(lastState)render(lastState); /* v1.0.87 tab-scoped render: paint on switch */}
 function onSearch(v){searchQuery=String(v||'').toLowerCase();if(lastState)renderList(lastState);}
 function onDraftInput(){if(!selectedProfile)return;
  drafts[selectedProfile]=document.getElementById('msg').value;saveDrafts();}
@@ -433,12 +434,16 @@ function fmtTime(ts){if(!ts)return '';var d=new Date(ts),nowD=new Date();
  if(d.toDateString()===nowD.toDateString())return hm;
  return d.toLocaleDateString([],{day:'numeric',month:'short'})+' '+hm;}
 function fmtClock(ts){if(!ts)return '';return new Date(ts).toLocaleTimeString([],{hour:'numeric',minute:'2-digit',second:'2-digit'});}
-function api(p,m,b,extraHeaders){var h={'x-mirror-session':S,'content-type':'application/json'};
+function api(p,m,b,extraHeaders,timeoutMs){var h={'x-mirror-session':S,'content-type':'application/json'};
  if(extraHeaders)for(var k in extraHeaders)h[k]=extraHeaders[k];
- // v1.0.76: bounded fetch — a hung laptop/tunnel must surface as
- // offline, never spin a poll/frame forever. 30s covers host sends.
+ // v1.0.87 per-endpoint bounded fetch: state/inventory/frame polls
+ // fail FAST (8s) so one slow response cannot pile up behind the
+ // 3s poll; wake/thread/command get the long budget their host
+ // work really takes (45s tile load + extraction hunt). One flat
+ // 30s did both jobs badly: polls queued 10-deep and explicit
+ // opens aborted mid-wake, both surfacing as 'Server unreachable'.
  var ctrl=(typeof AbortController!=='undefined')?new AbortController():null;
- var timer=ctrl?setTimeout(function(){try{ctrl.abort();}catch(e){}},30000):null;
+ var timer=ctrl?setTimeout(function(){try{ctrl.abort();}catch(e){}},timeoutMs||30000):null;
  return fetch(p,{method:m||'GET',headers:h,body:b?JSON.stringify(b):undefined,
    signal:ctrl?ctrl.signal:undefined})
  .then(function(r){return r.json().then(function(j){j._status=r.status;return j;});})
@@ -489,13 +494,24 @@ function showOffline(){document.getElementById('conn').textContent=t('offline');
  var n=outbox.filter(function(o){return o.status==='pending';}).length;
  document.getElementById('pendingNote').textContent=n?(n+' message(s) pending — resend keeps the same ID, no duplicate.'):'';}
 function hideOffline(){document.getElementById('offlineBox').style.display='none';}
-function retryNow(){hideOffline();resendPending();refresh();}
+function retryNow(){hideOffline();refreshFails=1;resendPending();refresh();}
 window.addEventListener('online',retryNow);
-function refresh(){api('/api/mirror/state','GET',null,stateHash?{'x-state-hash':stateHash}:null)
- .then(function(s){if(s._status===401){showLoginAgain(s.error);return;}if(s.error){document.getElementById('conn').textContent=s.error;return;}
+var refreshBusy=false,refreshFails=0; // v1.0.87 poll guard + offline hysteresis
+function refresh(){if(refreshBusy)return; /* never pile polls behind a slow host */
+ refreshBusy=true;
+ api('/api/mirror/state','GET',null,stateHash?{'x-state-hash':stateHash}:null,8000)
+ .then(function(s){refreshBusy=false;
+  if(s._status===401){showLoginAgain(s.error);return;}if(s.error){document.getElementById('conn').textContent=s.error;return;}
+  refreshFails=0;
   hideOffline();document.getElementById('conn').textContent=t('connected')+(s.version?' \u00b7 v'+s.version:'')+(s.update&&s.update.message?' \u00b7 '+s.update.message:'')+(s.testMode?' — TEST MODE (sample profiles)':'');
   if(s.notModified)return; /* idle poll: tiny response, nothing changed */
-  if(s.stateHash)stateHash=s.stateHash;render(s);}).catch(showOffline);}
+  if(s.stateHash)stateHash=s.stateHash;render(s);})
+ .catch(function(){refreshBusy=false;refreshFails++;
+  /* One transient tunnel/host hiccup must not flash the big
+     'Server unreachable' box over a working page: only the 2nd
+     consecutive failure (or no state yet) shows it. */
+  if(refreshFails>=2||!lastState)showOffline();
+  else document.getElementById('conn').textContent=t('offline');});}
 function reasonText(a){var r=(a&&a.historyReason)||'history-not-loaded';
  return r==='needs-login'||r==='logged-out'?t('reasonNeedsLogin'):r==='tile-asleep'?t('reasonTileAsleep')
  :r==='extraction-empty'||r==='tile-failed'?t('reasonExtraction'):t('reasonNotLoaded');}
@@ -504,7 +520,7 @@ function reasonText(a){var r=(a&&a.historyReason)||'history-not-loaded';
 // after the laptop host ack, never optimistically.
 function loadThread(pid,markSeen,silent){if(silent&&threadSyncing)return;threadSyncing=true;
  if(lastState&&pid===selectedProfile)renderChat(lastState);
- api('/api/mirror/thread?profileId='+encodeURIComponent(pid))
+ api('/api/mirror/thread?profileId='+encodeURIComponent(pid),'GET',null,null,95000)
  .then(function(j){threadSyncing=false;
   if(j.error){threadError[pid]=j.error;
    if(lastState&&pid===selectedProfile)renderChat(lastState);return;}
@@ -515,7 +531,10 @@ function loadThread(pid,markSeen,silent){if(silent&&threadSyncing)return;threadS
   if(lastState&&(changed||pid===selectedProfile))renderChat(lastState);
   if(markSeen)api('/api/mirror/seen','POST',{profileId:pid})
    .then(function(ack){if(ack&&ack.ok){stateHash='';refresh();}}).catch(function(){});
- }).catch(function(){threadSyncing=false;threadError[pid]='offline';
+ }).catch(function(){threadSyncing=false;
+  /* v1.0.87 a silent live-sync failure over a cached chat is not
+     an error banner; explicit opens still surface it. */
+  if(!(silent&&threadCache[pid]&&(threadCache[pid].messages||[]).length))threadError[pid]='offline';
   if(lastState&&pid===selectedProfile)renderChat(lastState);});}
 function refreshThread(){if(selectedProfile)loadThread(selectedProfile,true);}
 // v1.0.43 Android self-update: bridge exists only inside the APK.
@@ -523,7 +542,21 @@ function checkAppUpdate(){var n=document.getElementById('updateNote');
  if(window.MuseMultiAndroid&&window.MuseMultiAndroid.checkForUpdate){
   if(n)n.textContent=t('updateChecking');window.MuseMultiAndroid.checkForUpdate();}
  else if(n)n.textContent=t('updateInAppOnly');}
-function render(s){lastState=s;renderAccounts(s);renderList(s);renderChat(s);renderControls(s);}
+function render(s){lastState=s;
+ /* v1.0.87 render only the visible tab: rebuilding all four panes
+    (incl. Controls diag DOM for every account) on every changed
+    3s poll janked phones and delayed the next poll. showTab()
+    re-renders on switch, so nothing goes stale. */
+ if(activeTab==='accounts')renderAccounts(s);
+ else if(activeTab==='controls')renderControls(s);
+ else{renderList(s);renderChat(s);}}
+function renderOpenStrip(s){var strip=document.getElementById('openStrip');if(!strip)return;
+ strip.innerHTML=openSet.map(function(pid){
+  var a=(s.accounts||[]).find(function(x){return profileIdOf(x)===pid;});
+  return '<button class="small '+(pid===selectedProfile?'':'ghost')+'" data-strip="'+escHtml(pid)+'">'
+   +escHtml(a?a.name:pid)+'</button>';}).join('');
+ strip.querySelectorAll('[data-strip]').forEach(function(el){el.onclick=function(){
+  selectProfile(el.getAttribute('data-strip'),true);};});}
 function renderAccounts(s){if(!s)return;var g=document.getElementById('accGrid');if(!g)return;
  var inv=inventoryInfo,eng=s.engine||{};
  var saved=inv?inv.saved:(eng.saved||(s.accounts||[]).length);
@@ -554,13 +587,7 @@ function renderAccounts(s){if(!s)return;var g=document.getElementById('accGrid')
  g.querySelectorAll('[data-aa-card]').forEach(function(el){el.onclick=function(){
   var a=(lastState.accounts||[]).find(function(x){return profileIdOf(x)===el.getAttribute('data-aa-card');});
   if(a)controlCmd('always-allow',a,{value:!a.alwaysAllow});};});
- var strip=document.getElementById('openStrip');
- if(strip){strip.innerHTML=openSet.map(function(pid){
-   var a=(s.accounts||[]).find(function(x){return profileIdOf(x)===pid;});
-   return '<button class="small '+(pid===selectedProfile?'':'ghost')+'" data-strip="'+escHtml(pid)+'">'
-    +escHtml(a?a.name:pid)+'</button>';}).join('');
-  strip.querySelectorAll('[data-strip]').forEach(function(el){el.onclick=function(){
-   selectProfile(el.getAttribute('data-strip'),true);};});}}
+ renderOpenStrip(s);}
 function renderList(s){var g=document.getElementById('chatList');var html='';var matched=0;
  var inv=inventoryInfo,eng=s.engine||{};
  var saved=inv?inv.saved:(eng.saved||(s.accounts||[]).length);
@@ -598,6 +625,7 @@ function renderChat(s){var a=selectedAccount();var title=document.getElementById
   msgEl.disabled=true;document.getElementById('commentBtn').disabled=true;
   var mic0=document.getElementById('micBtn');if(mic0)mic0.disabled=true;
   var b0=document.getElementById('sendBtn');b0.disabled=true;b0.textContent=t('selectAccount');return;}
+ renderOpenStrip(s);
  title.textContent=a.name;
  if(av){av.textContent=(a.name||'?').slice(0,1).toUpperCase();av.style.background=safeColor(a.color);}
  var syncTxt=threadSyncing?t('syncing'):(threadSyncedAt[selectedProfile]?t('liveSync')+' · '+t('updated')+' '+fmtClock(threadSyncedAt[selectedProfile]):t('liveSync'));
@@ -730,14 +758,14 @@ function aaAllWeb(v){var first=(lastState&&lastState.accounts||[])[0];
 function controlCmd(type,a,payload){var pid=profileIdOf(a);pendingControls[pid]=true;
  if(lastState)renderControls(lastState);
  var c={id:uuid(),type:type,accountId:a.id,payload:payload||{},createdAt:new Date().toISOString()};
- return api('/api/mirror/command','POST',c).then(function(j){
+ return api('/api/mirror/command','POST',c,null,90000).then(function(j){
   delete pendingControls[pid];hideOffline();stateHash='';refresh();return j;})
  .catch(function(){delete pendingControls[pid];showOffline();
   if(lastState)renderControls(lastState);});}
 // Messages: pending (offline/queued) -> host-confirmed (receipt) -> done.
 function deliverOutbox(o){var a=(lastState&&lastState.accounts||[]).find(function(x){return profileIdOf(x)===o.profileId;});
  var c={id:o.id,type:o.type,accountId:a?a.id:o.accountId,payload:{text:o.text},createdAt:o.at};
- return api('/api/mirror/command','POST',c).then(function(j){
+ return api('/api/mirror/command','POST',c,null,90000).then(function(j){
   if(j.error){o.status='error';}
   else{o.status='host-confirmed';o.receiptId=j.receiptId;
    o.status=j.status==='done'?'done':'error';
@@ -783,7 +811,7 @@ function openRemoteLogin(pid){if(!pid)return;remotePid=pid;
   remoteTimer=setInterval(remoteFrame,900);
  }).catch(function(){remoteStatus(t('offline'));});}
 function remoteFrame(){if(!remotePid||remoteBusy)return;remoteBusy=true;
- api('/api/mirror/remote-login/frame','POST',{profileId:remotePid}).then(function(j){
+ api('/api/mirror/remote-login/frame','POST',{profileId:remotePid},null,8000).then(function(j){
   remoteBusy=false;
   if(j._status===429)return;
   if(j.error){remoteStatus(j._status===409?t('remoteExpired'):j.error);return;}
@@ -1547,9 +1575,22 @@ function createMirror(actions, version, opts = {}) {
   // v1.0.43: state FETCH re-extracts first (host throttles per profile,
   // ~2s; live shared tiles only, never wakes sleeping tiles for a poll)
   // so a cached-empty snapshot is never served without an attempt.
+  // v1.0.87 state poll NEVER waits on extraction. Awaiting it made
+  // every 20s-gate expiry hold /api/mirror/state for the slowest
+  // tile's retry chain (activate 0.9s + reads + 1.5s retry, x live
+  // tiles / 2 slots, 8s exec caps) — polls queued behind it, hit
+  // the client/tunnel timeout and flashed 'Server unreachable'
+  // while the laptop was fine. Serve the cached snapshot at once;
+  // extraction runs coalesced in the background and the NEXT poll
+  // (3s) carries it. History freshness is unchanged in practice:
+  // the 15s timer + thread opens still extract.
+  let refreshInFlight = null;
   async function sanitizedStateFresh(sess) {
-    if (!testMode && typeof actions.refreshState === 'function') {
-      try { await actions.refreshState(); } catch {}
+    if (!testMode && typeof actions.refreshState === 'function' && !refreshInFlight) {
+      refreshInFlight = Promise.resolve()
+        .then(() => actions.refreshState())
+        .catch(() => {})
+        .finally(() => { refreshInFlight = null; });
     }
     return sanitizedState(sess);
   }
@@ -1746,12 +1787,15 @@ function start(port, token, actions, version, opts = {}) {
   // v1.0.76: API JSON is never cacheable and never sniffed; HTML
   // pages cannot be framed (clickjacking on the password gate).
   const json = (res, status, obj) => {
+    const body = JSON.stringify(obj);
     res.writeHead(status, { 'content-type': 'application/json',
+      'content-length': Buffer.byteLength(body), connection: 'keep-alive',
       'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
-    res.end(JSON.stringify(obj));
+    res.end(body);
   };
   const html = (res, body) => {
     res.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store',
+      'content-length': Buffer.byteLength(body), connection: 'keep-alive',
       'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY',
       'content-security-policy': "frame-ancestors 'none'" });
     res.end(body);
@@ -1923,6 +1967,16 @@ function start(port, token, actions, version, opts = {}) {
   // v1.0.30: localhost-only by default. LAN (0.0.0.0) only when the
   // desktop explicitly enables it in Settings (plain warning there).
   const host = opts.host || '127.0.0.1';
+  // v1.0.87 keep-alive: Node's 5s default raced the 3s poll through
+  // the tunnel — the client reused a socket the server was closing
+  // and the fetch died (ECONNRESET) as a phantom 'unreachable'.
+  // 65s keep-alive (headers timeout above it) + explicit
+  // content-length/connection headers make reuse safe; a generous
+  // request timeout still bounds a wedged handler (thread hunts
+  // legitimately run tens of seconds).
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 66000;
+  server.requestTimeout = 180000;
   server.listen(port, host, () => {
     try { if (typeof opts.onListening === 'function') opts.onListening(server.address()); } catch {}
   });

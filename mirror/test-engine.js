@@ -23,13 +23,13 @@ const listen = srv => new Promise(r => srv.listening ? r() : srv.once('listening
 (async () => {
   // --- static engine markers in main.js (tray/pool/idle/tier wiring)
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
-  ok('v1.0.86 no tray icon, foreground always',
+  ok('v1.0.87 no tray icon, foreground always',
     !main.includes('new Tray(') && main.includes('foregroundV83')
     && main.includes('function showForegroundWindow'));
   ok('close refused foreground, explicit Quit in Settings',
     main.includes('window close refused — foreground always, no tray')
     && main.includes("onApp('quit-app'"));
-  ok('no start-in-tray, shown tiles live on enter (v1.0.86)',
+  ok('no start-in-tray, shown tiles live on enter (v1.0.87)',
     main.includes('foreground entry (') && !main.includes('shownTilesDeferred = true')
     && !main.includes('inTray = true'));
   ok('hard live pool cap shown5+hidden2',

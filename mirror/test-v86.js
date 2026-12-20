@@ -5,9 +5,9 @@ let pass=0,fail=0;async function t(n,f){try{await f();pass++;console.log('ok',n)
 const src=f=>fs.readFileSync(path.join(__dirname,'..',f),'utf8');
 (async()=>{
  const main=src('main.js');
- await t('version 1.0.86 + android 1086',async()=>{
-  assert.strictEqual(require('../package.json').version,'1.0.86');
-  assert.ok(src('android/app/build.gradle').includes('versionCode 1086'));});
+ await t('version 1.0.86 + android 1087',async()=>{
+  assert.strictEqual(require('../package.json').version,'1.0.88');
+  assert.ok(src('android/app/build.gradle').includes('versionCode 1088'));});
  await t('slower ramp constants',async()=>{
   assert.ok(engine.STARTUP_QUIET_MS>=10000);assert.ok(engine.STARTUP_GAP_MS>=15000);
   assert.ok(engine.STARTUP_SOFT_MS>=300000);
@@ -27,7 +27,7 @@ const src=f=>fs.readFileSync(path.join(__dirname,'..',f),'utf8');
   assert.ok(main.includes('break show/hide/minimize restore loops'));
   assert.ok(main.includes("checkUpdates(false, 'app start (before login)'), 30000"));});
  await t('auto-entry no password 85->86',async()=>{
-  const d=auth.decideUpdateEntry({loggedIn:false,loginRecord:{id:'owner',salt:'s',hash:'h'},lastSeenVersion:'1.0.85',currentVersion:'1.0.86',justInstalled:false});
+  const d=auth.decideUpdateEntry({loggedIn:false,loginRecord:{id:'owner',salt:'s',hash:'h'},lastSeenVersion:'1.0.85',currentVersion:'1.0.88',justInstalled:false});
   assert.ok(d.enter,JSON.stringify(d));});
  console.log(`v86 ${pass} pass ${fail} fail`);process.exit(fail?1:0);
 })();

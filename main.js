@@ -352,6 +352,10 @@ let returnInProgress = new Set(); // ids currently returning to chat after an ap
 let lastGoodMuseUrl = {}; // id -> verified https muse.ai URL (successful load only)
 let lastGoodChatUrl = {}; // id -> verified muse.ai CHAT url (composer seen); preferred return target
 let navLocks = new Map(); // id -> { owner, since } one sweep/hunt/return navigation at a time
+let probeNextAt = {}; // v1.0.88 id -> next direct main-process card probe
+let probeInFlight = new Set(); // v1.0.88 probes running now (cap, no pile-up)
+let flaggedDispatchAt = {}; // v1.0.88 id -> last flagged-card countdown dispatch (throttle)
+let flaggedAttemptAt = {}; // v1.0.88 id -> last agent flagged probe/sweep attempt
 let navLoadTimers = {}; // id -> { timer, gen, kind } cancellable load/return timeout
 const RETURN_TIMEOUT_MS = Math.min(20000,
   Number(process.env.MUSE_MULTI_RETURN_TIMEOUT_MS) || 20000); // return cap: 20s max, never 60s
@@ -428,7 +432,28 @@ function sanitizeReturnTarget(id, original, where) {
   }
   return { href: fallback, historyLength: 1, capturedAt: Date.now(), sanitized: true };
 }
+// v1.0.88 stale-lock expiry: a leaked/stuck sweep/hunt/return lock
+// used to block ALL future approval navigation for that account
+// forever. Legit holders are bounded (sweep 90s + return 20s, hunt
+// 45s + card wait 20s + return 20s, return 20s), so 180s is safely
+// past any real holder. Expiry also clears that owner's in-progress
+// set (else the sweep/hunt guard still blocks) and is token-safe:
+// the stale holder's later releaseNavLock is a no-op (identity
+// check), and sweep/hunt stop when they notice the lock is gone.
+function expireStaleNavLock(id, now) {
+  const cur = navLocks.get(id);
+  if (!engineLogic.navLockStale(cur, now || Date.now())) return false;
+  navLocks.delete(id);
+  if (cur.owner === 'sweep') sweepInProgress.delete(id);
+  if (cur.owner === 'hunt') huntInProgress.delete(id);
+  if (cur.owner === 'return' || cur.owner === 'return-tile') returnInProgress.delete(id);
+  logEvent('nav-lock', id,
+    `stale ${cur.owner} navigation lock for Muse ${id} expired after `
+    + `${Math.round((Date.now() - cur.since) / 1000)}s — approval navigation unblocked`);
+  return true;
+}
 function acquireNavLock(id, owner) {
+  expireStaleNavLock(id);
   const cur = navLocks.get(id);
   if (cur) {
     logEvent('nav-lock', id,
@@ -2080,15 +2105,16 @@ async function wakeHiddenAccount(id, reason) {
     // v1.0.76: rotation wake also READS HISTORY before sleeping.
     // Auto-tier accounts are excluded from the tier scheduler, so
     // without this a sleeping Always-Allow account (AiSolution) was
-    // approval-checked forever but its chat was never read. Background
-    // read only: recentFallback off (no navigation/clicking), and
-    // never while a countdown/hunt/send is busy on this tile.
+    // approval-checked forever but its chat was never read.
+    // v1.0.87: a zero-history account also gets the guarded
+    // open-most-recent-chat backfill on this hidden wake (home tile
+    // read 0 forever otherwise); never while busy on this tile.
     if (loggedIn && views.has(id) && isHiddenAccount(id)
         && viewLoadState(id).status === 'loaded'
         && !pendingCountdowns.has(id) && !allowClickInProgress.has(id)
         && !huntInProgress.has(id) && !sweepInProgress.has(id)
         && !sendInProgress.has(id) && !remoteLoginIds.has(id)) {
-      try { await extractHistory(id, { wake: false, source: 'rotation', recentFallback: false }); } catch {}
+      try { await extractHistory(id, { wake: false, source: 'rotation', recentFallback: historyNeedsBackfill(id) }); } catch {}
     }
     // Settle: never sleep mid-countdown/click/hunt/return. A pending
     // flag with nothing running (no-button verdict) does not block
@@ -2706,6 +2732,12 @@ function ensureView(acc, reason) {
       }
     }, 800);
     setTimeout(() => scanAccountName(acc.id), 2500); // v1.0.23 Muse display name
+    // v1.0.88 direct probe shortly after load (ON only, in-flight
+    // capped): a card already pending on this tile is found by the
+    // main process even if the preload scan misses it.
+    if (alwaysAllow.has(acc.id)) {
+      setTimeout(() => { probeLiveApproval(acc.id, 'tile-loaded'); }, 4000);
+    }
     // v1.0.56 second rescan after load (composer/profile may render
     // late); bypasses the unnamed throttle once, still manual-safe.
     setTimeout(() => {
@@ -3408,7 +3440,7 @@ async function tierWakeSync(id) {
   try {
     const ok = await ensureViewLoaded(id, `tier ${tierOf(id)} sync`);
     if (ok) {
-      await extractHistory(id, { wake: false });
+      await extractHistory(id, { wake: false, source: 'tier', recentFallback: historyNeedsBackfill(id) });
       // Approval check on the same wake (low/active with Always Allow
       // manually ON still only gets checked at its tier interval).
       if (alwaysAllow.has(id) && !autoApprovePaused) {
@@ -3555,7 +3587,11 @@ function finishStartupRamp() {
   const later = (ms, fn) => setTimeout(fn, ms).unref?.();
   later(10000, () => startTileScanTimer());
   later(20000, () => startAccountNameTimer());
-  later(30000, () => { startApprovalAgent(); scheduleAutoRotation('startup-ramp-done'); });
+  // v1.0.88 approval agent sooner (5s): probe/sweep stagger inside
+  // keeps it gentle (1-2 at a time); a card pending at startup must
+  // not wait ramp+30s+first-sweep-stagger. Rotation stays at 30s.
+  later(5000, () => startApprovalAgent());
+  later(30000, () => scheduleAutoRotation('startup-ramp-done'));
   later(45000, () => ensureHiddenAlwaysAllowViews('startup-ramp-done'));
   later(60000, () => recoverAllTileViews('enter-app'));
   later(70000, () => startDiagnosticsTimer());
@@ -4949,7 +4985,7 @@ async function clickControl(id, kind) {
         if (!el || !isRendered(el) || !hasApprovalContext(el)) return '';
         for (const v of textsOf(el)) {
           const s = (v || '').trim().replace(/\\s+/g, ' ').toLowerCase();
-          if (KIND === 'review') { if (s === 'review') return s; }
+          if (KIND === 'review') { if (/^(review|review request|review approval|review this request|review the request)$/.test(s.replace(/[.!]+$/, ''))) return s; } // v1.0.88 exact-ish variants, context required above
           else if (isApprovalLabel(s)) return s;
         }
         return '';
@@ -5328,6 +5364,29 @@ async function probeApprovalCard(id, scroll) {
           } catch {}
         }
       }
+      // v1.0.88 Review card too (deep + context, exact-ish labels):
+      // the direct probe must see a Review-only card, not just Allow.
+      function scanReviewRoot(root) {
+        if (!root || !root.querySelectorAll) return null;
+        for (const el of root.querySelectorAll('button, [role="button"], a, input[type="button"], input[type="submit"]')) {
+          if (!isRendered(el) || !hasApprovalContext(el)) continue;
+          for (const v of [el.innerText, el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.value]) {
+            const lab = (v || '').trim().replace(/\\s+/g, ' ').toLowerCase().replace(/[.!]+$/, '');
+            if (/^(review|review request|review approval|review this request|review the request)$/.test(lab)) return lab;
+          }
+        }
+        for (const el of root.querySelectorAll('*')) {
+          if (el.shadowRoot) { const h = scanReviewRoot(el.shadowRoot); if (h) return h; }
+        }
+        return null;
+      }
+      let reviewLabel = scanReviewRoot(document);
+      if (!reviewLabel) {
+        for (const f of document.querySelectorAll('iframe')) {
+          try { if (f.contentDocument) reviewLabel = scanReviewRoot(f.contentDocument); } catch {}
+          if (reviewLabel) break;
+        }
+      }
       const allowedText = /allowed\\s*·/i.test(document.body ? (document.body.innerText || '') : '');
       let hasAlwaysControls = false;
       try {
@@ -5336,7 +5395,7 @@ async function probeApprovalCard(id, scroll) {
           if (s.length < 60 && s.includes('always') && s.includes('allow')) { hasAlwaysControls = true; break; }
         }
       } catch {}
-      if (!hit) return { present: false, allowedText, hasAlwaysControls };
+      if (!hit) return { present: false, allowedText, hasAlwaysControls, reviewPresent: !!reviewLabel, reviewLabel };
       const fingerprint = fingerprintOf(hit.el, hit.label);
       let x = null; let y = null;
       if (SCROLL) {
@@ -5346,7 +5405,7 @@ async function probeApprovalCard(id, scroll) {
         x = Math.round(hit.offsetX + rect.left + rect.width / 2);
         y = Math.round(hit.offsetY + rect.top + rect.height / 2);
       }
-      return { present: true, allowedText, hasAlwaysControls, label: hit.label, fingerprint, x, y };
+      return { present: true, allowedText, hasAlwaysControls, label: hit.label, fingerprint, x, y, reviewPresent: !!reviewLabel, reviewLabel };
     })()`);
   } catch { return null; }
 }
@@ -5898,7 +5957,7 @@ async function waitApprovalPageVerify(id, timeoutMs) {
 // opts.exclude = row texts already attempted this sweep (not recounted).
 async function countPendingEntries(id, opts) {
   const view = views.get(id);
-  if (!view) return { count: 0, texts: [] };
+  if (!view) return { count: 0, texts: [], pagePending: false, plausible: 0 };
   const unread = !!(opts && opts.unread);
   const exclude = (opts && opts.exclude) || [];
   try {
@@ -5909,35 +5968,60 @@ async function countPendingEntries(id, opts) {
       const navEls = __mmBottomNav();
       const inNav = (el) => navEls.some(n => n === el || n.contains(el));
       const MARK = UNREAD
-        ? /needs approval|needs review|pending approval|awaiting approval|approval needed|review needed|\\bunread\\b/i
+        ? /needs approval|needs review|pending approval|awaiting approval|approval needed|review needed|\bunread\b/i
         : /needs approval|needs review|pending approval|awaiting approval|approval needed|review needed|pending/i;
+
+      const ROW_EXCLUDE = /invite|settings|preferences|sign out|log out|\bfeed\b|\bideas\b|library|profile|new chat|new message|\bsearch\b|\bmenu\b|more options|\bgrid\b|apps\b|\bback\b|\bclose\b|\bdone\b|\bcancel\b|\bdecline\b|\bdeny\b|dismiss/i;
+      function rowText(el) {
+        const parts = [el.innerText, el.getAttribute('aria-label'),
+          el.getAttribute('title'), el.getAttribute('data-label'),
+          el.getAttribute('data-title'), el.getAttribute('data-status')];
+        return parts.filter(Boolean).join(' ').replace(/\\s+/g, ' ').trim();
+      }
+      function rowBadge(el) {
+        try {
+          if (el.getAttribute('data-unread') != null
+              || el.getAttribute('aria-label') && /unread|new activity/i.test(el.getAttribute('aria-label'))) return true;
+          return !!el.querySelector('[data-unread], [aria-label*="unread" i], [class*="badge" i], [class*="unread" i], [class*="dot" i]');
+        } catch { return false; }
+      }
+
+      const bodyText = ((document.body && document.body.innerText) || '').replace(/\\s+/g, ' ');
+      // v1.0.88 page itself says an approval is pending, even when no
+      // row carries a marker word (task-title rows) — drives the
+      // plausible-row fallback on a verified approval/activity page.
+      const pagePending = /needs approval|needs review|pending approval|awaiting approval|approval needed|review needed/i.test(bodyText);
       const texts = [];
       const cardEls = [];
       for (const el of document.querySelectorAll('button, [role="button"], a, input[type="button"], input[type="submit"]')) {
         if (!__mmVisible(el) || inNav(el)) continue;
         const s = __mmLabel(el).toLowerCase();
-        if (s === 'review' || /^(always )?(allow|approve)( |$)/.test(s)) {
+        if (/^(review|review request|review approval|review this request|review the request)$/.test(s) || /^(always )?(allow|approve)( |$)/.test(s)) {
           cardEls.push(el);
           texts.push(__mmLabel(el));
         }
       }
       let best = [];
+      let plausible = 0;
       for (const el of document.querySelectorAll('a, button, [role="button"], [role="listitem"], [role="option"], li')) {
         if (!__mmVisible(el) || inNav(el)) continue;
-        const t = ((el.innerText || el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
-        if (!t || t.length > 160 || !MARK.test(t)) continue;
-        if (/invite/i.test(t)) continue;
+        const t = rowText(el);
+        if (!t || t.length > 320) continue; // v1.0.88 was 160
+        if (ROW_EXCLUDE.test(t)) continue;
         if (EXCLUDE.has(t.slice(0, 80))) continue;
         if (cardEls.some(c => el.contains(c))) continue;
-        best.push({ el, text: t.slice(0, 80) });
+        const badge = rowBadge(el);
+        if (MARK.test(t) || (UNREAD && badge)) best.push({ el, text: t.slice(0, 80) });
+        else if (t.length >= 8) plausible += 1;
       }
       // Smallest rows only (drop ancestors of another matching row).
       best = best.filter(b => !best.some(o => o !== b && b.el.contains(o.el)));
       for (const b of best) texts.push(b.text);
-      return { count: texts.length, texts: texts.slice(0, 10) };
+      return { count: texts.length, texts: texts.slice(0, 10), pagePending, plausible };
     })()`);
-  } catch { return { count: 0, texts: [] }; }
+  } catch { return { count: 0, texts: [], pagePending: false, plausible: 0 }; }
 }
+
 // Return a tile to its original chat: bottom-nav chat button first,
 // then the original URL; verify the composer is visible. Used after
 // every sweep/hunt place and on any abort.
@@ -6052,13 +6136,30 @@ function maybeStartApprovalHunt(id, labels, source) {
     if (!approvalSweep) return false;
     if (now - (sweepWeakLastAt[id] || 0) < SWEEP_WEAK_COOLDOWN_MS) return false;
     sweepWeakLastAt[id] = now;
-    sweepApproval(id, `weak indicator "${weak[0].slice(0, 60)}" via ${source}`);
+    // v1.0.88 a sweep that never ran (guard/lock/typing) must not
+    // consume the weak cooldown: retry in ~15s, not after 60s+.
+    sweepApproval(id, `weak indicator "${weak[0].slice(0, 60)}" via ${source}`)
+      .then(outcome => {
+        if (outcome !== 'completed' && outcome !== 'pending') {
+          sweepWeakLastAt[id] = Date.now()
+            - Math.max(0, SWEEP_WEAK_COOLDOWN_MS - engineLogic.SWEEP_RETRY_MS);
+        }
+      }).catch(() => {});
     return true;
   } else {
     return false;
   }
   huntLastAt[id] = last;
-  huntApproval(id, reason); // fire-and-forget; guarded by huntInProgress
+  // v1.0.88 same for the strong hunt cooldown: a hunt that aborted
+  // before checking anywhere retries in ~15s, not after 3 min.
+  huntApproval(id, reason).then(outcome => {
+    if (typeof outcome === 'string' && outcome.startsWith('noop')) {
+      const cur = huntLastAt[id] || { strong: 0, weak: 0 };
+      cur.strong = Date.now()
+        - Math.max(0, HUNT_STRONG_COOLDOWN_MS - engineLogic.SWEEP_RETRY_MS);
+      huntLastAt[id] = cur;
+    }
+  }).catch(() => {});
   return true;
 }
 
@@ -6111,34 +6212,65 @@ async function huntClickPendingRow(id, opts) {
   const view = views.get(id);
   if (!view) return null;
   const unread = !!(opts && opts.unread);
+  const plausible = !!(opts && opts.plausible); // v1.0.88 verified-page fallback
   const exclude = (opts && opts.exclude) || [];
   try {
     const result = await view.webContents.executeJavaScript(`(() => {
       ${BOTTOM_NAV_JS}
       const UNREAD = ${unread ? 'true' : 'false'};
+      const PLAUSIBLE = ${plausible ? 'true' : 'false'};
       const EXCLUDE = new Set(${JSON.stringify(exclude)});
       const navEls = __mmBottomNav();
       const inNav = (el) => navEls.some(n => n === el || n.contains(el));
       const MARK = UNREAD
-        ? /needs approval|needs review|pending approval|awaiting approval|approval needed|review needed|\\bunread\\b/i
+        ? /needs approval|needs review|pending approval|awaiting approval|approval needed|review needed|\bunread\b/i
         : /needs approval|needs review|pending approval|awaiting approval|approval needed|review needed|pending/i;
-      let best = null;
+
+      const ROW_EXCLUDE = /invite|settings|preferences|sign out|log out|\bfeed\b|\bideas\b|library|profile|new chat|new message|\bsearch\b|\bmenu\b|more options|\bgrid\b|apps\b|\bback\b|\bclose\b|\bdone\b|\bcancel\b|\bdecline\b|\bdeny\b|dismiss/i;
+      function rowText(el) {
+        const parts = [el.innerText, el.getAttribute('aria-label'),
+          el.getAttribute('title'), el.getAttribute('data-label'),
+          el.getAttribute('data-title'), el.getAttribute('data-status')];
+        return parts.filter(Boolean).join(' ').replace(/\\s+/g, ' ').trim();
+      }
+      function rowBadge(el) {
+        try {
+          if (el.getAttribute('data-unread') != null
+              || el.getAttribute('aria-label') && /unread|new activity/i.test(el.getAttribute('aria-label'))) return true;
+          return !!el.querySelector('[data-unread], [aria-label*="unread" i], [class*="badge" i], [class*="unread" i], [class*="dot" i]');
+        } catch { return false; }
+      }
+
+      let best = null; let bestPlausible = null;
       const dbg = [];
       for (const el of document.querySelectorAll('a, button, [role="button"], [role="listitem"], [role="option"], li')) {
-        const t = ((el.innerText || el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim();
-        if (MARK.test(t)) {
+        const t = rowText(el);
+        const badge = rowBadge(el);
+        if (MARK.test(t) || badge) {
           dbg.push(t.slice(0, 40) + ' vis=' + __mmVisible(el) + ' inNav=' + inNav(el)
-            + ' len=' + t.length + ' excl=' + EXCLUDE.has(t.slice(0, 80)));
+            + ' len=' + t.length + ' badge=' + badge + ' excl=' + EXCLUDE.has(t.slice(0, 80)));
         }
         if (!__mmVisible(el) || inNav(el)) continue;
-        if (!t || t.length > 160 || !MARK.test(t)) continue;
-        if (/invite/i.test(t)) continue;
+        // v1.0.88 cap 320 (was 160: long task rows never matched),
+        // smallest-element rule below keeps the row, not the list.
+        if (!t || t.length > 320) continue;
+        if (ROW_EXCLUDE.test(t)) continue;
         if (EXCLUDE.has(t.slice(0, 80))) continue;
-        if (!best || t.length < best.text.length) best = { el, text: t };
+        const marker = MARK.test(t) || (UNREAD && badge);
+        if (marker) {
+          if (!best || t.length < best.text.length) best = { el, text: t };
+        } else if (PLAUSIBLE || (UNREAD && badge)) {
+          // Plain task-title row (verified page) / badge row (chats
+          // list): opening it is safe, approving still needs a card.
+          if (t.length >= 8 && (!bestPlausible || t.length < bestPlausible.text.length)) {
+            bestPlausible = { el, text: t };
+          }
+        }
       }
-      if (!best) return '__none__ nav=' + navEls.length + ' dbg=' + dbg.join(';');
-      __mmClickEl(best.el);
-      return best.text.slice(0, 80);
+      const pick = best || bestPlausible;
+      if (!pick) return '__none__ nav=' + navEls.length + ' dbg=' + dbg.join(';');
+      __mmClickEl(pick.el);
+      return pick.text.slice(0, 80);
     })()`);
     if (typeof result === 'string' && result.startsWith('__none__')) {
       logEvent('approval-sweep', id, `pending-row finder: ${result.slice(0, 220)}`);
@@ -6152,9 +6284,9 @@ async function huntClickPendingRow(id, opts) {
 }
 
 async function huntApproval(id, reason) {
-  if (huntInProgress.has(id) || sweepInProgress.has(id)) return;
+  if (huntInProgress.has(id) || sweepInProgress.has(id)) return 'noop-busy';
   const navToken = acquireNavLock(id, 'hunt');
-  if (!navToken) return;
+  if (!navToken) return 'noop-lock';
   huntInProgress.add(id);
   recordEvent('approval_hunt_start', id);
   const acc = ACCOUNTS.find(a => a.id === id);
@@ -6167,12 +6299,16 @@ async function huntApproval(id, reason) {
     if (!state || !isGoodMuseUrl(state.href)) {
       await recoverTileFromBadPage(id, state, 'hunt');
       logEvent('approval-hunt', id, `${name}: hunt aborted — tile was not on muse.ai (${reason})`);
-      return;
+      return 'noop-bad-page';
     }
     noteLastGoodUrl(id, state.href, 'hunt capture');
     if (state.hasReview || state.hasApprove) {
       logEvent('approval-hunt', id, `${name}: hunt skipped — approval card already in this chat (${reason})`);
-      return;
+      // Card is right here: dispatch it instead of just skipping.
+      if (acc) acc.needsAllow = true;
+      dispatchFlaggedApproval(id, 'hunt-card-here');
+      handedOver = true;
+      return 'card-here';
     }
     original = sanitizeReturnTarget(id,
       { href: state.href, historyLength: state.historyLength, capturedAt: Date.now() }, 'hunt capture');
@@ -6201,23 +6337,30 @@ async function huntApproval(id, reason) {
       const chatsLabel = await huntClickChatsList(id);
       if (!chatsLabel) {
         logEvent('approval-hunt', id, `${name}: hunt aborted — no bottom-nav approval button and no chats-list control found; staying on original chat`);
-        return;
+        return 'noop-no-control';
       }
       openedVia = `chats list via "${chatsLabel}"`;
     }
     logEvent('approval-hunt', id, `${name}: opened ${openedVia}`);
     let rowText = null;
     for (let attempt = 0; attempt < 3 && Date.now() < deadline; attempt++) {
+      if (navLocks.get(id) !== navToken) return 'noop-lock-lost'; // v1.0.88 stale-expired
       await sleep(attempt === 0 ? 1500 : 2000);
       // Card may appear directly (activity panel) without a row click.
       const st = await pageState(id);
       if (st && (st.hasReview || st.hasApprove)) { rowText = '(card in panel)'; break; }
       rowText = await huntClickPendingRow(id);
+      if (!rowText && st && st.pendingText) {
+        // v1.0.88 page says pending but no marker row (task-title
+        // row): open smallest plausible row; card still required.
+        rowText = await huntClickPendingRow(id, { plausible: true });
+        if (rowText) logEvent('approval-hunt', id, `${name}: no marker row, opened plausible pending row "${rowText}" (page says approval pending)`);
+      }
       if (rowText) break;
     }
     if (!rowText) {
       logEvent('approval-hunt', id, `${name}: hunt found no pending-approval chat in the list — returning to original chat`);
-      return;
+      return 'checked-none';
     }
     logEvent('approval-hunt', id, `${name}: opened pending chat "${rowText}" — waiting for the approval card`);
     // v1.0.20: a hunt opened the right chat live but timed out waiting
@@ -6226,7 +6369,7 @@ async function huntApproval(id, reason) {
     const found = await waitForApprovalCard(id, Math.max(deadline, Date.now() + 20000));
     if (!found) {
       logEvent('approval-hunt', id, `${name}: hunt timed out waiting for the approval card — returning to original chat`);
-      return;
+      return 'checked-no-card';
     }
     // Hand over to the normal flow: countdown -> approve -> return to
     // the ORIGINAL chat (huntReturnLock keeps capture from overwriting).
@@ -6235,8 +6378,10 @@ async function huntApproval(id, reason) {
     if (!pendingCountdowns.has(id)) startCountdown(id, defaultDelay(id));
     handedOver = true;
     recordEvent('approval_hunt_success', id);
+    return 'handed-over';
   } catch (e) {
     logEvent('approval-hunt', id, `${name}: hunt failed (${(e && e.message) || e}) — returning to original chat`);
+    return 'noop-error';
   } finally {
     huntInProgress.delete(id);
     if (!handedOver) recordEvent('approval_hunt_fail', id);
@@ -6280,8 +6425,11 @@ function resetSweepSchedule(from = Date.now()) {
   const interval = sweepIntervalMs();
   const on = ACCOUNTS.filter(a => alwaysAllow.has(a.id)); // v1.0.64 all AA, incl. tray-hidden
   on.forEach((acc, i) => {
-    // Stagger across the interval so tiles never sweep all at once.
-    sweepNextAt[acc.id] = from + Math.min(20000 + i * 10000, Math.round(interval * (i + 1) / (on.length + 1))); // v1.0.63 first sweep soon
+    // Stagger so tiles never sweep all at once. v1.0.88 first sweep
+    // sooner (8s + 8s each, still 1-2 at a time via the agent cap):
+    // a card already pending at startup must not wait minutes.
+    sweepNextAt[acc.id] = from + Math.min(8000 + i * 8000, Math.round(interval * (i + 1) / (on.length + 1)));
+    probeNextAt[acc.id] = from + 2000 + i * 3000; // direct probe even sooner
   });
   // v1.0.27 Lite: hidden ON accounts wake in rotation (see
   // wakeHiddenAccount); make the next wake due soon after a reset.
@@ -6302,6 +6450,71 @@ function resetSweepSchedule(from = Date.now()) {
 // re-guard ON-only themselves. OFF accounts get no check, no wake,
 // no click. Dispatch is capped (max 2 concurrent) so the agent can
 // never pile work onto the machine.
+// v1.0.88 dispatch a flagged card promptly: start its countdown
+// unless a suppression is still active. Suppression expiry is not a
+// strand: the agent tick re-probes at expiry and this runs again.
+// Throttled so a no-button card cannot loop countdowns back-to-back.
+function dispatchFlaggedApproval(id, source) {
+  const acc = ACCOUNTS.find(a => a.id === id);
+  if (!acc || !alwaysAllow.has(id) || autoApprovePaused) return false;
+  if (pendingCountdowns.has(id) || allowClickInProgress.has(id)) return false;
+  const now = Date.now();
+  const suppressed = ineffectiveSuppress[id];
+  if (suppressed && now < suppressed.until) {
+    probeNextAt[id] = Math.min(probeNextAt[id] || Infinity, suppressed.until + 500);
+    return false;
+  }
+  if (suppressed) delete ineffectiveSuppress[id];
+  if (now - (flaggedDispatchAt[id] || 0) < 45000) return false;
+  flaggedDispatchAt[id] = now;
+  acc.needsAllow = true;
+  logEvent('approval-agent', id,
+    `${acc.name}: flagged approval re-dispatched (${source}) — countdown started`);
+  return startCountdown(id, defaultDelay(id));
+}
+
+// v1.0.88 direct main-process probe (item 3): detection no longer
+// depends solely on the preload scan. Live loaded Always-Allow-ON
+// tiles are probed on a short cadence, 1-2 at a time (agent cap +
+// probeInFlight), each call time-boxed so a hung renderer cannot
+// pile up. Card present -> handleAllow/countdown immediately.
+async function probeLiveApproval(id, source) {
+  if (!loggedIn || autoApprovePaused || !alwaysAllow.has(id) || !views.has(id)) return false;
+  if (probeInFlight.has(id) || pendingCountdowns.has(id)
+      || allowClickInProgress.has(id) || sweepInProgress.has(id)
+      || huntInProgress.has(id) || returnInProgress.has(id)) return false;
+  if (viewLoadState(id).status !== 'loaded') return false;
+  probeInFlight.add(id);
+  probeNextAt[id] = Date.now()
+    + (Number(process.env.MUSE_MULTI_PROBE_MS) || engineLogic.PROBE_INTERVAL_MS);
+  try {
+    const timed = (promise) => Promise.race([
+      promise, sleep(8000).then(() => null)]);
+    const probe = await timed(probeApprovalCard(id, false));
+    if (!probe) return false;
+    const acc = ACCOUNTS.find(a => a.id === id);
+    if (probe.present) {
+      logEvent('approval-agent', id,
+        `${acc ? acc.name : 'Muse ' + id}: direct probe found Allow card "${probe.label}" (${source})`);
+      if (acc && acc.needsAllow) {
+        // Already flagged, no countdown: re-dispatch (suppression-aware).
+        if (probe.fingerprint) pendingAllowFingerprint[id] = probe.fingerprint;
+        return dispatchFlaggedApproval(id, 'probe');
+      }
+      handleAllow(id, false, probe.fingerprint || null);
+      return true;
+    }
+    if (probe.reviewPresent) {
+      logEvent('approval-agent', id,
+        `${acc ? acc.name : 'Muse ' + id}: direct probe found Review card "${probe.reviewLabel}" (${source})`);
+      if (acc && acc.needsAllow) return dispatchFlaggedApproval(id, 'probe-review');
+      handleAllow(id, false, null);
+      return true;
+    }
+    return false;
+  } catch { return false; } finally { probeInFlight.delete(id); }
+}
+
 function approvalAgentRows() {
   return ACCOUNTS.map(acc => ({
     id: acc.id,
@@ -6310,6 +6523,14 @@ function approvalAgentRows() {
     loaded: viewLoadState(acc.id).status === 'loaded',
     hidden: isHiddenAccount(acc.id) && !liteAwakeHidden.has(acc.id),
     busy: accountBusy(acc.id) || liteAwakeHidden.has(acc.id),
+    // v1.0.88 busy ONLY because of history extraction: approval
+    // preempts it instead of waiting behind repeated extractions.
+    historyOnlyBusy: historyExtractIds.has(acc.id)
+      && !remoteLoginIds.has(acc.id) && !pendingCountdowns.has(acc.id)
+      && !allowClickInProgress.has(acc.id) && !huntInProgress.has(acc.id)
+      && !sweepInProgress.has(acc.id) && !returnInProgress.has(acc.id)
+      && !sendInProgress.has(acc.id) && !liteAwakeHidden.has(acc.id),
+    probeDueAt: probeNextAt[acc.id] || 0,
     countdown: pendingCountdowns.has(acc.id),
     needsAllow: !!acc.needsAllow,
     dueAt: isHiddenAccount(acc.id)
@@ -6344,15 +6565,34 @@ function startApprovalSweepTimer() {
     const now = Date.now();
     approvalAgent.lastTickAt = now;
     approvalAgent.checks += 1;
-    // Seed first due times so a fresh live tile is not swept at once.
+    // v1.0.88 expire leaked nav locks + suppression-expiry re-probe:
+    // a still-pending card whose 10-min ineffective suppression (or
+    // 30s same-request window) expired gets probed/dispatched again
+    // automatically, never stranded.
+    for (const acc of ACCOUNTS) {
+      if (!alwaysAllow.has(acc.id)) continue;
+      expireStaleNavLock(acc.id, now);
+      const suppressed = ineffectiveSuppress[acc.id];
+      if (suppressed && now >= suppressed.until) {
+        delete ineffectiveSuppress[acc.id];
+        probeNextAt[acc.id] = now;
+        flaggedDispatchAt[acc.id] = 0; flaggedAttemptAt[acc.id] = 0;
+        logEvent('approval-agent', acc.id,
+          `${acc.name}: click-ineffective suppression expired — re-probing the still-pending card now`);
+      }
+    }
+    // Seed first due times: probe soon, first sweep shortly after
+    // (v1.0.88, was a full interval — pending-at-startup waited).
     for (const acc of ACCOUNTS) {
       if (alwaysAllow.has(acc.id) && views.has(acc.id)
           && !isHiddenAccount(acc.id) && !sweepNextAt[acc.id]) {
-        sweepNextAt[acc.id] = now + sweepIntervalMs();
+        sweepNextAt[acc.id] = now + 15000;
+        if (!probeNextAt[acc.id]) probeNextAt[acc.id] = now + 2000;
       }
     }
     // every LIVE Always-Allow view sweeps on schedule via the agent plan
     const running = sweepInProgress.size + huntInProgress.size
+      + probeInFlight.size
       + [...liteAwakeHidden].filter(id => views.has(id)).length;
     const plan = engineLogic.approvalAgentPlan(approvalAgentRows(), {
       now, paused: autoApprovePaused, sweepEnabled: approvalSweep,
@@ -6366,10 +6606,44 @@ function startApprovalSweepTimer() {
         // Rotation wake: load + direct detection + sweep + history
         // read, then sleep. ensureHidden re-checks slots/dues/ON.
         ensureHiddenAlwaysAllowViews('approval-agent');
+      } else if (step.action === 'probe-live') {
+        probeLiveApproval(step.id, 'agent-probe');
+      } else if (step.action === 'approve-flagged') {
+        // v1.0.88 flagged card, no countdown: probe first (card in
+        // this tile -> countdown now); no card here -> sweep places.
+        // Throttled by last countdown dispatch so an unapprovable
+        // card retries every ~45s, never in a back-to-back loop.
+        if (now - (flaggedAttemptAt[step.id] || 0) < 45000) continue;
+        flaggedAttemptAt[step.id] = now;
+        sweepNextAt[step.id] = now
+          + engineLogic.sweepRetryDelayMs('pending', sweepIntervalMs());
+        probeLiveApproval(step.id, 'agent-flagged').then(found => {
+          if (!found && !pendingCountdowns.has(step.id)) {
+            return sweepApproval(step.id, 'approval-agent-flagged')
+              .then(outcome => {
+                if (outcome === 'completed') {
+                  // Full sweep + probe found no card anywhere: the
+                  // flag is stale, clear it instead of looping.
+                  const acc = ACCOUNTS.find(a => a.id === step.id);
+                  if (acc && acc.needsAllow && !pendingCountdowns.has(step.id)) {
+                    acc.needsAllow = false;
+                    queue = queue.filter(q => q.id !== step.id);
+                    logEvent('approval-agent', step.id,
+                      `${acc.name}: flagged approval not found by probe or full sweep — stale flag cleared, periodic checks continue`);
+                    pushState();
+                  }
+                }
+              });
+          }
+          return null;
+        }).catch(() => {});
       } else {
-        sweepNextAt[step.id] = now + sweepIntervalMs();
-        sweepApproval(step.id,
-          step.action === 'approve-flagged' ? 'approval-agent-flagged' : 'periodic');
+        // v1.0.88 provisional retry due BEFORE the sweep, never a
+        // full interval: only a completed sweep earns that (the
+        // sweep's finally sets the real next due from its outcome).
+        sweepNextAt[step.id] = now
+          + engineLogic.sweepRetryDelayMs('skipped', sweepIntervalMs());
+        sweepApproval(step.id, 'periodic');
       }
     }
     // Rotation also runs when the plan is empty but a hidden ON
@@ -6405,7 +6679,7 @@ async function waitForApprovalCard(id, deadline) {
       }
       const scan = await scanTileLabels(id);
       const labels = (scan && scan.labels) || [];
-      if (labels.some(l => /^(review|allow|approve|always allow)$/i.test(String(l).trim()))) return true;
+      if (labels.some(l => /^(review|review request|review approval|allow|allow once|approve|approve request|always allow)$/i.test(String(l).trim()))) return true; // v1.0.88 variants
     }
     await sleep(500);
   }
@@ -6469,13 +6743,26 @@ async function waitApproveSettled(id, timeoutMs, approvedBefore) {
 }
 
 async function sweepApproval(id, reason) {
-  if (!loggedIn || autoApprovePaused || !approvalSweep || !alwaysAllow.has(id) || !views.has(id)) return false;
-  if (sweepInProgress.has(id) || huntInProgress.has(id)) return false;
+  // v1.0.88 outcome contract: 'completed' | 'pending' | 'skipped-*' |
+  // 'abort'. Only a completed full pass earns the full interval; a
+  // sweep that never ran retries in ~15s (sweepRetryDelayMs) instead
+  // of silently deferring a whole 2-5 min interval every time.
+  const skipped = (why) => {
+    if (alwaysAllow.has(id) && approvalSweep && !autoApprovePaused) {
+      const retryAt = Date.now()
+        + engineLogic.sweepRetryDelayMs('skipped', sweepIntervalMs());
+      if (!sweepNextAt[id] || sweepNextAt[id] > retryAt) sweepNextAt[id] = retryAt;
+    }
+    return `skipped-${why}`;
+  };
+  if (!loggedIn || autoApprovePaused || !approvalSweep || !alwaysAllow.has(id) || !views.has(id)) return skipped('off');
+  expireStaleNavLock(id);
+  if (sweepInProgress.has(id) || huntInProgress.has(id)) return skipped('busy');
   const acc = ACCOUNTS.find(a => a.id === id);
   if (!acc || pendingCountdowns.has(id)
-      || allowClickInProgress.has(id) || returnInProgress.has(id)) return false;
+      || allowClickInProgress.has(id) || returnInProgress.has(id)) return skipped('busy');
   const navToken = acquireNavLock(id, 'sweep');
-  if (!navToken) return false;
+  if (!navToken) return skipped('lock');
   // A card already flagged in this chat with no countdown running is
   // exactly what place=chat approves; a running countdown is left alone
   // (guard above). needsAllow alone no longer skips the sweep.
@@ -6490,12 +6777,15 @@ async function sweepApproval(id, reason) {
   let original = null;
   let approved = 0;
   let outcome = 'none'; // none | approved | abort
+  let sweepCompleted = false; // v1.0.88 full pass finished (zero or all attempted)
+  let pendingLeft = false; // ran, but an approval stayed unapproved
   let stopSweep = false;
   const attempted = new Set(); // signatures tried this sweep (retry next sweep, never suppressed)
   const placeFoundTotal = { chat: 0, 'bottom-nav': 0, 'side-chats': 0, activity: 0 };
   let bottomNavCounted = false;
   const timeLeft = () => deadline - Date.now();
-  const canContinue = () => !stopSweep && approved < SWEEP_MAX_APPROVALS && timeLeft() > 1500;
+  const canContinue = () => !stopSweep && approved < SWEEP_MAX_APPROVALS && timeLeft() > 1500
+    && navLocks.get(id) === navToken; // v1.0.88 stop if lock stale-expired
   async function typingOrBusy(place) {
     const st = await pageState(id);
     if (st && st.typing) {
@@ -6527,6 +6817,7 @@ async function sweepApproval(id, reason) {
       return true;
     }
     attempted.add(signature);
+    pendingLeft = true;
     logEvent('approval-sweep', id,
       `${name}: place=${place} pending approval could NOT be approved (${result === 'failed' ? 'click verification failed / no Allow button' : 'approve did not settle in time'}) — left pending, will retry next sweep (not suppressed)`);
     return false;
@@ -6574,6 +6865,29 @@ async function sweepApproval(id, reason) {
       const found = Math.max(counted.count, cardHere ? 1 : 0);
       logEvent('approval-sweep', id, `${name}: place=${place} found=${found} (opened ${opened.via}, verified: ${verify.markers.join(', ')}; entries: ${(counted.texts || []).join(' | ') || 'none'})`);
       if (!logged) { firstFound = found; logged = true; placeFoundTotal[place] += found; }
+      if (!found && counted.pagePending) {
+        // v1.0.88 VERIFIED approval/activity page says an approval is
+        // pending but no row carries a marker word (task-title row,
+        // or row text had no marker): open the smallest plausible
+        // row, then REQUIRE a real card before approving anything.
+        const rowText = await huntClickPendingRow(id,
+          { plausible: true, exclude: [...attempted] });
+        if (!rowText) { await backToOriginal(place); break; }
+        logEvent('approval-sweep', id, `${name}: place=${place} page says approval pending, no marker row — opened plausible row "${rowText}", requiring a card before approving`);
+        const cardFound = await waitForApprovalCard(id, Math.min(deadline, Date.now() + 12000));
+        if (!cardFound) {
+          attempted.add(rowText);
+          pendingLeft = true;
+          logEvent('approval-sweep', id, `${name}: place=${place} plausible row "${rowText}" had no approval card — checked, trying next row`);
+          if (!await backToOriginal(place)) break;
+          continue;
+        }
+        if (!logged) { /* firstFound already counted */ }
+        firstFound = Math.max(firstFound, 1);
+        await approveVisibleCard(place, rowText);
+        if (!await backToOriginal(place)) break;
+        continue;
+      }
       if (!found) { await backToOriginal(place); break; }
       if (cardHere) {
         const sig = `${place}:card:${normalizeUrl(st.href)}`;
@@ -6587,7 +6901,13 @@ async function sweepApproval(id, reason) {
         if (attempt) await sleep(700);
         rowText = await huntClickPendingRow(id, { exclude: [...attempted] });
       }
+      if (!rowText && counted.pagePending) {
+        rowText = await huntClickPendingRow(id,
+          { plausible: true, exclude: [...attempted] });
+        if (rowText) logEvent('approval-sweep', id, `${name}: place=${place} marker row not clickable, opened plausible row "${rowText}"`);
+      }
       if (!rowText) {
+        pendingLeft = true;
         const btns = await listVisibleButtons(id).catch(() => []);
         logEvent('approval-sweep', id, `${name}: place=${place} pending entry counted but no clickable row — left pending, will retry next sweep; visible controls: ${(btns || []).join(' | ')}`);
         await backToOriginal(place);
@@ -6597,6 +6917,7 @@ async function sweepApproval(id, reason) {
       const cardFound = await waitForApprovalCard(id, Math.min(deadline, Date.now() + 15000));
       if (!cardFound) {
         attempted.add(rowText);
+        pendingLeft = true;
         logEvent('approval-sweep', id, `${name}: place=${place} entry "${rowText}" opened but no approval card appeared — left pending, will retry next sweep`);
         if (!await backToOriginal(place)) break;
         continue;
@@ -6612,12 +6933,13 @@ async function sweepApproval(id, reason) {
       await recoverTileFromBadPage(id, state, 'sweep');
       logEvent('approval-sweep', id, `${name}: sweep aborted — tile was not on muse.ai (${reason}); recovered to last-good/home, no error-page restore`);
       outcome = 'abort';
-      return true;
+      return 'abort';
     }
     noteLastGoodUrl(id, state.href, 'sweep capture');
     if (state.typing) {
       logEvent('approval-sweep', id, `${name}: sweep skipped — user is typing in this tile (${reason})`);
-      return true;
+      outcome = 'abort';
+      return 'abort';
     }
     recordEvent('approval_sweep_start', id, reason.startsWith('weak') ? 'weak-indicator' : 'periodic');
     original = sanitizeReturnTarget(id,
@@ -6688,6 +7010,7 @@ async function sweepApproval(id, reason) {
           if (!counted.count) { await backToOriginal('side-chats'); break; }
           const rowText = await huntClickPendingRow(id, { unread: true, exclude: [...attempted] });
           if (!rowText) {
+            pendingLeft = true;
             logEvent('approval-sweep', id, `${name}: place=side-chats unread/pending row counted but not clickable — left pending, will retry next sweep`);
             await backToOriginal('side-chats');
             break;
@@ -6696,6 +7019,7 @@ async function sweepApproval(id, reason) {
           const cardFound = await waitForApprovalCard(id, Math.min(deadline, Date.now() + 12000));
           if (!cardFound) {
             attempted.add(rowText);
+            pendingLeft = true;
             logEvent('approval-sweep', id, `${name}: place=side-chats "${rowText}" had no approval card — checked, moving on (retried next sweep if still marked)`);
             if (!await backToOriginal('side-chats')) break;
             continue;
@@ -6719,12 +7043,14 @@ async function sweepApproval(id, reason) {
       logEvent('approval-sweep', id,
         `${name}: sweep pass ${pass} complete — found ${passFound}, approved ${approved} so far`);
       if (stopSweep) break;
-      if (passFound === 0) break; // full pass, zero pending anywhere
+      if (passFound === 0) { sweepCompleted = true; break; } // full pass, zero pending anywhere
       if (approved >= SWEEP_MAX_APPROVALS) {
+        pendingLeft = true;
         logEvent('approval-sweep', id, `${name}: sweep reached max ${SWEEP_MAX_APPROVALS} approvals — any remaining pending retries next sweep`);
         break;
       }
       if (timeLeft() <= 1500) {
+        pendingLeft = true;
         logEvent('approval-sweep', id, `${name}: sweep timeout (${Math.round(SWEEP_TIMEOUT_MS / 1000)}s) — any remaining pending retries next sweep`);
         break;
       }
@@ -6733,17 +7059,24 @@ async function sweepApproval(id, reason) {
     else if (!stopSweep) outcome = 'none';
     logEvent('approval-sweep', id,
       `${name}: sweep ${outcome} — ${approved} approved (${reason}); places found chat=${placeFoundTotal.chat} bottom-nav=${placeFoundTotal['bottom-nav']} side-chats=${placeFoundTotal['side-chats']} activity=${placeFoundTotal.activity}`);
-    return true;
+    return sweepCompleted && !pendingLeft ? 'completed'
+      : pendingLeft ? 'pending' : 'abort';
   } catch (e) {
     outcome = approved ? 'approved' : 'abort';
     logEvent('approval-sweep', id, `${name}: sweep failed (${(e && e.message) || e}) — returning to original chat`);
-    return true;
+    return 'abort';
   } finally {
     sweepInProgress.delete(id);
     // Weak-trigger cooldown runs from sweep END, so a persistent
-    // "new activity" label cannot re-sweep back-to-back.
-    if (reason.startsWith('weak')) sweepWeakLastAt[id] = Date.now();
-    sweepNextAt[id] = Date.now() + sweepIntervalMs();
+    // "new activity" label cannot re-sweep back-to-back. A sweep that
+    // did not complete does not consume it (maybeStart resets it).
+    if (reason.startsWith('weak') && (sweepCompleted || pendingLeft)) {
+      sweepWeakLastAt[id] = Date.now();
+    }
+    // v1.0.88 only a completed pass earns the full interval.
+    sweepNextAt[id] = Date.now() + engineLogic.sweepRetryDelayMs(
+      sweepCompleted && !pendingLeft ? 'completed'
+        : pendingLeft ? 'pending' : 'abort', sweepIntervalMs());
     if (outcome === 'none') recordEvent('approval_sweep_none', id);
     if (outcome === 'abort') recordEvent('approval_sweep_abort', id);
     delete huntReturnLock[id];
@@ -7166,17 +7499,72 @@ async function pageState(id) {
         const r = el.getBoundingClientRect();
         return r.width > 0 && r.height > 0; // no offsetParent: fixed panels have none
       };
-      const text = ((document.body && document.body.innerText) || '').replace(/\\s+/g, ' ').trim();
+      const text = ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').trim();
       const composers = [...document.querySelectorAll('textarea, [contenteditable="true"]')].filter(visible);
       const msgInputs = [...document.querySelectorAll('input[type="text"], input:not([type])')]
         .filter(el => visible(el) && /message|chat|ask/i.test(el.placeholder || el.getAttribute('aria-label') || ''));
       const hasComposer = composers.length > 0 || msgInputs.length > 0;
-      const labels = [...document.querySelectorAll('button, [role="button"], a, input[type="button"], input[type="submit"]')]
-        .filter(visible)
-        .map(el => (el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || el.value || '').trim().toLowerCase());
-      const permissionMarkers = /perform this action on your|web access for this task|allowed for this task|allowed\\s*·/i.test(text);
-      // v1.0.20: user actively typing in this tile (focused composer
-      // with text) — periodic sweep must not navigate away mid-typing.
+      // v1.0.88 deep card detection, consistent with preload/click
+      // matchers: pierce open shadow DOMs + same-origin iframes, and
+      // require approval context (a lone Allow / Review elsewhere is
+      // not a card). Before, this was top-document only and
+      // context-free, so a shadow/iframe card read as "no card".
+      function hasApprovalContext(el) {
+        let node = el;
+        for (let depth = 0; depth < 10 && node; depth++, node = node.parentElement) {
+          const t = ((node.innerText || node.textContent || '') + '').replace(/\s+/g, ' ').trim().toLowerCase();
+          if (/decline|deny|permission|needs review|needs approval|approval|requesting|wants to/.test(t.length > 4000 ? t.slice(0, 2000) + ' ' + t.slice(-2000) : t)) return true;
+          if (t.length > 4000) break;
+        }
+        return false;
+      }
+      function isApprovalLabel(s) {
+        if (!s || s.length > 32) return false;
+        const core = s.replace(/^[\s\S]*?(?=(?:always )?(?:allow|approve)(?: |$))/, (m) => (/^[a-z]/.test(m) ? m : ''));
+        if (core !== s && /^[a-z]/.test(s)) return false;
+        const bare = core.replace(/[.!]+$/, '');
+        if (/[,;:!?]/.test(bare)) return false;
+        if (bare.split(' ').length > 5) return false;
+        return /^(always )?(allow|approve)( |$)/.test(bare);
+      }
+      function isReviewLabel(s) {
+        return /^(review|review request|review approval|review this request|review the request)$/
+          .test(String(s || '').replace(/[.!]+$/, ''));
+      }
+      let hasReview = false; let hasApprove = false;
+      let reviewLabel = null; let approveLabel = null;
+      function scanRoot(root) {
+        if (!root || !root.querySelectorAll || (hasReview && hasApprove)) return;
+        for (const el of root.querySelectorAll('button, [role="button"], a, input[type="button"], input[type="submit"]')) {
+          if (!visible(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+          const vals = [el.innerText, el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.value];
+          for (const v of vals) {
+            const lab = (v || '').trim().replace(/\s+/g, ' ').toLowerCase();
+            if (!lab) continue;
+            if (!hasApprove && el.tagName !== 'A' && isApprovalLabel(lab)
+                && hasApprovalContext(el)) { hasApprove = true; approveLabel = lab; }
+            if (!hasReview && isReviewLabel(lab) && hasApprovalContext(el)) {
+              hasReview = true; reviewLabel = lab;
+            }
+          }
+          if (hasReview && hasApprove) return;
+        }
+        for (const el of root.querySelectorAll('*')) {
+          if (el.shadowRoot) scanRoot(el.shadowRoot);
+          if (hasReview && hasApprove) return;
+        }
+      }
+      scanRoot(document);
+      if (!hasReview || !hasApprove) {
+        for (const f of document.querySelectorAll('iframe')) {
+          try { if (f.contentDocument) scanRoot(f.contentDocument); } catch {}
+          if (hasReview && hasApprove) break;
+        }
+      }
+      const permissionMarkers = /perform this action on your|web access for this task|allowed for this task|allowed\s*·/i.test(text);
+      // v1.0.88 page says an approval is pending somewhere on it
+      // (drives the plausible-row fallback on verified pages).
+      const pendingText = /needs approval|needs review|pending approval|awaiting approval|approval needed|review needed/i.test(text);
       const ae = document.activeElement;
       const typing = !!(ae && (ae.tagName === 'TEXTAREA' || ae.isContentEditable
         || (ae.tagName === 'INPUT' && /message|chat|ask/i.test(ae.placeholder || ae.getAttribute('aria-label') || '')))
@@ -7186,16 +7574,11 @@ async function pageState(id) {
         historyLength: history.length,
         title: document.title || '',
         hasComposer,
-        hasReview: labels.some(l => l === 'review'),
-        hasApprove: labels.some(l => {
-          const s = l.replace(/\\s+/g, ' ');
-          if (!s || s.length > 32) return false;
-          const core = s.replace(/^[\s\S]*?(?=(?:always )?(?:allow|approve)(?: |$))/, (m) => (/^[a-z]/.test(m) ? m : ''));
-          if (core !== s && /^[a-z]/.test(s)) return false;
-          const bare = core.replace(/[.!]+$/, '');
-          return !/[,;:!?]/.test(bare) && bare.split(' ').length <= 5
-            && /^(always )?(allow|approve)( |$)/.test(bare);
-        }),
+        hasReview,
+        hasApprove,
+        reviewLabel,
+        approveLabel,
+        pendingText,
         permissionMarkers,
         typing,
         permissionOnly: permissionMarkers && !hasComposer,
@@ -7557,6 +7940,7 @@ function startCountdown(id, delaySec) {
   // original deadline. Cancel still works (cancelCountdown removes the
   // entry, so a later detection starts fresh).
   if (pendingCountdowns.has(id)) return false;
+  flaggedDispatchAt[id] = Date.now(); // v1.0.88 re-dispatch throttle
   const endsAt = Date.now() + delaySec * 1000;
   const timer = setInterval(() => {
     const left = Math.ceil((endsAt - Date.now()) / 1000);
@@ -7703,7 +8087,13 @@ async function handleAllow(id, simulated, fingerprint) {
     }
     return;
   }
-  if (acc.needsAllow && !simulated) return; // already flagged
+  if (acc.needsAllow && !simulated) {
+    // v1.0.88 already flagged but no countdown running (failed /
+    // suppressed-expired / missed dispatch): re-dispatch promptly
+    // instead of sitting flagged forever. Throttle inside.
+    if (alwaysAllow.has(id)) dispatchFlaggedApproval(id, 're-detected');
+    return;
+  }
   if (!simulated) recordEvent('allow_detected', id);
   if (fingerprint) pendingAllowFingerprint[id] = fingerprint;
   captureChatReturnState(id); // remember the chat while the Review card is on it
@@ -9014,10 +9404,23 @@ function releaseExtractSlot() {
   if (next) next(); // slot transfers, count unchanged
   else extractRunning = Math.max(0, extractRunning - 1);
 }
+// v1.0.87 history backfill need: no stored assistant message yet
+// (the 10/11 extracted-0 accounts) and not a login wall. Only then
+// may a BACKGROUND wake (rotation/tier/timer, hidden parked tile)
+// open the most recent chat — recentChatGuard still blocks any
+// visible/busy/user-thread/needs-login tile, and the hunt budget
+// (1 at a time, 5min negative cache, 6/hr) still applies. Before,
+// background reads never navigated, so a home tile read 0 forever
+// and only an explicit web thread open per account could fix it.
+function historyNeedsBackfill(id) {
+  const snap = historyStore.snapshot(mirrorProfileId(id));
+  return !snap.storedHasAssistant && !snap.needsLogin
+    && snap.historyReason !== 'needs-login';
+}
 async function extractHistory(id, { wake = false, source = 'timer', recentFallback } = {}) {
-  // v1.0.76: the open-recent-chat fallback (navigation/clicks) runs
-  // ONLY for explicit thread opens; background rotation/timer/state
-  // reads never navigate a tile.
+  // v1.0.76: open-recent-chat fallback for explicit thread opens;
+  // v1.0.87 also for background wakes of zero-history accounts
+  // (callers pass recentFallback=historyNeedsBackfill(id)).
   if (recentFallback == null) recentFallback = source === 'thread';
   // Coalesce concurrent extractions for the same profile; sequential
   // fetches each re-extract (v1.0.43: never serve cached empty).
@@ -9443,6 +9846,18 @@ async function openRecentChat(id, view, norm, scoreOf, opts = {}) {
   }
 }
 async function extractHistoryInner(id, { wake = false, source = 'timer', recentFallback = false } = {}) {
+  // v1.0.88 approval preempts history: a flagged Always-Allow card
+  // must not wait behind repeated background extractions, and
+  // extraction must not navigate/reload the tile away from the card.
+  // Background reads defer (stored history served as-is); an explicit
+  // thread open still reads, but its navigation fallbacks yield below.
+  const approvalYield = () => {
+    const acc = ACCOUNTS.find(a => a.id === id);
+    return !!(acc && acc.needsAllow && alwaysAllow.has(id));
+  };
+  if (source !== 'thread' && approvalYield()) {
+    return historyStore.snapshot(mirrorProfileId(id));
+  }
   mirrorHistoryFetchGate.stamp(id);
   const pid = mirrorProfileId(id);
   const wasHidden = !visibleIds().includes(id);
@@ -9516,7 +9931,7 @@ async function extractHistoryInner(id, { wake = false, source = 'timer', recentF
         } catch {}
       }
       await sleep(retryDelays[attempt]);
-      if (!views.has(id)) break;
+      if (!views.has(id) || approvalYield()) break; // v1.0.88 yield to approval
       layoutViews({ push: false }); // re-assert full-size parking
     }
     // v1.0.66 fallbacks, v1.0.67 guarded: (1) open-most-recent-chat
@@ -9535,7 +9950,7 @@ async function extractHistoryInner(id, { wake = false, source = 'timer', recentF
         userThreadKey: storedSnap.threadKey,
         tileVisible: visibleIds().includes(id) && !!win && win.isVisible() && !win.isMinimized(),
         // v1.0.76: sweep/hunt/countdown/send/return all block the hunt
-        busy: remoteLoginIds.has(id) || pendingCountdowns.has(id)
+        busy: approvalYield() || remoteLoginIds.has(id) || pendingCountdowns.has(id)
           || allowClickInProgress.has(id) || huntInProgress.has(id)
           || sweepInProgress.has(id) || returnInProgress.has(id)
           || sendInProgress.has(id),
@@ -9583,7 +9998,7 @@ async function extractHistoryInner(id, { wake = false, source = 'timer', recentF
         explicit: source === 'thread' || wake,
         hasAssistant: false,
         tileVisible: visibleIds().includes(id) && !!win && win.isVisible() && !win.isMinimized(),
-        busy: ownerTypingNow || remoteLoginIds.has(id) || pendingCountdowns.has(id)
+        busy: approvalYield() || ownerTypingNow || remoteLoginIds.has(id) || pendingCountdowns.has(id)
           || allowClickInProgress.has(id) || huntInProgress.has(id)
           || sweepInProgress.has(id) || returnInProgress.has(id)
           || sendInProgress.has(id),
@@ -9635,7 +10050,7 @@ async function extractHistoryInner(id, { wake = false, source = 'timer', recentF
             const g2 = mirrorHistory.recentChatGuard(norm, {
               foregroundHistory: true,
               tileVisible: visibleIds().includes(id) && !!win && win.isVisible() && !win.isMinimized(),
-              busy: ownerTypingNow || sendInProgress.has(id) || remoteLoginIds.has(id),
+              busy: approvalYield() || ownerTypingNow || sendInProgress.has(id) || remoteLoginIds.has(id),
             });
             if (g2.allow) {
               const opened2 = await openRecentChat(id, view, norm, scoreOf, { foregroundHistory: true });
@@ -9752,7 +10167,10 @@ async function refreshMirrorHistory() {
       // as state fetch (it used to re-extract every live tile every
       // 15s regardless, on top of state polls).
       if (!mirrorHistoryFetchGate.tryAcquire(acc.id)) continue;
-      await extractHistory(acc.id, { wake: false, source: 'timer' });
+      // Backfill hunt only on a hidden tile: a shown foreground
+      // tile is never auto-navigated (explicit web open does that).
+      await extractHistory(acc.id, { wake: false, source: 'timer',
+        recentFallback: historyNeedsBackfill(acc.id) && !visibleIds().includes(acc.id) });
     } else if (!historyStore.snapshot(mirrorProfileId(acc.id)).historyConnected
         && !historyStore.snapshot(mirrorProfileId(acc.id)).preview) {
       historyStore.markUnavailable(mirrorProfileId(acc.id),
@@ -9767,13 +10185,18 @@ async function refreshMirrorHistory() {
 // poll (tray/RAM caps); they stay honestly tile-asleep, thread fetch wakes.
 async function refreshMirrorHistoryForStateFetch() {
   if (!loggedIn || startupRamp.active || companionTestMode) return; // v1.0.86
-  const jobs = [];
+  // v1.0.87 ONE due live tile per state poll, never all of them:
+  // the poll no longer awaits this (companion serves cached state
+  // and coalesces), and spreading reads 1-per-3s keeps extraction
+  // from competing with approval/rotation for the 2 extract slots.
+  // The 15s timer still sweeps every live tile; thread opens and
+  // rotation/tier wakes do the zero-history backfill hunt.
   for (const acc of ACCOUNTS) {
     if (!views.has(acc.id) || viewLoadState(acc.id).status !== 'loaded') continue;
     if (!mirrorHistoryFetchGate.tryAcquire(acc.id)) continue;
-    jobs.push(extractHistory(acc.id, { wake: false, source: 'state' }).catch(() => {}));
+    await extractHistory(acc.id, { wake: false, source: 'state' }).catch(() => {});
+    break;
   }
-  await Promise.all(jobs);
 }
 function startMirrorHistoryTimer() {
   if (mirrorHistoryTimer) return;
@@ -10002,7 +10425,12 @@ function startCompanion(portTry) {
         // v1.0.64: opening a sleeping account wakes it AND extracts
         // its history at once (was: wake only, chat stayed empty /
         // sleeping-syncing until a later poll happened to read it).
-        if (!wasLive) { try { await extractHistory(id, { wake: false, source: 'thread' }); } catch {} }
+        // v1.0.87 extraction in background: awaiting the full hunt
+        // here held /api/mirror/open past the client timeout on a
+        // zero-history account ('Server unreachable' on Open). The
+        // lease returns as soon as the tile is live; the thread
+        // fetch that follows coalesces with this extraction.
+        if (!wasLive) extractHistory(id, { wake: false, source: 'thread' }).catch(() => {});
         return ok;
       },
       closeAccount: async (id) => {
@@ -10020,7 +10448,14 @@ function startCompanion(portTry) {
       thread: async (id) => {
         // Every thread fetch re-extracts (wakes tile if needed) and logs
         // [mirror-history]+[mirror-parity]; cached empty never served.
-        await extractHistory(id, { wake: true, source: 'thread' });
+        // v1.0.87 bounded wait: a zero-history hunt (retries + recent
+        // chat + reload) can run past client/tunnel timeouts; after
+        // 35s serve the stored thread and let extraction finish in
+        // the background — the 6s live-sync poll picks it up.
+        await Promise.race([
+          extractHistory(id, { wake: true, source: 'thread' }).catch(() => {}),
+          sleep(35000),
+        ]);
         return historyStore.thread(mirrorProfileId(id));
       },
       // Stored thread without waking (budget-full stale serving).

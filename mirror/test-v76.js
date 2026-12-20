@@ -50,11 +50,11 @@ async function post(base, p, tok, body, useBearer) {
 }
 
 (async () => {
-  await t('version 1.0.86 + android 1086 (v76 suite)', async () => {
-    assert.strictEqual(require('../package.json').version, '1.0.86');
-    assert.ok(src('package.json').includes('Muse Multi v1.0.86'));
-    assert.ok(src('android/app/build.gradle').includes('versionCode 1086'));
-    assert.ok(src('android/app/build.gradle').includes("versionName '1.0.86'"));
+  await t('version 1.0.86 + android 1087 (v76 suite)', async () => {
+    assert.strictEqual(require('../package.json').version, '1.0.88');
+    assert.ok(src('package.json').includes('Muse Multi v1.0.88'));
+    assert.ok(src('android/app/build.gradle').includes('versionCode 1088'));
+    assert.ok(src('android/app/build.gradle').includes("versionName '1.0.88'"));
   });
   await t('safeColor whitelist', async () => {
     assert.strictEqual(safeColor('#AABBCC'), '#aabbcc');
@@ -306,7 +306,7 @@ async function post(base, p, tok, body, useBearer) {
     assert.ok(comp.includes("if(j.error||j.ok===false){remoteStatus"));
   });
   await t('history: rotation extract, busy, timeout, budget, abort-blank', async () => {
-    assert.ok(main.includes("extractHistory(id, { wake: false, source: 'rotation', recentFallback: false })"));
+    assert.ok(main.includes("extractHistory(id, { wake: false, source: 'rotation', recentFallback: historyNeedsBackfill(id) })"));
     assert.ok(main.includes('|| historyExtractIds.has(id)'));
     assert.ok(main.includes('function execJsTimeout(view, script, ms)'));
     assert.ok(main.includes('recentFallbackFailAt'));

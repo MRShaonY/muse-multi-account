@@ -1,5 +1,5 @@
 'use strict';
-// v1.0.86 owner 2026-12-20: staggered SLOW startup (opens loading
+// v1.0.87 owner 2026-12-20: staggered SLOW startup (opens loading
 // nothing, then one by one, most sleeping, no force, stable for
 // 100), NO minimize (foreground always, no tray), built-in FREE
 // approval agent inside the software (watches all, finds cards,
@@ -21,11 +21,11 @@ const src = f => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
   const html = src('renderer/index.html');
   const renderer = src('renderer/renderer.js');
 
-  await t('version 1.0.86 + android 1086', async () => {
-    assert.strictEqual(require('../package.json').version, '1.0.86');
-    assert.ok(src('package.json').includes('Muse Multi v1.0.86'));
-    assert.ok(src('android/app/build.gradle').includes('versionCode 1086'));
-    assert.ok(src('android/app/build.gradle').includes("versionName '1.0.86'"));
+  await t('version 1.0.86 + android 1087', async () => {
+    assert.strictEqual(require('../package.json').version, '1.0.88');
+    assert.ok(src('package.json').includes('Muse Multi v1.0.88'));
+    assert.ok(src('android/app/build.gradle').includes('versionCode 1088'));
+    assert.ok(src('android/app/build.gradle').includes("versionName '1.0.88'"));
   });
 
   await t('startup plan: nothing first, then one by one slowly', async () => {
@@ -106,7 +106,7 @@ const src = f => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
     const plan = engine.approvalAgentPlan(rows, { now: 1000, maxConcurrent: 2 });
     assert.deepStrictEqual(plan, [
       { id: 3, action: 'approve-flagged' },
-      { id: 4, action: 'sweep-live' },
+      { id: 4, action: 'probe-live' }, // v1.0.88 direct probe before sweep
     ], 'flagged first, cap 2, OFF/busy/countdown/not-due excluded');
     const plan2 = engine.approvalAgentPlan(rows, { now: 1000, maxConcurrent: 9 });
     assert.ok(plan2.some(x => x.id === 5 && x.action === 'wake-hidden'));
@@ -153,27 +153,27 @@ const src = f => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
     const home = { path: '/', messages: [], messageBlocks: 0, hasComposer: true };
     assert.strictEqual(
       history.recentChatGuard(home, { tileVisible: true, foregroundHistory: true }).allow, true);
-    assert.ok(main.includes("extractHistory(id, { wake: false, source: 'rotation', recentFallback: false })"));
+    assert.ok(main.includes("extractHistory(id, { wake: false, source: 'rotation', recentFallback: historyNeedsBackfill(id) })"));
     assert.ok(main.includes("foregroundHistory: source === 'thread'"));
   });
 
   await t('zip-first update preserved: Installer renamed, Setup zip real', async () => {
-    const u = updater.assetUrls('1.0.86');
-    assert.strictEqual(u.zipAsset.name, 'Muse-Multi-Setup-1.0.86.zip');
-    assert.strictEqual(u.exeAsset.name, 'Muse-Multi-Installer-1.0.86.exe');
-    assert.ok(!u.exeAsset.url.includes('Muse-Multi-Setup-1.0.86.exe'),
+    const u = updater.assetUrls('1.0.88');
+    assert.strictEqual(u.zipAsset.name, 'Muse-Multi-Setup-1.0.88.zip');
+    assert.strictEqual(u.exeAsset.name, 'Muse-Multi-Installer-1.0.88.exe');
+    assert.ok(!u.exeAsset.url.includes('Muse-Multi-Setup-1.0.88.exe'),
       'constructed Setup exe URL must 404 into the zip route');
   });
 
   await t('auto-login: 1.0.84->1.0.86 no password, same version asks', async () => {
     const d = authEntry.decideUpdateEntry({
       loggedIn: false, loginRecord: { id: 'owner', salt: 's', hash: 'h' },
-      lastSeenVersion: '1.0.84', currentVersion: '1.0.86', justInstalled: false,
+      lastSeenVersion: '1.0.84', currentVersion: '1.0.88', justInstalled: false,
     });
     assert.strictEqual(d.enter, true, JSON.stringify(d));
     const same = authEntry.decideUpdateEntry({
       loggedIn: false, loginRecord: { id: 'owner', salt: 's', hash: 'h' },
-      lastSeenVersion: '1.0.86', currentVersion: '1.0.86', justInstalled: false,
+      lastSeenVersion: '1.0.88', currentVersion: '1.0.88', justInstalled: false,
     });
     assert.strictEqual(same.enter, false);
   });

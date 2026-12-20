@@ -10,7 +10,7 @@ const ok = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(`${
 (async () => {
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
-  ok('version 1.0.86', pkg.version === '1.0.86', pkg.version);
+  ok('version 1.0.86', pkg.version === '1.0.88', pkg.version);
   ok('MAX_TRAY_LIVE = 2 total in tray', main.includes('const MAX_TRAY_LIVE = 2'));
   ok('hide unloads shown immediately', main.includes('unloadShownForTray(reason')
     && main.includes('tray hide unload shown view'));
@@ -40,7 +40,7 @@ const ok = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(`${
   ok('explicit tray state, not window visibility',
     main.includes('let inTray = false') && main.includes('return inTray;')
     && !main.includes('return !win || !win.isVisible() || win.isMinimized();'));
-  ok('v1.0.86 no start-in-tray: shown tiles live foreground on enter',
+  ok('v1.0.87 no start-in-tray: shown tiles live foreground on enter',
     !main.includes('shownTilesDeferred = true')
     && main.includes('foreground entry (')
     && main.includes('shown tiles live, no tray'));
@@ -51,7 +51,7 @@ const ok = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(`${
     && main.includes("ensureHiddenAlwaysAllowViews('sync-tray')"));
   ok('recover never recreates shown tile in tray',
     main.includes('if (trayCapActive()) return false;'));
-  ok('v1.0.86 hide-to-tray refused, foreground restored',
+  ok('v1.0.87 hide-to-tray refused, foreground restored',
     main.includes('hide-to-tray refused (')
     && !main.includes('inTray = true'));
   ok('parallel draft capture + one sync sleep pass',
@@ -143,7 +143,7 @@ const ok = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(`${
     main.includes('autoStartEngine') && main.includes("onApp('toggle-auto-start-engine'")
     && preload.includes('toggleAutoStartEngine')
     && renderer.includes('autoStartEngineOn') && indexHtml.includes('autoStartEngineOn'));
-  ok('window hide/minimize restores foreground (v1.0.86)',
+  ok('window hide/minimize restores foreground (v1.0.87)',
     main.includes("win.on('minimize'") && main.includes("showForegroundWindow('minimize-restore')")
     && main.includes("showForegroundWindow('hide-restore')"));
   // Parking predicate simulation (same shape as layoutViews).

@@ -59,12 +59,12 @@ async function post(base, p, tok, body) {
 }
 
 (async () => {
-  await t('version 1.0.86 + android 1086 + engine-logic packaged', async () => {
-    assert.strictEqual(require('../package.json').version, '1.0.86');
-    assert.ok(src('package.json').includes('Muse Multi v1.0.86'));
+  await t('version 1.0.86 + android 1087 + engine-logic packaged', async () => {
+    assert.strictEqual(require('../package.json').version, '1.0.88');
+    assert.ok(src('package.json').includes('Muse Multi v1.0.88'));
     assert.ok(src('package.json').includes('"engine-logic.js"'));
-    assert.ok(src('android/app/build.gradle').includes('versionCode 1086'));
-    assert.ok(src('android/app/build.gradle').includes("versionName '1.0.86'"));
+    assert.ok(src('android/app/build.gradle').includes('versionCode 1088'));
+    assert.ok(src('android/app/build.gradle').includes("versionName '1.0.88'"));
   });
 
   // 1 tier starvation + measured cycle

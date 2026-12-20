@@ -31,10 +31,10 @@ ok(hasApprovalContext({ innerText: 'Allow', parentElement: { innerText: 'Allow n
 const main = fs.readFileSync(path.join(root, 'main.js'), 'utf8');
 const preload = fs.readFileSync(path.join(root, 'preload-allow.js'), 'utf8');
 const comp = fs.readFileSync(path.join(root, 'companion.js'), 'utf8');
-ok((main.match(/needs approval\|approval/g) || []).length === 3, 'main.js all 3 matchers updated');
+ok((main.match(/needs approval\|approval/g) || []).length >= 3, 'main.js all matchers updated (v88 deep pageState/probe too)');
 ok(preload.includes('needs approval|approval'), 'preload matcher updated');
 ok(!main.includes('ambiguous-refused'), 'no ambiguous stall');
-ok(main.includes('first sweep soon'), 'first sweep soon after start');
+ok(main.includes('8000 + i * 8000'), 'first sweep soon after start (v88 stagger)');
 ok(!comp.includes('firstloadInventory'), 'companion start() refresh not commented out');
 ok(/resendPending\(\);loadInventory\(\);refresh\(\);/.test(comp), 'start() calls loadInventory+refresh');
 console.log(`approval-card ${pass}/${pass + fail}`);
