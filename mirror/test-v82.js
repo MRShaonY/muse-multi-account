@@ -71,11 +71,11 @@ function runScan(bodyChildren) {
 }
 
 (async () => {
-  await t('version 1.0.83 + android 1083', async () => {
-    assert.strictEqual(require('../package.json').version, '1.0.83');
-    assert.ok(src('package.json').includes('Muse Multi v1.0.83'));
-    assert.ok(src('android/app/build.gradle').includes('versionCode 1083'));
-    assert.ok(src('android/app/build.gradle').includes("versionName '1.0.83'"));
+  await t('version 1.0.84 + android 1084', async () => {
+    assert.strictEqual(require('../package.json').version, '1.0.84');
+    assert.ok(src('package.json').includes('Muse Multi v1.0.84'));
+    assert.ok(src('android/app/build.gradle').includes('versionCode 1084'));
+    assert.ok(src('android/app/build.gradle').includes("versionName '1.0.84'"));
   });
   await t('zip-first update path preserved: Installer exe renamed, Setup zip portable', async () => {
     const u = updater.assetUrls('1.0.82');
@@ -184,7 +184,7 @@ function runScan(bodyChildren) {
     assert.ok(m.includes('assistantFound: true'), 'assistant-found recording');
     assert.ok(m.includes('const foundConversation ='), 'found stop predicate');
     assert.ok((m.match(/readOnce\(\)/g) || []).length >= 8, 're-extract after openers/keyboard');
-    assert.ok(m.includes("!links.length && !foundConversation() && !tileInFront()"),
+    assert.ok(m.includes("!links.length && !foundConversation() && !tileBlocks()"),
       'route probes never run once found');
     assert.ok(m.includes('!links.length && !foundConversation()\n          && views.has(id)'),
       'home return never runs once found');

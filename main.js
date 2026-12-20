@@ -8877,7 +8877,11 @@ async function activateParkedView(id, view, diag) {
     return ok;
   } catch { if (diag) diag.clickLog.push('activate:fail'); return false; }
 }
-async function openRecentChat(id, view, norm, scoreOf) {
+async function openRecentChat(id, view, norm, scoreOf, opts = {}) {
+  // v1.0.84 foregroundHistory: explicit web open on a shown
+  // foreground tile may navigate home->recent chat (zero blocks/
+  // messages guard already passed); typing re-checked per step.
+  const foreground = !!opts.foregroundHistory;
   // v1.0.76: never hunt while approval/send work owns this tile, and
   // never navigate away from a composer the owner is typing in.
   const busySkip = () => pendingCountdowns.has(id) || allowClickInProgress.has(id)
@@ -8886,6 +8890,7 @@ async function openRecentChat(id, view, norm, scoreOf) {
   const diag = { links: 0, method: 'none', result: 'no-links', finalPath: '/', navButtons: 0, navLabels: [], routesTried: 0, routeHit: null, navVisible: 0, domTotal: 0, domButtons: 0, domAnchors: 0, domFrames: 0, domShadow: 0, bodyTextLen: 0, readyState: '', hostClass: 'other', clickLog: [], searchOverlay: { containers: 0, inputs: 0, options: 0, links: 0, buttons: 0, items: 0, visible: 0 } };
   let best = norm;
   const tileInFront = () => visibleIds().includes(id) && !!win && win.isVisible() && !win.isMinimized();
+  const tileBlocks = () => tileInFront() && !foreground;
   const currentPathClass = () => {
     try { return mirrorHistory.coarsePathClass(new URL(view.webContents.getURL()).pathname); }
     catch { return best.path || '/'; }
@@ -8955,7 +8960,7 @@ async function openRecentChat(id, view, norm, scoreOf) {
     const activated = await activateParkedView(id, view, diag);
     for (const waitMs of [0, 1800, 2800, 4200]) {
       if (waitMs) await sleep(waitMs);
-      if (!views.has(id) || tileInFront() || remoteLoginIds.has(id) || busySkip()) break;
+      if (!views.has(id) || tileBlocks() || remoteLoginIds.has(id) || busySkip()) break;
       const probe = await scan();
       diag.clickLog.push('body:' + Math.min(9999999, diag.bodyTextLen || 0));
       if ((diag.bodyTextLen || 0) >= 500 || probe.links.length) break;
@@ -8966,7 +8971,7 @@ async function openRecentChat(id, view, norm, scoreOf) {
     // empty, abort (opener/route clicks on a blank view only strand
     // the tile and burn the budget).
     if (!activated && !(diag.domTotal > 0) && views.has(id)
-        && !tileInFront() && !remoteLoginIds.has(id) && !busySkip()) {
+        && !tileBlocks() && !remoteLoginIds.has(id) && !busySkip()) {
       diag.clickLog.push('home:clicked');
       try { view.webContents.loadURL(museHomeUrl()); await sleep(3000); } catch {}
       if (views.has(id)) { await activateParkedView(id, view, null); await scan(); }
@@ -8983,7 +8988,7 @@ async function openRecentChat(id, view, norm, scoreOf) {
     // live; never navigate a tile in front of the owner or login.
     if (!['/', '/chat', ''].includes(currentPathClass())
         && currentPathClass() !== '/login' && currentPathClass() !== '/settings'
-        && !tileInFront() && !remoteLoginIds.has(id) && !best.needsLogin) {
+        && !tileBlocks() && !remoteLoginIds.has(id) && !best.needsLogin) {
       diag.clickLog.push('home:clicked');
       try { view.webContents.loadURL(museHomeUrl()); await sleep(2000); } catch {}
       if (views.has(id)) await readOnce();
@@ -9005,7 +9010,8 @@ async function openRecentChat(id, view, norm, scoreOf) {
     };
     // v1.0.72: click an opener, re-scan, log links-after (counts only).
     const tryOpener = async (kind) => {
-      if (!views.has(id) || tileInFront() || remoteLoginIds.has(id)) return null;
+      if (!views.has(id) || tileBlocks() || remoteLoginIds.has(id)) return null;
+      if (foreground && await ownerTyping()) return null;
       if (foundConversation()) return [];
       if (!await clickOpener(kind)) return null;
       let again = await scan();
@@ -9046,6 +9052,7 @@ async function openRecentChat(id, view, norm, scoreOf) {
         ? 'assistant' : (best.messageBlocks || 0) > 0 ? 'blocks' : 'none'));
       return foundConversation();
     };
+    const ownerTyping = async () => { try { const st = await pageState(id); return !!(st && st.typing); } catch { return false; } };
     const pressEsc = async () => {
       try {
         view.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
@@ -9057,7 +9064,7 @@ async function openRecentChat(id, view, norm, scoreOf) {
     // order: labelled sidebar, hamburger/icon-only top-left, bottom
     // More -> Activity/Chats/History entry, bottom Chat. Re-scan
     // after each; stop as soon as conversation links appear.
-    if (!links.some(l => l.href) && !tileInFront() && !remoteLoginIds.has(id)) {
+    if (!links.some(l => l.href) && !tileBlocks() && !remoteLoginIds.has(id)) {
       // v1.0.72 order: Search first (recent-chats list/palette),
       // then bottom Chat, then More -> Activity, then hamburger ->
       // Activity, then labelled sidebar. Esc between overlays so a
@@ -9069,7 +9076,7 @@ async function openRecentChat(id, view, norm, scoreOf) {
       // v1.0.75 keyboard shortcuts: search click produced no overlay
       // on the parked view — try Ctrl+K / Ctrl+Shift+K (command
       // palette) with the view focused, Esc between attempts.
-      if (!links.length && !foundConversation() && !tileInFront() && !remoteLoginIds.has(id)) {
+      if (!links.length && !foundConversation() && !tileBlocks() && !remoteLoginIds.has(id)) {
         for (const [token, mods] of [['ctrlk', ['control']], ['ctrlshiftk', ['control', 'shift']]]) {
           if (links.length || foundConversation() || !views.has(id)) break;
           try {
@@ -9135,9 +9142,9 @@ async function openRecentChat(id, view, norm, scoreOf) {
     // only. A route counts only if it yields conversation links or
     // assistant messages; login/other/no-link routes are abandoned
     // and the tile returns home if nothing works.
-    if (!links.length && !foundConversation() && !tileInFront() && !remoteLoginIds.has(id) && !best.needsLogin) {
+    if (!links.length && !foundConversation() && !tileBlocks() && !remoteLoginIds.has(id) && !best.needsLogin) {
       for (const route of mirrorHistory.RECENT_ROUTES) {
-        if (!views.has(id) || tileInFront() || remoteLoginIds.has(id)) break;
+        if (!views.has(id) || tileBlocks() || remoteLoginIds.has(id)) break;
         const url = mirrorHistory.validateRecentRoute(route, museHomeUrl());
         if (!url || !isGoodMuseUrl(url)) continue;
         diag.routesTried++;
@@ -9153,7 +9160,7 @@ async function openRecentChat(id, view, norm, scoreOf) {
         if (again.links.length) { links = again.links; via = 'route'; diag.routeHit = route; break; }
       }
       if (!links.length && !foundConversation()
-          && views.has(id) && !tileInFront()) {
+          && views.has(id) && !tileBlocks()) {
         try { view.webContents.loadURL(museHomeUrl()); await sleep(1200); } catch {}
       }
     }
@@ -9166,7 +9173,7 @@ async function openRecentChat(id, view, norm, scoreOf) {
       return { norm: best, diag };
     }
     for (const cand of links.slice(0, 3)) {
-      if (!views.has(id) || tileInFront() || remoteLoginIds.has(id)) break;
+      if (!views.has(id) || tileBlocks() || remoteLoginIds.has(id)) break;
       if (best.needsLogin) break;
       let method = null;
       if (cand.href && isGoodMuseUrl(cand.href)) {
@@ -9181,7 +9188,7 @@ async function openRecentChat(id, view, norm, scoreOf) {
         }
       }
       // Click fallback: no href, nav threw, or SPA stayed home.
-      if (!settled() && views.has(id) && !tileInFront() && !remoteLoginIds.has(id)
+      if (!settled() && views.has(id) && !tileBlocks() && !remoteLoginIds.has(id)
           && currentPathClass() !== '/login') {
         try {
           // Re-scan so ord matches the current DOM (post-sidebar/nav).
@@ -9286,7 +9293,7 @@ async function extractHistoryInner(id, { wake = false, source = 'timer', recentF
       // Virtualized list: nudge the chat scroller to the bottom so
       // the latest turns mount — only while the tile is not shown
       // (never yank a tile the owner is looking at).
-      if (!visibleIds().includes(id) || !win || !win.isVisible() || win.isMinimized()) {
+      if (!visibleIds().includes(id) || !win || !win.isVisible() || win.isMinimized() || source === 'thread') {
         try {
           await execJsTimeout(view, `(() => {
             const els = [...document.querySelectorAll('*')].filter(e =>
@@ -9312,6 +9319,7 @@ async function extractHistoryInner(id, { wake = false, source = 'timer', recentF
       const storedSnap = historyStore.snapshot(pid);
       const budgetReason = recentFallback ? recentFallbackBudget(id) : 'background-no-fallback';
       const guard = mirrorHistory.recentChatGuard(norm, {
+        foregroundHistory: source === 'thread',
         userThreadKey: storedSnap.threadKey,
         tileVisible: visibleIds().includes(id) && !!win && win.isVisible() && !win.isMinimized(),
         // v1.0.76: sweep/hunt/countdown/send/return all block the hunt
@@ -9328,7 +9336,7 @@ async function extractHistoryInner(id, { wake = false, source = 'timer', recentF
         // real-input click, multiple candidates (openRecentChat).
         // Diag counts/method/result/coarse-path only.
         let opened;
-        try { opened = await openRecentChat(id, view, norm, scoreOf); }
+        try { opened = await openRecentChat(id, view, norm, scoreOf, { foregroundHistory: source === 'thread' }); }
         finally { recentFallbackRunning = Math.max(0, recentFallbackRunning - 1); }
         if (opened.diag.result === 'navigated'
             || (opened.norm.messages || []).some(m => m.role === 'assistant')) {
@@ -9356,11 +9364,14 @@ async function extractHistoryInner(id, { wake = false, source = 'timer', recentF
     // diag token reload=ok/fail/cooldown/visible/busy/login;
     // per-profile cooldown (reloadGuard) stops live-sync loops.
     if (!(norm.messages || []).some(m => m.role === 'assistant')) {
+      let ownerTypingNow = false;
+      try { const st = await pageState(id); ownerTypingNow = !!(st && st.typing); } catch {}
       const guard = mirrorHistory.reloadGuard({
+        foregroundHistory: source === 'thread',
         explicit: source === 'thread' || wake,
         hasAssistant: false,
         tileVisible: visibleIds().includes(id) && !!win && win.isVisible() && !win.isMinimized(),
-        busy: remoteLoginIds.has(id) || pendingCountdowns.has(id)
+        busy: ownerTypingNow || remoteLoginIds.has(id) || pendingCountdowns.has(id)
           || allowClickInProgress.has(id) || huntInProgress.has(id)
           || sweepInProgress.has(id) || returnInProgress.has(id)
           || sendInProgress.has(id),
@@ -9404,6 +9415,24 @@ async function extractHistoryInner(id, { wake = false, source = 'timer', recentF
               reload: reloadToken };
           } else {
             norm = { ...norm, reload: reloadToken };
+          }
+          // v1.0.84 reload landed home still zero: one foreground
+          // recent-chat attempt on the freshly rendered SPA.
+          if (source === 'thread' && views.has(id)
+              && !(norm.messages || []).some(m => m.role === 'assistant')) {
+            const g2 = mirrorHistory.recentChatGuard(norm, {
+              foregroundHistory: true,
+              tileVisible: visibleIds().includes(id) && !!win && win.isVisible() && !win.isMinimized(),
+              busy: ownerTypingNow || sendInProgress.has(id) || remoteLoginIds.has(id),
+            });
+            if (g2.allow) {
+              const opened2 = await openRecentChat(id, view, norm, scoreOf, { foregroundHistory: true });
+              if (scoreOf(opened2.norm) >= scoreOf(norm)) {
+                norm = { ...opened2.norm, recentGuard: g2.reason, reload: reloadToken,
+                  recentAttempt: { links: opened2.diag.links, method: opened2.diag.method, navButtons: opened2.diag.navButtons, navLabels: opened2.diag.navLabels, routesTried: opened2.diag.routesTried, routeHit: opened2.diag.routeHit, navVisible: opened2.diag.navVisible, domTotal: opened2.diag.domTotal, domButtons: opened2.diag.domButtons, domAnchors: opened2.diag.domAnchors, domFrames: opened2.diag.domFrames, domShadow: opened2.diag.domShadow, bodyTextLen: opened2.diag.bodyTextLen, readyState: opened2.diag.readyState, hostClass: opened2.diag.hostClass, clickLog: opened2.diag.clickLog, searchOverlay: opened2.diag.searchOverlay },
+                  recentResult: { result: opened2.diag.result, finalPath: opened2.diag.finalPath } };
+              }
+            }
           }
         } catch (e) {
           norm = { ...norm, reload: 'fail' };

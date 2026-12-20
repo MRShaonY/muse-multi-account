@@ -1,5 +1,5 @@
 'use strict';
-// v1.0.83 foreground-always suite (owner 2026-12-20: MD 02 approval
+// v1.0.84 foreground-always suite (owner 2026-12-20: MD 02 approval
 // only approved when app brought foreground; background/tray fails).
 // No tray hidden: migration forces engineMode/startInTray false,
 // window shown+focused on enter/update/autostart, minimize/hide/
@@ -21,11 +21,11 @@ const src = f => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
   const renderer = src('renderer/renderer.js');
   const preload = src('preload-ui.js');
 
-  await t('version 1.0.83 + android 1083', async () => {
-    assert.strictEqual(require('../package.json').version, '1.0.83');
-    assert.ok(src('package.json').includes('Muse Multi v1.0.83'));
-    assert.ok(src('android/app/build.gradle').includes('versionCode 1083'));
-    assert.ok(src('android/app/build.gradle').includes("versionName '1.0.83'"));
+  await t('version 1.0.84 + android 1084', async () => {
+    assert.strictEqual(require('../package.json').version, '1.0.84');
+    assert.ok(src('package.json').includes('Muse Multi v1.0.84'));
+    assert.ok(src('android/app/build.gradle').includes('versionCode 1084'));
+    assert.ok(src('android/app/build.gradle').includes("versionName '1.0.84'"));
   });
   await t('migration foregroundV83 forces engineMode/startInTray false', async () => {
     assert.ok(main.includes('let foregroundV83 = false'));
@@ -82,21 +82,21 @@ const src = f => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
     assert.ok(main.includes('app.setLoginItemSettings({ openAtLogin: want'));
   });
   await t('zip-first update path preserved: Installer renamed, Setup zip', async () => {
-    const u = updater.assetUrls('1.0.83');
-    assert.strictEqual(u.zipAsset.name, 'Muse-Multi-Setup-1.0.83.zip');
-    assert.strictEqual(u.exeAsset.name, 'Muse-Multi-Installer-1.0.83.exe');
-    assert.ok(!u.exeAsset.url.includes('Muse-Multi-Setup-1.0.83.exe'),
+    const u = updater.assetUrls('1.0.84');
+    assert.strictEqual(u.zipAsset.name, 'Muse-Multi-Setup-1.0.84.zip');
+    assert.strictEqual(u.exeAsset.name, 'Muse-Multi-Installer-1.0.84.exe');
+    assert.ok(!u.exeAsset.url.includes('Muse-Multi-Setup-1.0.84.exe'),
       'Setup exe URL must 404 into the zip route');
   });
-  await t('auto-login gate: update landed 1.0.82->1.0.83 enters without password', async () => {
+  await t('auto-login gate: update landed 1.0.82->1.0.84 enters without password', async () => {
     const d = authEntry.decideUpdateEntry({
       loggedIn: false, loginRecord: { id: 'owner', salt: 's', hash: 'h' },
-      lastSeenVersion: '1.0.82', currentVersion: '1.0.83', justInstalled: false,
+      lastSeenVersion: '1.0.82', currentVersion: '1.0.84', justInstalled: false,
     });
     assert.strictEqual(d.enter, true, JSON.stringify(d));
     const same = authEntry.decideUpdateEntry({
       loggedIn: false, loginRecord: { id: 'owner', salt: 's', hash: 'h' },
-      lastSeenVersion: '1.0.83', currentVersion: '1.0.83', justInstalled: false,
+      lastSeenVersion: '1.0.84', currentVersion: '1.0.84', justInstalled: false,
     });
     assert.strictEqual(same.enter, false, 'same-version launch still asks');
   });

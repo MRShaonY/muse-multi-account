@@ -1916,9 +1916,16 @@ function recentChatGuard(norm, opts = {}) {
   if ((n.messages || []).length > 0) return no('conversation-visible');
   if (n.conversationPath || (n.threadKey && n.threadKey !== 'main')) return no('conversation-open');
   if (opts.userThreadKey && opts.userThreadKey !== 'main') return no('user-thread');
-  if (opts.tileVisible) return no('tile-visible');
-  if (opts.busy) return no('busy');
   if ((n.messageBlocks || 0) > 0) return no('conversation-visible');
+  // v1.0.84 foreground-always (v83) means shown tiles are ALWAYS
+  // visible, so tile-visible blocked every recent-chat open and
+  // history could never load for shown accounts (live v83 diag
+  // recentGuard=tile-visible, blocks=0, path=/). On an explicit
+  // web thread open (foregroundHistory) a zero-message/zero-block
+  // home tile may open its most recent chat in the foreground —
+  // nothing to hijack; busy/typing/user-thread guards unchanged.
+  if (opts.tileVisible && !opts.foregroundHistory) return no('tile-visible');
+  if (opts.busy) return no('busy');
   // v1.0.73: live diag path=/other blocks=0 guard=conversation-
   // visible. The v70 route probes (and opener clicks) can strand a
   // hidden tile on /other (feed/activity/list route that yielded
@@ -1934,7 +1941,7 @@ function recentChatGuard(norm, opts = {}) {
   if (n.path === '/login') return no('needs-login');
   if (n.path === '/settings') return no('other-surface');
   const homePath = !n.path || ['/', '/chat', ''].includes(n.path);
-  return { allow: true, reason: homePath ? 'home-new-chat' : 'other-zero-blocks' };
+  return { allow: true, reason: opts.tileVisible && opts.foregroundHistory ? (homePath ? 'foreground-home' : 'foreground-other') : homePath ? 'home-new-chat' : 'other-zero-blocks' };
 }
 
 // v1.0.67 AX fallback gate: composer-INDEPENDENT (v1.0.66 required
@@ -1997,7 +2004,7 @@ function coarsePathClass(raw) {
 // update, markUnavailable, serialize and restore: counts, flags,
 // coarse path, allowlisted tokens ONLY — no text/names/URLs/thread
 // ids can survive it (canary-tested in test-v78).
-const RECENT_GUARDS = ['home-new-chat','needs-login','assistant-present','conversation-visible','conversation-open','user-thread','tile-visible','busy','other-surface','other-zero-blocks','background-no-fallback','recent-negative-cache'];
+const RECENT_GUARDS = ['home-new-chat','needs-login','assistant-present','conversation-visible','conversation-open','user-thread','tile-visible','busy','other-surface','other-zero-blocks','background-no-fallback','recent-negative-cache','foreground-home','foreground-other'];
 const RELOAD_TOKENS = ['none','ok','fail','cooldown','visible','busy','login','background'];
 function normalizeHistoryDiag(raw) {
   if (!raw || typeof raw !== 'object') return null;
@@ -2037,7 +2044,10 @@ function reloadGuard(opts = {}) {
   const no = reason => ({ allow: false, reason });
   if (!opts.explicit) return no('background');
   if (opts.hasAssistant) return no('assistant-present');
-  if (opts.tileVisible) return no('visible');
+  // v1.0.84 foreground tile + explicit open: reload allowed (zero
+  // assistant, busy/typing checked by caller) — visible alone no
+  // longer blocks forever under foreground-always.
+  if (opts.tileVisible && !opts.foregroundHistory) return no('visible');
   if (opts.busy) return no('busy');
   if (opts.needsLogin) return no('login');
   const now = Number(opts.now) || Date.now();

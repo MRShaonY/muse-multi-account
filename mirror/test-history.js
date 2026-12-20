@@ -1407,7 +1407,7 @@ const mainWrap = kids => el('main', {}, kids);
     const main69 = require('fs').readFileSync(require('path').join(__dirname, '..', 'main.js'), 'utf8');
     const comp69 = require('fs').readFileSync(require('path').join(__dirname, '..', 'companion.js'), 'utf8');
     ok('v69 main deep-scan/sidebar/nav/click wiring, shallow click gone',
-      main69.includes('openRecentChat(id, view, norm, scoreOf)')
+      main69.includes('openRecentChat(id, view, norm, scoreOf, { foregroundHistory:')
       && main69.includes('recentScanScript()') && main69.includes('recentSidebarScript(true)')
       && main69.includes('validateRecentHref(l.href, museHomeUrl())')
       && main69.includes('view.webContents.loadURL(cand.href)')
